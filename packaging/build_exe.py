@@ -47,6 +47,13 @@ def run(command: list, dry_run: bool = False) -> None:
 
 
 def main(argv=None) -> int:
+    # Windows runners may default stdout to a legacy code page; never let
+    # a print crash the build with UnicodeEncodeError.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-install", action="store_true",
                         help="skip pip install -r requirements-client.txt")
@@ -56,11 +63,11 @@ def main(argv=None) -> int:
 
     if platform.system() != "Windows" and not args.dry_run:
         print(
-            "错误: PyInstaller 不能在 "
-            f"{platform.system()} 上交叉编译 Windows exe。\n"
-            "请在 Windows 上运行本脚本, 或使用 GitHub Actions 工作流 "
-            ".github/workflows/build-windows-exe.yml 在 windows-latest "
-            "上构建。用 --dry-run 可预览将要执行的命令。",
+            "Error: PyInstaller cannot cross-build a Windows exe on "
+            f"{platform.system()}.\n"
+            "Run this script on Windows, or use the GitHub Actions "
+            "workflow .github/workflows/build-windows-exe.yml on "
+            "windows-latest. Use --dry-run to preview the commands.",
             file=sys.stderr,
         )
         return 2
@@ -77,7 +84,8 @@ def main(argv=None) -> int:
 
     exe = APP_DIR / "RVCLink.exe"
     if not exe.is_file():
-        print(f"错误: 构建结束但未找到 {exe}", file=sys.stderr)
+        print(f"Error: build finished but {exe} was not found",
+              file=sys.stderr)
         return 1
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()
@@ -85,10 +93,10 @@ def main(argv=None) -> int:
         for path in sorted(APP_DIR.rglob("*")):
             if path.is_file():
                 archive.write(path, path.relative_to(DIST_DIR).as_posix())
-    print(f"构建完成: {exe}")
-    print(f"分发包:   {ZIP_PATH} ({ZIP_PATH.stat().st_size} bytes)")
-    print("把 zip 发给用户, 解压后双击 RVCLink/RVCLink.exe 即可运行 "
-          "(整个 RVCLink 目录需保持完整)。")
+    print(f"Build complete: {exe}")
+    print(f"Package:        {ZIP_PATH} ({ZIP_PATH.stat().st_size} bytes)")
+    print("Unzip and run RVCLink/RVCLink.exe "
+          "(keep the whole RVCLink folder intact).")
     if shutil.which("explorer"):
         pass  # no GUI side effects; paths above are enough
     return 0
