@@ -1,0 +1,12 @@
+# RVCLink clean-room rebuild — Python 3.10+ (developed on 3.12)
+#
+# Client (Windows / macOS / Linux desktop):
+numpy>=1.24
+sounddevice>=0.4.6      # microphone/speaker streaming + device enumeration
+paramiko>=3.4           # SSH deploy / tunnel on the 云端 page
+soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
+
+# Server (cloud host): only numpy is required for the bundled
+# passthrough engine; deploy.sh installs it into a venv automatically.
+# Real RVC inference runs in your own RVC environment (PyTorch etc.)
+# via RVC_ENGINE_MODULE — intentionally not pinned here.

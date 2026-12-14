@@ -1,0 +1,7 @@
+# RVCLink client runtime + Windows EXE build dependencies.
+# Install on Windows with:  py -m pip install -r requirements-client.txt
+numpy>=1.24
+sounddevice>=0.4.6      # microphone/speaker streaming + device enumeration
+paramiko>=3.4           # SSH deploy / tunnel on the 云端 page
+soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
+pyinstaller>=6.0        # build-only: packaging/build_exe.py / RVCLink.spec

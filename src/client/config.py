@@ -1,0 +1,278 @@
+"""Client configuration, parameter definitions and presets.
+
+Secrets policy
+--------------
+Passwords, the AutoDL token, the server auth token and private-key
+*contents* are session-only: they live in memory while the client runs
+and are **never** written to the JSON config file.  ``save_config``
+strips every secret-looking key (see :data:`SECRET_KEYS`) even if the
+caller passes one in, and ``load_config`` ignores such keys if a config
+file somehow contains them.  A private-key *path* is not a secret and
+may be persisted.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, List
+
+# --------------------------------------------------------------------------
+# Parameter definitions: every parameter named in the specification.
+# page: basic （基础） / rvc (RVC参数） / streaming （流式高级）
+# --------------------------------------------------------------------------
+PARAM_DEFS: List[dict] = [
+    # --- 基础 -------------------------------------------------------------
+    {"key": "response_threshold", "label": "响应阈值", "page": "basic",
+     "min": -80.0, "max": 0.0, "step": 1.0, "default": -40.0, "unit": "dB",
+     "desc": "低于此响度的输入块按静音处理"},
+    {"key": "pitch_semitones", "label": "音调", "page": "basic",
+     "min": -24.0, "max": 24.0, "step": 1.0, "default": 0.0, "unit": "半音",
+     "desc": "音高偏移, 正数升调, 负数降调"},
+    {"key": "gender_factor", "label": "性别因子", "page": "basic",
+     "min": -1.0, "max": 1.0, "step": 0.05, "default": 0.0, "unit": "",
+     "desc": "共振峰偏移方向: 正数偏女声, 负数偏男声 (由云端引擎解释)"},
+    {"key": "index_rate", "label": "检索特征占比", "page": "basic",
+     "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.75, "unit": "",
+     "desc": "RVC index 检索特征混合比例"},
+    {"key": "loudness_factor", "label": "响度因子", "page": "basic",
+     "min": 0.0, "max": 2.0, "step": 0.05, "default": 1.0, "unit": "x",
+     "desc": "输出响度增益"},
+    {"key": "sample_length", "label": "采样长度", "page": "basic",
+     "min": 0.05, "max": 2.0, "step": 0.05, "default": 0.25, "unit": "秒",
+     "desc": "每个流式音频块的时长, 越短延迟越低、越吃网络"},
+    {"key": "fade_in_out", "label": "淡入淡出", "page": "basic",
+     "min": 0.0, "max": 200.0, "step": 5.0, "default": 20.0, "unit": "ms",
+     "desc": "块间交叉淡化时长, 抑制拼接咔哒声"},
+    {"key": "extra_inference_time", "label": "额外推理时长", "page": "basic",
+     "min": 0.0, "max": 2.0, "step": 0.05, "default": 0.5, "unit": "秒",
+     "desc": "每块额外送入推理的上下文时长, 提升质量但增加延迟"},
+    {"key": "local_output_volume", "label": "本地输出音量", "page": "basic",
+     "min": 0.0, "max": 1.5, "step": 0.01, "default": 1.0, "unit": "x",
+     "desc": "本机播放音量 (不下发影响云端推理, 仅本地生效)"},
+    # --- RVC 参数 ----------------------------------------------------------
+    {"key": "filter_radius", "label": "中值滤波 filter_radius", "page": "rvc",
+     "min": 0.0, "max": 7.0, "step": 1.0, "default": 3.0, "unit": "",
+     "desc": "f0 中值滤波半径, 0 表示关闭"},
+    {"key": "protect", "label": "保护清辅音 protect", "page": "rvc",
+     "min": 0.0, "max": 0.5, "step": 0.01, "default": 0.33, "unit": "",
+     "desc": "清辅音保护强度, 0.5 表示不保护"},
+    {"key": "sid", "label": "说话人 sid", "page": "rvc",
+     "min": 0.0, "max": 16.0, "step": 1.0, "default": 0.0, "unit": "",
+     "desc": "多说话人模型的目标说话人编号"},
+    # --- 流式高级 ----------------------------------------------------------
+    {"key": "extra_frame", "label": "extra_frame 额外帧", "page": "streaming",
+     "min": 0.0, "max": 10.0, "step": 1.0, "default": 2.0, "unit": "帧",
+     "desc": "推理时额外携带的历史帧数"},
+    {"key": "crossfade", "label": "crossfade 交叉淡化", "page": "streaming",
+     "min": 0.0, "max": 0.5, "step": 0.01, "default": 0.05, "unit": "秒",
+     "desc": "流式块重叠交叉淡化时长"},
+    {"key": "sola_search_window", "label": "SOLA 搜索窗", "page": "streaming",
+     "min": 0.0, "max": 100.0, "step": 1.0, "default": 20.0, "unit": "ms",
+     "desc": "SOLA 对齐搜索窗口大小"},
+]
+
+PARAM_BY_KEY: Dict[str, dict] = {p["key"]: p for p in PARAM_DEFS}
+
+F0_METHODS = ["pm", "rmvpe", "fcpe"]
+DEFAULT_F0_METHOD = "rmvpe"
+
+# Integer-valued parameters are sent to the server as ints.
+INT_PARAMS = {"pitch_semitones", "filter_radius", "sid", "extra_frame"}
+
+DEFAULT_PARAMS: Dict[str, float] = {p["key"]: p["default"] for p in PARAM_DEFS}
+
+# --------------------------------------------------------------------------
+# Presets: only streaming/latency-relevant keys change; voice identity
+# parameters （音调/性别因子/检索特征占比…) are left alone.
+# --------------------------------------------------------------------------
+PRESETS: Dict[str, Dict[str, float]] = {
+    "极低延迟": {"sample_length": 0.05, "extra_inference_time": 0.1,
+                 "fade_in_out": 5.0, "extra_frame": 0.0,
+                 "crossfade": 0.01, "sola_search_window": 5.0},
+    "低延迟": {"sample_length": 0.1, "extra_inference_time": 0.25,
+               "fade_in_out": 10.0, "extra_frame": 1.0,
+               "crossfade": 0.02, "sola_search_window": 10.0},
+    "平衡": {"sample_length": 0.25, "extra_inference_time": 0.5,
+             "fade_in_out": 20.0, "extra_frame": 2.0,
+             "crossfade": 0.05, "sola_search_window": 20.0},
+    "抗抖动": {"sample_length": 0.5, "extra_inference_time": 0.75,
+               "fade_in_out": 40.0, "extra_frame": 4.0,
+               "crossfade": 0.1, "sola_search_window": 40.0},
+    "音质优先": {"sample_length": 1.0, "extra_inference_time": 1.5,
+                 "fade_in_out": 60.0, "extra_frame": 6.0,
+                 "crossfade": 0.15, "sola_search_window": 60.0},
+}
+PRESET_NAMES = list(PRESETS) + ["自动调优"]
+
+
+def preset_for_latency(rtt_ms: float | None) -> str:
+    """自动调优： pick a preset from measured round-trip latency."""
+    if rtt_ms is None:
+        return "平衡"
+    if rtt_ms < 30:
+        return "极低延迟"
+    if rtt_ms < 80:
+        return "低延迟"
+    if rtt_ms < 150:
+        return "平衡"
+    return "抗抖动"
+
+
+def apply_preset(params: Dict[str, Any], preset_name: str,
+                 rtt_ms: float | None = None) -> Dict[str, Any]:
+    """Return a new params dict with ``preset_name`` applied.
+
+    ``自动调优`` resolves through :func:`preset_for_latency` first.
+    """
+    name = preset_for_latency(rtt_ms) if preset_name == "自动调优" else preset_name
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset: {preset_name}")
+    merged = dict(params)
+    merged.update(PRESETS[name])
+    return clamp_params(merged)
+
+
+def clamp_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fill defaults, clamp to defined ranges, coerce int parameters."""
+    out: Dict[str, Any] = {}
+    for definition in PARAM_DEFS:
+        key = definition["key"]
+        try:
+            value = float(params.get(key, definition["default"]))
+        except (TypeError, ValueError):
+            value = definition["default"]
+        value = max(definition["min"], min(definition["max"], value))
+        out[key] = int(round(value)) if key in INT_PARAMS else value
+    f0 = str(params.get("f0_method", DEFAULT_F0_METHOD)).lower()
+    out["f0_method"] = f0 if f0 in F0_METHODS else DEFAULT_F0_METHOD
+    return out
+
+
+def build_server_config(params: Dict[str, Any],
+                        extensions: Dict[str, Any] | None = None) -> dict:
+    """Build the CONFIG dict sent to the server.
+
+    ``extensions`` is the reserved extension hook: it is forwarded
+    untouched.  The 咬字 algorithm is not implemented in this rebuild;
+    this dict is where a future extension would put its settings.
+    """
+    config = clamp_params(params)
+    config["extensions"] = dict(extensions or {})
+    return config
+
+
+# --------------------------------------------------------------------------
+# Persistence
+# --------------------------------------------------------------------------
+SECRET_KEYS = {
+    "password", "ssh_password", "cloud_password", "autodl_token", "token",
+    "server_token", "private_key", "private_key_contents", "api_key",
+    "secret",
+}
+
+
+def _is_secret_key(key: object) -> bool:
+    lowered = str(key).lower()
+    if lowered in SECRET_KEYS:
+        return True
+    # Defence in depth: any future *_password / *_token / *secret* /
+    # private-key-contents field is stripped too.  (cloud_key_path and
+    # autodl_endpoint contain none of these markers and persist fine.)
+    return (
+        "password" in lowered
+        or lowered.endswith("_token")
+        or "secret" in lowered
+        or "private_key" in lowered
+        or lowered.endswith("_api_key")
+    )
+
+# GPU package selection （云端页）.  Keep these strings in sync with
+# client/cloud.py (GPU_TYPE_NORMAL / GPU_TYPE_50); a unit test asserts it.
+GPU_TYPE_NORMAL = "普通 Nvidia"
+GPU_TYPE_50 = "50 系"
+GPU_TYPES = [GPU_TYPE_NORMAL, GPU_TYPE_50]
+DEFAULT_GPU_TYPE = GPU_TYPE_NORMAL
+
+
+def normalize_gpu_type(value: object) -> str:
+    """Canonicalise a GPU-type value from config/GUI to a known option."""
+    text = str(value or "").strip()
+    if text in GPU_TYPES:
+        return text
+    lowered = text.lower().replace(" ", "")
+    if lowered in ("50系", "50", "nvidia50", "50x0", "rtx50", "50series"):
+        return GPU_TYPE_50
+    return DEFAULT_GPU_TYPE
+
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "server_host": "127.0.0.1",
+    "server_port": 8765,
+    "mic_device": "",
+    "output_device": "",
+    "wasapi_exclusive": False,
+    "local_models_dir": str(Path.home() / "RVCLinkModels"),
+    "cloud_host": "",
+    "cloud_port": 22,
+    "cloud_user": "root",
+    "cloud_key_path": "",
+    "cloud_install_dir": "/root/autodl-tmp/rvc-cloud",
+    "gpu_type": DEFAULT_GPU_TYPE,
+    "tunnel_local_port": 8765,
+    "autodl_endpoint": "",
+    "params": dict(DEFAULT_PARAMS, f0_method=DEFAULT_F0_METHOD),
+}
+
+
+def default_config_path() -> Path:
+    override = os.environ.get("RVCLINK_CONFIG")
+    if override:
+        return Path(override)
+    return Path.home() / ".rvclink" / "config.json"
+
+
+def _strip_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_secrets(v) for k, v in obj.items()
+                if not _is_secret_key(k)}
+    if isinstance(obj, list):
+        return [_strip_secrets(v) for v in obj]
+    return obj
+
+
+def save_config(config: Dict[str, Any], path: Path | None = None) -> Path:
+    """Save config JSON with all secrets stripped. Returns the path."""
+    path = Path(path) if path else default_config_path()
+    clean = _strip_secrets(dict(config))
+    if "gpu_type" in clean:
+        clean["gpu_type"] = normalize_gpu_type(clean["gpu_type"])
+    if isinstance(clean.get("params"), dict):
+        clean["params"] = clamp_params(clean["params"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_config(path: Path | None = None) -> Dict[str, Any]:
+    """Load config JSON merged over defaults; secrets are ignored."""
+    path = Path(path) if path else default_config_path()
+    merged = dict(DEFAULT_CONFIG)
+    merged["params"] = dict(DEFAULT_CONFIG["params"])
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        if isinstance(raw, dict):
+            raw = _strip_secrets(raw)
+            params = raw.pop("params", None)
+            merged.update(raw)
+            if isinstance(params, dict):
+                merged["params"].update(params)
+    merged["params"] = clamp_params(merged["params"])
+    merged["gpu_type"] = normalize_gpu_type(merged.get("gpu_type"))
+    return merged

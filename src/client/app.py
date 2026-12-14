@@ -1,0 +1,1500 @@
+"""RVCLink desktop client (Tkinter, clean-room rebuild).
+
+Pages: 变声 / 参数 (基础 · RVC参数 · 流式高级） / 云端.
+Dark background with a pink accent, left-hand navigation.
+
+Run from the ``src`` directory::
+
+    python -m client.app
+    python -m client.app --smoke-test   # headless self-check (xvfb-run)
+
+Optional dependencies degrade gracefully: without ``sounddevice`` the
+client still connects, tests, uploads and configures; without
+``paramiko`` the 云端 page explains what to install instead of crashing.
+Secrets （密码 / AutoDL Token / 服务令牌 / 私钥内容） are session-only and
+are never written to the config file — see ``client/config.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import numpy as np
+except ImportError:  # numpy ships with the client requirements
+    np = None  # type: ignore[assignment]
+
+try:
+    import sounddevice as sd
+except ImportError:
+    sd = None  # type: ignore[assignment]
+
+try:
+    import soxr  # optional high-quality resampler
+except ImportError:
+    soxr = None  # type: ignore[assignment]
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from client import cloud as cloud_mod
+    from client.config import (
+        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES, apply_preset,
+        build_server_config, clamp_params, default_config_path,
+        load_config, normalize_gpu_type, preset_for_latency, save_config,
+    )
+    from client.protocol_client import ClientError, RVCClient, test_tcp_connection
+    from client.ssh_parse import parse_ssh_command
+else:
+    from . import cloud as cloud_mod
+    from .config import (
+        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES, apply_preset,
+        build_server_config, clamp_params, default_config_path,
+        load_config, normalize_gpu_type, preset_for_latency, save_config,
+    )
+    from .protocol_client import ClientError, RVCClient, test_tcp_connection
+    from .ssh_parse import parse_ssh_command
+
+# ---------------------------------------------------------------------------
+# Extension hook (reserved, intentionally empty)
+# ---------------------------------------------------------------------------
+# The 咬字 (articulation) algorithm is out of scope for this rebuild.
+# A future extension registers itself here; its settings dict is merged
+# into CONFIG["extensions"] and forwarded to the server engine untouched.
+# No articulation logic exists in this file.
+EXTENSIONS: dict = {}
+
+
+def register_extension(name: str, settings: dict) -> None:
+    """Reserved extension entry point. Currently unused by design."""
+    EXTENSIONS[name] = dict(settings)
+
+
+# ---------------------------------------------------------------------------
+# Theme
+# ---------------------------------------------------------------------------
+BG = "#17121d"
+PANEL = "#211a2b"
+PANEL_ALT = "#2a2138"
+FG = "#f3eef7"
+MUTED = "#b8a9c9"
+PINK = "#ff5c9e"
+PINK_DARK = "#d63d7e"
+BORDER = "#3d2f52"
+SAMPLE_RATE = 48000
+
+
+def list_audio_devices():
+    """Return (inputs, outputs, error). Devices are dicts with index/name."""
+    if sd is None:
+        return [], [], ("未安装 sounddevice, 无法枚举音频设备。"
+                        "请执行 pip install sounddevice 后重启客户端。")
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as exc:
+        return [], [], f"音频设备枚举失败: {exc}"
+    inputs, outputs = [], []
+    for index, dev in enumerate(devices):
+        api = ""
+        try:
+            api = hostapis[dev["hostapi"]]["name"]
+        except Exception:
+            pass
+        entry = {
+            "index": index,
+            "name": dev["name"],
+            "hostapi": api,
+            "default_samplerate": int(dev.get("default_samplerate") or SAMPLE_RATE),
+            "label": f"[{index}] {dev['name']} ({api})" if api else f"[{index}] {dev['name']}",
+        }
+        if dev.get("max_input_channels", 0) > 0:
+            inputs.append(entry)
+        if dev.get("max_output_channels", 0) > 0:
+            outputs.append(entry)
+    return inputs, outputs, ""
+
+
+def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample mono int16 PCM (soxr if available, else linear interp)."""
+    if src_rate == dst_rate or not pcm or np is None:
+        return pcm
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if soxr is not None:
+        out = soxr.resample(samples, src_rate, dst_rate)
+    else:
+        out_len = max(1, int(round(len(samples) * dst_rate / src_rate)))
+        out = np.interp(
+            np.linspace(0, len(samples) - 1, out_len),
+            np.arange(len(samples)), samples,
+        )
+    return (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+class RVCLinkApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("RVCLink — 云端实时变声 (重构版)")
+        self.geometry("1180x800")
+        self.minsize(1000, 660)
+        self.configure(bg=BG)
+
+        self.config_data = load_config()
+        self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
+        self.client: RVCClient | None = None
+        self.tunnel: cloud_mod.SSHTunnel | None = None
+        self.remote_models: list = []
+        self.model_rows: dict = {}
+        self.input_devices: list = []
+        self.output_devices: list = []
+        self.streaming = False
+        self.audio_active = False
+        self._ping_inflight = False
+        self._debounce_id = None
+        self._audio_seq = 0
+        self._send_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=64)
+        self._send_thread: threading.Thread | None = None
+        self._in_stream = None
+        self._out_stream = None
+        self._out_buffer = bytearray()
+        self._out_lock = threading.Lock()
+        self._out_rate = SAMPLE_RATE
+        self.dropped_blocks = 0
+        self.underruns = 0
+        self.last_inference_ms: float | None = None
+
+        self._init_vars()
+        self._init_styles()
+        self._build_layout()
+        self.refresh_devices(silent=True)
+        self.refresh_model_list()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._poll_ui_queue)
+        self.after(2000, self._ping_tick)
+
+    # ------------------------------------------------------------------ vars
+    def _init_vars(self) -> None:
+        cfg = self.config_data
+        self.server_host = tk.StringVar(value=str(cfg.get("server_host", "127.0.0.1")))
+        self.server_port = tk.StringVar(value=str(cfg.get("server_port", 8765)))
+        self.server_token = tk.StringVar(value="")  # session-only secret
+        self.mic_choice = tk.StringVar(value=str(cfg.get("mic_device", "")))
+        self.output_choice = tk.StringVar(value=str(cfg.get("output_device", "")))
+        self.wasapi_exclusive = tk.BooleanVar(value=bool(cfg.get("wasapi_exclusive", False)))
+        self.local_models_dir = tk.StringVar(
+            value=str(cfg.get("local_models_dir") or Path.home() / "RVCLinkModels"))
+        self.tunnel_info = tk.StringVar(value="SSH 隧道: 未建立 (云端页可建立, 或直连服务器地址)")
+        self.status_text = tk.StringVar(value="就绪")
+        self.latency_vars = {
+            key: tk.StringVar(value="—")
+            for key in ("e2e", "rtt", "inference", "buffer", "drops")
+        }
+        params = clamp_params(cfg.get("params", {}))
+        self.param_vars = {
+            d["key"]: tk.DoubleVar(value=float(params[d["key"]])) for d in PARAM_DEFS
+        }
+        self.f0_method = tk.StringVar(value=params["f0_method"])
+        for var in list(self.param_vars.values()) + [self.f0_method]:
+            var.trace_add("write", lambda *_a: self._on_param_changed())
+
+        self.cloud_host = tk.StringVar(value=str(cfg.get("cloud_host", "")))
+        self.cloud_port = tk.StringVar(value=str(cfg.get("cloud_port", 22)))
+        self.cloud_user = tk.StringVar(value=str(cfg.get("cloud_user", "root")))
+        self.cloud_password = tk.StringVar(value="")  # session-only secret
+        self.cloud_key_path = tk.StringVar(value=str(cfg.get("cloud_key_path", "")))
+        self.cloud_install_dir = tk.StringVar(
+            value=str(cfg.get("cloud_install_dir", cloud_mod.DEFAULT_INSTALL_DIR)))
+        self.gpu_type = tk.StringVar(
+            value=normalize_gpu_type(cfg.get("gpu_type")))
+        self.gpu_package_info = tk.StringVar(value="")
+        self._update_gpu_package_info()
+        self.gpu_type.trace_add(
+            "write", lambda *_a: self._update_gpu_package_info())
+        self.ssh_command = tk.StringVar(value="")
+        self.autodl_token = tk.StringVar(value="")  # session-only secret
+        self.autodl_endpoint = tk.StringVar(value=str(cfg.get("autodl_endpoint", "")))
+        self.autodl_result = tk.StringVar(value="余额: 未查询")
+
+    def _init_styles(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(".", background=BG, foreground=FG, font=("TkDefaultFont", 10))
+        style.configure("TFrame", background=BG)
+        style.configure("Panel.TFrame", background=PANEL)
+        style.configure("TLabel", background=BG, foreground=FG)
+        style.configure("Panel.TLabel", background=PANEL, foreground=FG)
+        style.configure("Muted.TLabel", background=BG, foreground=MUTED)
+        style.configure("PanelMuted.TLabel", background=PANEL, foreground=MUTED)
+        style.configure("Title.TLabel", background=BG, foreground=PINK,
+                        font=("TkDefaultFont", 16, "bold"))
+        style.configure("Section.TLabel", background=PANEL, foreground=PINK,
+                        font=("TkDefaultFont", 11, "bold"))
+        style.configure("TButton", background=PANEL_ALT, foreground=FG,
+                        bordercolor=BORDER, padding=(10, 5))
+        style.map("TButton", background=[("active", BORDER)])
+        style.configure("Accent.TButton", background=PINK, foreground="#ffffff",
+                        font=("TkDefaultFont", 11, "bold"), padding=(14, 8))
+        style.map("Accent.TButton", background=[("active", PINK_DARK)])
+        style.configure("Nav.TButton", background=PANEL, foreground=FG,
+                        padding=(12, 12), font=("TkDefaultFont", 12))
+        style.configure("NavActive.TButton", background=PINK, foreground="#ffffff",
+                        padding=(12, 12), font=("TkDefaultFont", 12, "bold"))
+        style.configure("TEntry", fieldbackground=PANEL_ALT, foreground=FG,
+                        insertcolor=FG, bordercolor=BORDER)
+        style.configure("TCombobox", fieldbackground=PANEL_ALT, foreground=FG,
+                        arrowcolor=PINK)
+        style.configure("TCheckbutton", background=PANEL, foreground=FG)
+        style.configure("TNotebook", background=BG, bordercolor=BORDER)
+        style.configure("TNotebook.Tab", background=PANEL, foreground=FG,
+                        padding=(14, 6))
+        style.map("TNotebook.Tab", background=[("selected", PINK)],
+                  foreground=[("selected", "#ffffff")])
+        style.configure("Treeview", background=PANEL_ALT, foreground=FG,
+                        fieldbackground=PANEL_ALT, rowheight=24)
+        style.configure("Treeview.Heading", background=PANEL, foreground=PINK)
+        style.map("Treeview", background=[("selected", PINK_DARK)])
+        style.configure("Horizontal.TScale", background=PANEL, troughcolor=PANEL_ALT)
+        style.configure("TSpinbox", fieldbackground=PANEL_ALT, foreground=FG)
+
+    # --------------------------------------------------------------- layout
+    def _build_layout(self) -> None:
+        nav = tk.Frame(self, bg=PANEL, width=150)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        ttk.Label(nav, text="RVCLink", style="Title.TLabel").pack(pady=(18, 2))
+        ttk.Label(nav, text="云端实时变声", style="PanelMuted.TLabel").pack(pady=(0, 18))
+        self.nav_buttons = {}
+        for key, label in (("voice", "🎙 变声"), ("params", "🎚 参数"), ("cloud", "☁ 云端")):
+            btn = ttk.Button(nav, text=label, style="Nav.TButton",
+                             command=lambda k=key: self.show_page(k))
+            btn.pack(fill="x", padx=10, pady=4)
+            self.nav_buttons[key] = btn
+        ttk.Label(nav, text="重构版 · 干净室实现\n令牌/密码仅存会话内存",
+                  style="PanelMuted.TLabel", justify="left").pack(
+                      side="bottom", padx=10, pady=14, anchor="w")
+
+        main = tk.Frame(self, bg=BG)
+        main.pack(side="left", fill="both", expand=True)
+        self.pages = {}
+        for key in ("voice", "params", "cloud"):
+            page = tk.Frame(main, bg=BG)
+            page.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.pages[key] = page
+        self._build_voice_page(self.pages["voice"])
+        self._build_params_page(self.pages["params"])
+        self._build_cloud_page(self.pages["cloud"])
+
+        status = tk.Frame(self, bg=PANEL)
+        status.pack(side="bottom", fill="x")
+        ttk.Label(status, textvariable=self.status_text,
+                  style="PanelMuted.TLabel").pack(side="left", padx=10, pady=4)
+        self.show_page("voice")
+
+    def show_page(self, key: str) -> None:
+        self.pages[key].tkraise()
+        for name, btn in self.nav_buttons.items():
+            btn.configure(style="NavActive.TButton" if name == key else "Nav.TButton")
+        self.current_page = key
+
+    # ------------------------------------------------------------ UI helpers
+    def _section(self, parent, title: str) -> tk.Frame:
+        frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER,
+                         highlightthickness=1)
+        frame.pack(fill="x", padx=12, pady=6)
+        ttk.Label(frame, text=title, style="Section.TLabel").pack(
+            anchor="w", padx=10, pady=(8, 4))
+        return frame
+
+    def _field(self, parent, label: str, var, width: int = 22,
+               show: str | None = None) -> ttk.Entry:
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text=label, style="Panel.TLabel", width=14).pack(side="left")
+        entry = ttk.Entry(row, textvariable=var, width=width, show=show or "")
+        entry.pack(side="left", fill="x", expand=True)
+        return entry
+
+    def set_status(self, text: str) -> None:
+        self.status_text.set(text)
+
+    def _poll_ui_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.ui_queue.get_nowait()
+                if kind == "status":
+                    self.set_status(payload)
+                elif kind == "log":
+                    self._append_cloud_log(payload)
+                elif kind == "models":
+                    self.remote_models = payload
+                    self.refresh_model_list()
+                elif kind == "stats":
+                    inference = payload.get("inference_ms")
+                    if inference is not None:
+                        self.last_inference_ms = float(inference)
+                    self._update_latency_panel()
+                elif kind == "error_dialog":
+                    messagebox.showerror("RVCLink", payload)
+                elif kind == "info_dialog":
+                    messagebox.showinfo("RVCLink", payload)
+                elif kind == "confirm_host_key":
+                    hostname, key_name, fingerprint, event, box = payload
+                    box["ok"] = messagebox.askyesno(
+                        "确认 SSH 主机密钥",
+                        f"首次连接 {hostname}, 未在 known_hosts 中找到其密钥。\n\n"
+                        f"密钥类型: {key_name}\n指纹: {fingerprint}\n\n"
+                        "请与云厂商控制台显示的指纹核对一致后再信任。是否信任并保存?")
+                    event.set()
+                elif kind == "call":
+                    payload()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_ui_queue)
+
+    def run_async(self, label: str, fn, on_done=None) -> None:
+        """Run fn() in a thread; on_done(result) runs on the UI thread."""
+        self.set_status(f"{label}…")
+
+        def worker():
+            try:
+                result = fn()
+            except Exception as exc:
+                self.ui_queue.put(("status", f"{label}失败: {exc}"))
+                self.ui_queue.put(("error_dialog", f"{label}失败:\n{exc}"))
+                return
+            self.ui_queue.put(("status", f"{label}完成"))
+            if on_done:
+                self.ui_queue.put(("call", lambda: on_done(result)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_host_key(self, hostname, key_name, fingerprint) -> bool:
+        event = threading.Event()
+        box: dict = {}
+        self.ui_queue.put(("confirm_host_key",
+                           (hostname, key_name, fingerprint, event, box)))
+        event.wait(timeout=180)
+        return bool(box.get("ok"))
+
+    # ------------------------------------------------------------ 变声 page
+    def _build_voice_page(self, page) -> None:
+        conn = self._section(page, "云端连接")
+        row = tk.Frame(conn, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="服务器地址", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Entry(row, textvariable=self.server_host, width=24).pack(side="left")
+        ttk.Label(row, text="端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(row, textvariable=self.server_port, width=8).pack(side="left")
+        ttk.Label(row, text="令牌", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(row, textvariable=self.server_token, width=24, show="*").pack(
+            side="left", fill="x", expand=True)
+        row2 = tk.Frame(conn, bg=PANEL)
+        row2.pack(fill="x", padx=10, pady=(2, 4))
+        ttk.Button(row2, text="测试连接", command=self.test_connection).pack(side="left")
+        ttk.Button(row2, text="设备列表", command=self.show_device_list).pack(
+            side="left", padx=6)
+        ttk.Button(row2, text="保存配置", command=lambda: self.save_config_ui()).pack(
+            side="left", padx=6)
+        ttk.Button(row2, text="载入配置", command=lambda: self.load_config_ui()).pack(
+            side="left")
+        ttk.Label(conn, textvariable=self.tunnel_info,
+                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+
+        models = self._section(page, "模型")
+        self.model_tree = ttk.Treeview(
+            models, columns=("name", "source", "size", "state"),
+            show="headings", height=7)
+        for col, text, width in (("name", "名称", 340), ("source", "来源", 90),
+                                 ("size", "大小", 120), ("state", "状态", 140)):
+            self.model_tree.heading(col, text=text)
+            self.model_tree.column(col, width=width)
+        self.model_tree.pack(fill="x", padx=10, pady=4)
+        btns = tk.Frame(models, bg=PANEL)
+        btns.pack(fill="x", padx=10, pady=(0, 8))
+        for text, cmd in (("导入模型", self.import_model),
+                          ("上传到云端", self.upload_selected_model),
+                          ("使用", self.use_selected_model),
+                          ("删除", self.delete_selected_model),
+                          ("打开目录", self.open_models_dir),
+                          ("刷新云端模型", self.refresh_remote_models)):
+            ttk.Button(btns, text=text, command=cmd).pack(side="left", padx=3)
+
+        devices = self._section(page, "音频设备")
+        row = tk.Frame(devices, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="麦克风", style="Panel.TLabel", width=14).pack(side="left")
+        self.mic_combo = ttk.Combobox(row, textvariable=self.mic_choice, state="readonly")
+        self.mic_combo.pack(side="left", fill="x", expand=True)
+        row = tk.Frame(devices, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="输出", style="Panel.TLabel", width=14).pack(side="left")
+        self.output_combo = ttk.Combobox(row, textvariable=self.output_choice,
+                                         state="readonly")
+        self.output_combo.pack(side="left", fill="x", expand=True)
+        row = tk.Frame(devices, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=(2, 8))
+        ttk.Checkbutton(row, text="WASAPI 独占模式 (Windows)",
+                        variable=self.wasapi_exclusive).pack(side="left")
+        ttk.Button(row, text="刷新设备",
+                   command=lambda: self.refresh_devices()).pack(side="left", padx=10)
+        self.device_note = tk.StringVar(value="")
+        ttk.Label(devices, textvariable=self.device_note,
+                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 6))
+
+        latency = self._section(page, "实时延迟")
+        row = tk.Frame(latency, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=(2, 8))
+        for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
+                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
+                           ("drops", "丢块/欠载")):
+            cell = tk.Frame(row, bg=PANEL)
+            cell.pack(side="left", expand=True, fill="x")
+            ttk.Label(cell, text=label, style="PanelMuted.TLabel").pack()
+            ttk.Label(cell, textvariable=self.latency_vars[key],
+                      style="Panel.TLabel",
+                      font=("TkDefaultFont", 12, "bold")).pack()
+
+        self.start_button = ttk.Button(page, text="▶ 开始变声", style="Accent.TButton",
+                                       command=self.toggle_streaming)
+        self.start_button.pack(fill="x", padx=12, pady=10)
+
+    # ------------------------------------------------------------- devices
+    def refresh_devices(self, silent: bool = False) -> None:
+        self.input_devices, self.output_devices, error = list_audio_devices()
+        self.mic_combo.configure(values=[d["label"] for d in self.input_devices])
+        self.output_combo.configure(values=[d["label"] for d in self.output_devices])
+        if self.input_devices and self.mic_choice.get() not in [
+                d["label"] for d in self.input_devices]:
+            self.mic_choice.set(self.input_devices[0]["label"])
+        if self.output_devices and self.output_choice.get() not in [
+                d["label"] for d in self.output_devices]:
+            self.output_choice.set(self.output_devices[0]["label"])
+        if error:
+            self.device_note.set(error)
+            if not silent:
+                self.set_status(error)
+        else:
+            self.device_note.set(
+                f"输入设备 {len(self.input_devices)} 个, 输出设备 {len(self.output_devices)} 个")
+            if not silent:
+                self.set_status("设备已刷新")
+
+    def show_device_list(self) -> None:
+        self.refresh_devices(silent=True)
+        window = tk.Toplevel(self)
+        window.title("音频设备列表")
+        window.geometry("640x420")
+        window.configure(bg=BG)
+        text = tk.Text(window, bg=PANEL, fg=FG, wrap="none")
+        text.pack(fill="both", expand=True, padx=10, pady=10)
+        if sd is None:
+            text.insert("end", "未安装 sounddevice, 无法枚举设备。\n"
+                               "请执行: pip install sounddevice\n")
+        else:
+            text.insert("end", "== 输入设备 (麦克风) ==\n")
+            for dev in self.input_devices:
+                text.insert("end", f"{dev['label']}  默认采样率 {dev['default_samplerate']} Hz\n")
+            text.insert("end", "\n== 输出设备 ==\n")
+            for dev in self.output_devices:
+                text.insert("end", f"{dev['label']}  默认采样率 {dev['default_samplerate']} Hz\n")
+            if not self.input_devices and not self.output_devices:
+                text.insert("end", "未发现任何音频设备。\n")
+        text.configure(state="disabled")
+
+    def _selected_device(self, devices: list, label: str):
+        for dev in devices:
+            if dev["label"] == label:
+                return dev
+        return devices[0] if devices else None
+
+    # -------------------------------------------------------------- models
+    def _local_models(self) -> list:
+        directory = Path(self.local_models_dir.get()).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        entries = {}
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and path.suffix.lower() in (".pth", ".index"):
+                entry = entries.setdefault(path.stem, {
+                    "name": path.stem, "source": "本地", "size": 0,
+                    "state": "本地可用", "files": []})
+                entry["size"] += path.stat().st_size
+                entry["files"].append(str(path))
+        return list(entries.values())
+
+    @staticmethod
+    def _format_size(size: int) -> str:
+        value = float(size)
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024 or unit == "GB":
+                return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+            value /= 1024
+        return f"{value:.1f} GB"
+
+    def refresh_model_list(self) -> None:
+        if not hasattr(self, "model_tree"):
+            return
+        selected = self._selected_model_entry()
+        for iid in self.model_tree.get_children():
+            self.model_tree.delete(iid)
+        self.model_rows = {}
+        rows = self._local_models() + list(self.remote_models)
+        for idx, entry in enumerate(rows):
+            iid = f"m{idx}"
+            self.model_rows[iid] = entry
+            self.model_tree.insert("", "end", iid=iid, values=(
+                entry.get("name", "?"), entry.get("source", "?"),
+                self._format_size(int(entry.get("size", 0))),
+                entry.get("state", "?")))
+            if selected and entry.get("name") == selected.get("name") \
+                    and entry.get("source") == selected.get("source"):
+                self.model_tree.selection_set(iid)
+
+    def _selected_model_entry(self):
+        if not hasattr(self, "model_tree"):
+            return None
+        selection = self.model_tree.selection()
+        if not selection:
+            return None
+        return self.model_rows.get(selection[0])
+
+    def import_model(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="导入模型 (.pth / .index)",
+            filetypes=[("RVC 模型", "*.pth *.index"), ("所有文件", "*.*")])
+        if not paths:
+            return
+        directory = Path(self.local_models_dir.get()).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        copied = []
+        for path in paths:
+            dest = directory / Path(path).name
+            shutil.copy2(path, dest)
+            copied.append(dest.name)
+        self.refresh_model_list()
+        self.set_status(f"已导入本地模型目录: {', '.join(copied)}")
+
+    def open_models_dir(self) -> None:
+        directory = Path(self.local_models_dir.get()).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(directory))  # noqa: S606 - user-chosen dir
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(directory)])
+            else:
+                subprocess.Popen(["xdg-open", str(directory)])
+        except OSError as exc:
+            messagebox.showerror("打开目录失败", str(exc))
+
+    def refresh_remote_models(self) -> None:
+        def work():
+            client = self._ensure_client()
+            return client.request_models()
+        self.run_async("刷新云端模型", work,
+                       on_done=lambda models: self._set_remote_models(models))
+
+    def _set_remote_models(self, models) -> None:
+        self.remote_models = models
+        self.refresh_model_list()
+        self.set_status(f"云端模型 {len(models)} 个")
+
+    def upload_selected_model(self) -> None:
+        entry = self._selected_model_entry()
+        if entry is None:
+            messagebox.showinfo("上传到云端", "请先在模型列表中选择一个本地模型")
+            return
+        if entry.get("source") != "本地":
+            messagebox.showinfo("上传到云端", "该模型已在云端, 无需上传")
+            return
+        self._upload_entry(entry)
+
+    def _upload_entry(self, entry, then_use: bool = False) -> None:
+        files = [Path(p) for p in entry.get("files", [])]
+        files.sort(key=lambda p: 0 if p.suffix.lower() == ".pth" else 1)
+
+        def work():
+            client = self._ensure_client()
+            for path in files:
+                def progress(sent, total, name=path.name):
+                    pct = sent * 100 // max(total, 1)
+                    self.ui_queue.put(("status", f"上传 {name}: {pct}%"))
+                client.upload_model(path, progress=progress)
+            models = client.request_models()
+            state = client.set_model(entry["name"]) if then_use else None
+            return models, state
+
+        def done(result):
+            models, state = result
+            self._set_remote_models(models)
+            if state is not None:
+                self.set_status(state.get("message", "已切换模型"))
+            else:
+                self.set_status(f"模型 {entry['name']} 已上传到云端")
+
+        self.run_async(f"上传模型 {entry['name']}", work, on_done=done)
+
+    def use_selected_model(self) -> None:
+        entry = self._selected_model_entry()
+        if entry is None:
+            messagebox.showinfo("使用模型", "请先选择一个模型")
+            return
+        if entry.get("source") == "本地":
+            if messagebox.askyesno(
+                    "使用模型",
+                    f"本地模型 {entry['name']} 需要先上传到云端才能使用。是否上传并使用?"):
+                self._upload_entry(entry, then_use=True)
+            return
+
+        def work():
+            client = self._ensure_client()
+            state = client.set_model(entry["name"])
+            return state, client.request_models()
+
+        def done(result):
+            state, models = result
+            self._set_remote_models(models)
+            if state.get("ok"):
+                self.set_status(state.get("message", "已切换模型"))
+            else:
+                messagebox.showerror("使用模型失败", state.get("message", "未知错误"))
+
+        self.run_async(f"切换模型 {entry['name']}", work, on_done=done)
+
+    def delete_selected_model(self) -> None:
+        entry = self._selected_model_entry()
+        if entry is None:
+            messagebox.showinfo("删除模型", "请先选择一个模型")
+            return
+        if not messagebox.askyesno(
+                "删除模型",
+                f"确定删除{entry.get('source')}模型 {entry['name']} 吗? 此操作不可恢复。"):
+            return
+        if entry.get("source") == "本地":
+            for path in entry.get("files", []):
+                Path(path).unlink(missing_ok=True)
+            self.refresh_model_list()
+            self.set_status(f"已删除本地模型 {entry['name']}")
+            return
+
+        def work():
+            client = self._ensure_client()
+            state = client.delete_model(entry["name"])
+            return state, client.request_models()
+
+        def done(result):
+            state, models = result
+            self._set_remote_models(models)
+            self.set_status(state.get("message", "已删除"))
+
+        self.run_async(f"删除云端模型 {entry['name']}", work, on_done=done)
+
+    # ---------------------------------------------------------- connection
+    def _server_address(self):
+        host = self.server_host.get().strip() or "127.0.0.1"
+        try:
+            port = int(self.server_port.get())
+        except ValueError:
+            raise ClientError(f"端口不合法: {self.server_port.get()!r}")
+        return host, port
+
+    def _make_client(self) -> RVCClient:
+        host, port = self._server_address()
+        return RVCClient(
+            host, port, token=self.server_token.get(),
+            on_audio=self._on_audio_out,
+            on_stats=lambda meta: self.ui_queue.put(("stats", meta)),
+            on_models=lambda models: self.ui_queue.put(("models", models)),
+            on_error=lambda meta: self.ui_queue.put(
+                ("status", f"服务端错误: {meta.get('message', '')}")),
+            on_disconnect=lambda reason: self.ui_queue.put(
+                ("call", lambda: self._on_disconnected(reason))),
+        )
+
+    def _ensure_client(self) -> RVCClient:
+        """Connect (if needed) + HELLO + CONFIG. Safe from worker threads."""
+        host, port = self._server_address()
+        if self.client is not None and self.client.connected \
+                and self.client.host == host and self.client.port == port \
+                and self.client.token == self.server_token.get():
+            return self.client
+        if self.client is not None:
+            self.client.disconnect()
+        client = self._make_client()
+        client.connect()
+        self.client = client
+        client.send_config(self.current_server_config())
+        self.ui_queue.put(("models", client.models))
+        return client
+
+    def _on_disconnected(self, reason: str) -> None:
+        if self.streaming:
+            self.set_status(f"连接已断开: {reason}")
+            self._stop_streaming_ui()
+
+    def test_connection(self) -> None:
+        def work():
+            host, port = self._server_address()
+            tcp_ms = test_tcp_connection(host, port)
+            probe = self._make_client()
+            try:
+                ready = probe.connect(timeout=8.0)
+            finally:
+                probe.disconnect()
+            return tcp_ms, ready
+
+        def done(result):
+            tcp_ms, ready = result
+            self.set_status(
+                f"连接成功: TCP {tcp_ms:.0f} ms, 引擎 {ready.get('engine', '?')}, "
+                f"云端模型 {len(ready.get('models', []))} 个")
+            messagebox.showinfo(
+                "测试连接",
+                f"连接成功!\nTCP 建连: {tcp_ms:.0f} ms\n"
+                f"服务端版本: {ready.get('server_version', '?')}\n"
+                f"引擎: {ready.get('engine', '?')}\n"
+                f"云端模型: {len(ready.get('models', []))} 个")
+
+        self.run_async("测试连接", work, on_done=done)
+
+    # -------------------------------------------------------------- config
+    def current_params(self) -> dict:
+        params = {key: var.get() for key, var in self.param_vars.items()}
+        params["f0_method"] = self.f0_method.get()
+        return clamp_params(params)
+
+    def current_server_config(self) -> dict:
+        return build_server_config(self.current_params(), extensions=dict(EXTENSIONS))
+
+    def _gather_config(self) -> dict:
+        # NOTE: server_token / cloud_password / autodl_token are session
+        # secrets and are deliberately NOT gathered here.
+        return {
+            "server_host": self.server_host.get(),
+            "server_port": int(self.server_port.get() or 8765),
+            "mic_device": self.mic_choice.get(),
+            "output_device": self.output_choice.get(),
+            "wasapi_exclusive": bool(self.wasapi_exclusive.get()),
+            "local_models_dir": self.local_models_dir.get(),
+            "cloud_host": self.cloud_host.get(),
+            "cloud_port": int(self.cloud_port.get() or 22),
+            "cloud_user": self.cloud_user.get(),
+            "cloud_key_path": self.cloud_key_path.get(),
+            "cloud_install_dir": self.cloud_install_dir.get(),
+            "gpu_type": normalize_gpu_type(self.gpu_type.get()),
+            "tunnel_local_port": int(self.server_port.get() or 8765),
+            "autodl_endpoint": self.autodl_endpoint.get(),
+            "params": self.current_params(),
+        }
+
+    def save_config_ui(self, path=None) -> None:
+        try:
+            saved = save_config(self._gather_config(), path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("保存配置失败", str(exc))
+            return
+        self.set_status(f"配置已保存到 {saved} (不含令牌/密码)")
+
+    def load_config_ui(self, path=None) -> None:
+        if path is None:
+            path = filedialog.askopenfilename(
+                title="载入配置", initialdir=str(default_config_path().parent),
+                filetypes=[("JSON 配置", "*.json"), ("所有文件", "*.*")])
+            if not path:
+                return
+        cfg = load_config(Path(path))
+        self.config_data = cfg
+        self.server_host.set(str(cfg.get("server_host", "127.0.0.1")))
+        self.server_port.set(str(cfg.get("server_port", 8765)))
+        self.mic_choice.set(str(cfg.get("mic_device", "")))
+        self.output_choice.set(str(cfg.get("output_device", "")))
+        self.wasapi_exclusive.set(bool(cfg.get("wasapi_exclusive", False)))
+        self.local_models_dir.set(str(cfg.get("local_models_dir", "")))
+        self.cloud_host.set(str(cfg.get("cloud_host", "")))
+        self.cloud_port.set(str(cfg.get("cloud_port", 22)))
+        self.cloud_user.set(str(cfg.get("cloud_user", "root")))
+        self.cloud_key_path.set(str(cfg.get("cloud_key_path", "")))
+        self.cloud_install_dir.set(str(cfg.get("cloud_install_dir", "")))
+        self.gpu_type.set(normalize_gpu_type(cfg.get("gpu_type")))
+        self.autodl_endpoint.set(str(cfg.get("autodl_endpoint", "")))
+        params = clamp_params(cfg.get("params", {}))
+        for key, var in self.param_vars.items():
+            var.set(float(params[key]))
+        self.f0_method.set(params["f0_method"])
+        self.refresh_devices(silent=True)
+        self.refresh_model_list()
+        self.set_status(f"配置已载入: {path} (令牌/密码需重新填写)")
+
+    # ------------------------------------------------------- latency / ping
+    def _ping_tick(self) -> None:
+        if self.client is not None and self.client.connected \
+                and not self._ping_inflight:
+            self._ping_inflight = True
+
+            def work():
+                try:
+                    self.client.ping()
+                except Exception:
+                    pass
+                finally:
+                    self._ping_inflight = False
+                    self.ui_queue.put(("call", self._update_latency_panel))
+
+            threading.Thread(target=work, daemon=True).start()
+        self.after(2000, self._ping_tick)
+
+    def _update_latency_panel(self) -> None:
+        rtt = self.client.last_rtt_ms if self.client else None
+        inference = self.last_inference_ms
+        with self._out_lock:
+            buffer_bytes = len(self._out_buffer)
+        buffer_ms = buffer_bytes / 2 / max(self._out_rate, 1) * 1000.0
+        sample_ms = float(self.param_vars["sample_length"].get()) * 1000.0
+        self.latency_vars["rtt"].set(f"{rtt:.0f} ms" if rtt is not None else "—")
+        self.latency_vars["inference"].set(
+            f"{inference:.1f} ms" if inference is not None else "—")
+        self.latency_vars["buffer"].set(f"{buffer_ms:.0f} ms" if self.audio_active else "—")
+        self.latency_vars["drops"].set(f"{self.dropped_blocks}/{self.underruns}")
+        if rtt is not None and inference is not None:
+            e2e = sample_ms + rtt + inference + buffer_ms
+            self.latency_vars["e2e"].set(f"≈{e2e:.0f} ms")
+        else:
+            self.latency_vars["e2e"].set("—")
+
+    # ------------------------------------------------------------- streaming
+    def toggle_streaming(self) -> None:
+        if self.streaming:
+            self._stop_streaming()
+            return
+        self.start_button.configure(state="disabled")
+
+        def work():
+            client = self._ensure_client()
+            models = client.request_models()
+            return client.ready_info, models
+
+        def done(result):
+            ready, models = result
+            self._set_remote_models(models)
+            self.streaming = True
+            self.start_button.configure(state="normal", text="■ 停止变声")
+            missing = self._start_audio()
+            if missing:
+                self.set_status(
+                    f"已连接云端 (引擎 {ready.get('engine', '?')}), 但音频未启动: {missing}")
+                messagebox.showwarning(
+                    "已连接, 音频未启动",
+                    f"与云端的连接和参数下发已成功, 但本地音频无法启动:\n\n{missing}\n\n"
+                    "连接保持中, 可继续测试延迟/模型; 修复后停止并重新开始变声。")
+            else:
+                self.set_status("变声中… 麦克风音频正在经云端处理后播放")
+
+        def failed(_result=None):
+            self.start_button.configure(state="normal")
+
+        # run_async shows its own error dialog; re-enable the button via
+        # a status poll fallback if the worker raised.
+        original = self.run_async
+
+        def work_wrapped():
+            try:
+                return work()
+            except Exception:
+                self.ui_queue.put(("call", failed))
+                raise
+
+        original("开始变声 (连接云端)", work_wrapped, on_done=done)
+
+    def _start_audio(self) -> str:
+        """Start mic->server->speaker. Returns '' or what's missing."""
+        if sd is None:
+            return ("未安装 sounddevice (pip install sounddevice)。\n"
+                    "没有它无法采集麦克风/播放输出, 但连接、模型与参数功能不受影响。")
+        if np is None:
+            return "未安装 numpy (pip install numpy), 无法处理音频采样。"
+        self.refresh_devices(silent=True)
+        mic = self._selected_device(self.input_devices, self.mic_choice.get())
+        out = self._selected_device(self.output_devices, self.output_choice.get())
+        if mic is None:
+            return "未发现麦克风输入设备, 请检查设备连接后点「刷新设备」。"
+        if out is None:
+            return "未发现音频输出设备, 请检查设备连接后点「刷新设备」。"
+        in_rate = mic["default_samplerate"] or SAMPLE_RATE
+        self._out_rate = out["default_samplerate"] or SAMPLE_RATE
+        block = int(in_rate * float(self.param_vars["sample_length"].get()))
+        block = max(512, min(block, in_rate))
+        extra = None
+        if self.wasapi_exclusive.get() and hasattr(sd, "WasapiSettings"):
+            extra = sd.WasapiSettings(exclusive=True)
+        self.dropped_blocks = 0
+        self.underruns = 0
+        with self._out_lock:
+            self._out_buffer.clear()
+        try:
+            self._out_stream = sd.RawOutputStream(
+                samplerate=self._out_rate, blocksize=0, device=out["index"],
+                channels=1, dtype="int16", callback=self._output_callback,
+                extra_settings=extra)
+            self._in_stream = sd.RawInputStream(
+                samplerate=in_rate, blocksize=block, device=mic["index"],
+                channels=1, dtype="int16",
+                callback=lambda data, frames, t, s: self._input_callback(
+                    data, in_rate, s),
+                extra_settings=extra)
+            self._out_stream.start()
+            self._in_stream.start()
+        except Exception as exc:
+            self._stop_audio()
+            hint = ""
+            if self.wasapi_exclusive.get():
+                hint = "\n提示: 已开启 WASAPI 独占, 可关闭后重试。"
+            return f"音频设备打开失败: {exc}{hint}"
+        self.audio_active = True
+        self._send_thread = threading.Thread(target=self._audio_send_loop,
+                                             daemon=True, name="rvc-audio-send")
+        self._send_thread.start()
+        return ""
+
+    def _input_callback(self, data, in_rate: int, status) -> None:
+        if status:
+            self.dropped_blocks += 1
+        pcm = resample_int16(bytes(data), in_rate, SAMPLE_RATE)
+        try:
+            self._send_queue.put_nowait(pcm)
+        except queue.Full:
+            self.dropped_blocks += 1
+
+    def _audio_send_loop(self) -> None:
+        while self.audio_active and self.client is not None and self.client.connected:
+            try:
+                pcm = self._send_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._audio_seq += 1
+            try:
+                self.client.send_audio(pcm, self._audio_seq, SAMPLE_RATE)
+            except Exception:
+                break
+
+    def _on_audio_out(self, meta: dict, pcm: bytes) -> None:
+        """Receiver-thread callback: enqueue processed audio for playback."""
+        if meta.get("inference_ms") is not None:
+            self.last_inference_ms = float(meta["inference_ms"])
+        volume = float(self.param_vars["local_output_volume"].get())
+        if np is not None and volume != 1.0 and pcm:
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+            pcm = (np.clip(samples * volume, -32768, 32767)).astype("<i2").tobytes()
+        pcm = resample_int16(pcm, SAMPLE_RATE, self._out_rate)
+        with self._out_lock:
+            # Cap the playback buffer at ~2 s; drop oldest audio rather
+            # than letting latency grow without bound.
+            max_bytes = self._out_rate * 2 * 2
+            self._out_buffer.extend(pcm)
+            if len(self._out_buffer) > max_bytes:
+                del self._out_buffer[: len(self._out_buffer) - max_bytes]
+                self.dropped_blocks += 1
+
+    def _output_callback(self, outdata, frames, _time_info, status) -> None:
+        needed = frames * 2
+        with self._out_lock:
+            chunk = bytes(self._out_buffer[:needed])
+            del self._out_buffer[:needed]
+        if len(chunk) < needed:
+            self.underruns += 1
+            chunk += b"\x00" * (needed - len(chunk))
+        outdata[:] = chunk
+
+    def _stop_audio(self) -> None:
+        self.audio_active = False
+        for stream in (self._in_stream, self._out_stream):
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+        self._in_stream = None
+        self._out_stream = None
+        with self._out_lock:
+            self._out_buffer.clear()
+
+    def _stop_streaming_ui(self) -> None:
+        self.streaming = False
+        self._stop_audio()
+        self.start_button.configure(state="normal", text="▶ 开始变声")
+
+    def _stop_streaming(self) -> None:
+        self._stop_streaming_ui()
+        if self.client is not None:
+            client, self.client = self.client, None
+            threading.Thread(target=client.disconnect, daemon=True).start()
+        self.set_status("已停止变声并断开连接")
+
+    # ------------------------------------------------------------ 参数 page
+    def _build_params_page(self, page) -> None:
+        presets = self._section(page, "预设")
+        row = tk.Frame(presets, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=(2, 8))
+        for name in PRESET_NAMES:
+            ttk.Button(row, text=name,
+                       command=lambda n=name: self.apply_preset_ui(n)).pack(
+                           side="left", padx=3)
+        ttk.Label(presets, text="预设只调整采样/流式相关参数, 不改变音调等音色参数; "
+                                "自动调优按当前网络往返延迟选择。修改后自动下发并保存。",
+                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+
+        notebook = ttk.Notebook(page)
+        notebook.pack(fill="both", expand=True, padx=12, pady=6)
+        self.param_notebook = notebook
+        tabs = {}
+        for key, label in (("basic", "基础"), ("rvc", "RVC参数"),
+                           ("streaming", "流式高级")):
+            tab = tk.Frame(notebook, bg=PANEL)
+            notebook.add(tab, text=label)
+            tabs[key] = tab
+        for definition in PARAM_DEFS:
+            self._param_row(tabs[definition["page"]], definition)
+        # 音高算法 lives on the 基础 tab per the specification.
+        row = tk.Frame(tabs["basic"], bg=PANEL)
+        row.pack(fill="x", padx=10, pady=4)
+        ttk.Label(row, text="音高算法", style="Panel.TLabel", width=22).pack(side="left")
+        ttk.Combobox(row, textvariable=self.f0_method, values=F0_METHODS,
+                     state="readonly", width=12).pack(side="left")
+        ttk.Label(row, text="pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)",
+                  style="PanelMuted.TLabel").pack(side="left", padx=8)
+
+    def _param_row(self, parent, definition: dict) -> None:
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=3)
+        ttk.Label(row, text=definition["label"], style="Panel.TLabel",
+                  width=22).pack(side="left")
+        var = self.param_vars[definition["key"]]
+        scale = ttk.Scale(row, from_=definition["min"], to=definition["max"],
+                          variable=var, orient="horizontal")
+        scale.pack(side="left", fill="x", expand=True, padx=6)
+        spin = ttk.Spinbox(row, from_=definition["min"], to=definition["max"],
+                           increment=definition["step"], textvariable=var, width=9)
+        spin.pack(side="left")
+        ttk.Label(row, text=definition["unit"], style="PanelMuted.TLabel",
+                  width=5).pack(side="left")
+        ttk.Label(parent, text=definition["desc"], style="PanelMuted.TLabel").pack(
+            anchor="w", padx=190)
+
+    def apply_preset_ui(self, name: str) -> None:
+        rtt = self.client.last_rtt_ms if self.client else None
+        params = apply_preset(self.current_params(), name, rtt_ms=rtt)
+        for key, var in self.param_vars.items():
+            if key in params:
+                var.set(float(params[key]))
+        chosen = preset_for_latency(rtt) if name == "自动调优" else name
+        self.set_status(f"已应用预设「{chosen}」" +
+                        (f" (往返 {rtt:.0f} ms)" if name == "自动调优" and rtt else ""))
+
+    def _on_param_changed(self) -> None:
+        """Debounce: persist locally and push CONFIG when connected."""
+        if self._debounce_id is not None:
+            try:
+                self.after_cancel(self._debounce_id)
+            except tk.TclError:
+                pass
+        self._debounce_id = self.after(400, self._flush_param_change)
+
+    def _flush_param_change(self) -> None:
+        self._debounce_id = None
+        try:
+            save_config(self._gather_config())
+        except (OSError, ValueError):
+            pass
+        if self.client is not None and self.client.connected:
+            config = self.current_server_config()
+
+            def work():
+                try:
+                    self.client.send_config(config)
+                    self.ui_queue.put(("status", "参数已下发云端"))
+                except Exception as exc:
+                    self.ui_queue.put(("status", f"参数下发失败: {exc}"))
+
+            threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ 云端 page
+    def _update_gpu_package_info(self) -> None:
+        package = cloud_mod.package_for_gpu_type(self.gpu_type.get())
+        self.gpu_package_info.set(
+            f"一键部署将在服务器上下载魔塔包 {package['filename']}"
+            " 并解压到安装目录 (断点续传)。")
+
+    def _build_cloud_page(self, page) -> None:
+        ssh = self._section(page, "云服务器 (SSH)")
+        row = tk.Frame(ssh, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="主机", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Entry(row, textvariable=self.cloud_host, width=30).pack(
+            side="left", fill="x", expand=True)
+        ttk.Label(row, text="端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(row, textvariable=self.cloud_port, width=8).pack(side="left")
+        ttk.Label(row, text="用户", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(row, textvariable=self.cloud_user, width=12).pack(side="left")
+        self._field(ssh, "密码", self.cloud_password, show="*")
+        row = tk.Frame(ssh, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="私钥路径", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Entry(row, textvariable=self.cloud_key_path).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="浏览", command=self._browse_key).pack(side="left", padx=6)
+        row = tk.Frame(ssh, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="登录指令", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Entry(row, textvariable=self.ssh_command).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="识别登录指令",
+                   command=self.recognize_ssh_command).pack(side="left", padx=6)
+        self._field(ssh, "安装目录", self.cloud_install_dir)
+        ttk.Label(ssh, text="密码仅保存在本次会话内存中, 不写入配置文件; "
+                            "未知主机密钥会弹窗确认指纹后才信任。",
+                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+
+        gpu = self._section(page, "显卡类型与 RVC 包 (魔塔)")
+        row = tk.Frame(gpu, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="显卡类型", style="Panel.TLabel", width=14).pack(
+            side="left")
+        for gpu_type in GPU_TYPES:
+            ttk.Radiobutton(row, text=gpu_type, value=gpu_type,
+                            variable=self.gpu_type).pack(side="left", padx=6)
+        ttk.Button(row, text="检测显卡", command=self.cloud_detect_gpu).pack(
+            side="left", padx=10)
+        ttk.Label(gpu, textvariable=self.gpu_package_info,
+                  style="PanelMuted.TLabel", wraplength=900).pack(
+                      anchor="w", padx=10, pady=(2, 2))
+        ttk.Label(gpu,
+                  text="普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
+                       "5060/5070/5080/5090。「检测显卡」通过 SSH 运行 "
+                       "nvidia-smi 并自动选中推荐类型, 你仍可手动改选, "
+                       "部署时以手动选择为准。",
+                  style="PanelMuted.TLabel", wraplength=900).pack(
+                      anchor="w", padx=10, pady=(0, 8))
+
+        actions = self._section(page, "部署与服务")
+        grid = tk.Frame(actions, bg=PANEL)
+        grid.pack(fill="x", padx=10, pady=(2, 8))
+        buttons = [
+            ("测试连接", self.cloud_test, None),
+            ("一键部署并启动云端", self.cloud_deploy, "Accent.TButton"),
+            ("启动", lambda: self.cloud_service("start"), None),
+            ("停止", lambda: self.cloud_service("stop"), None),
+            ("重启", lambda: self.cloud_service("restart"), None),
+            ("刷新状态", lambda: self.cloud_service("status"), None),
+            ("环境修复", self.cloud_repair, None),
+            ("下载日志", self.cloud_download_log, None),
+            ("建立隧道", self.cloud_toggle_tunnel, None),
+            ("删除部署", self.cloud_delete, None),
+        ]
+        self.tunnel_button = None
+        for idx, (text, cmd, style) in enumerate(buttons):
+            btn = ttk.Button(grid, text=text, command=cmd,
+                             style=style or "TButton")
+            btn.grid(row=idx // 5, column=idx % 5, padx=3, pady=3, sticky="ew")
+            if text == "建立隧道":
+                self.tunnel_button = btn
+        for col in range(5):
+            grid.columnconfigure(col, weight=1)
+
+        autodl = self._section(page, "AutoDL")
+        self._field(autodl, "AutoDL Token", self.autodl_token, show="*")
+        row = tk.Frame(autodl, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="余额接口 (可选)", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Entry(row, textvariable=self.autodl_endpoint).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="查询余额", command=self.cloud_balance).pack(
+            side="left", padx=6)
+        ttk.Label(autodl, textvariable=self.autodl_result,
+                  style="Panel.TLabel").pack(anchor="w", padx=10, pady=(2, 2))
+        ttk.Label(autodl,
+                  text="说明: 本重构版不内置臆造的 AutoDL API。未填接口时查询会明确提示, "
+                       "请在 AutoDL 控制台查看余额; Token 仅存会话内存。",
+                  style="PanelMuted.TLabel", wraplength=900).pack(
+                      anchor="w", padx=10, pady=(0, 8))
+
+        notes = self._section(page, "注意事项")
+        note_text = (
+            "1. 云端服务默认只监听 127.0.0.1:8765, 请先「建立隧道」, 再回变声页连接 "
+            "127.0.0.1:8765; 不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
+            "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。\n"
+            "2. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
+            "在服务器上下载所选魔塔 RVC 包并解压定位根目录、安装依赖、生成新令牌并启动服务; "
+            "令牌与端口会自动填入变声页 (令牌仅本次会话, 重启客户端后需从云端 token.txt 读取)。\n"
+            "3. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
+            "并在连接状态/统计中给出具体原因。真实推理效果需用真实模型在云端实测确认。\n"
+            "4. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
+            "5. 删除部署会停止服务并清空安装目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
+        )
+        label = ttk.Label(notes, text=note_text, style="PanelMuted.TLabel",
+                          wraplength=940, justify="left")
+        label.pack(anchor="w", padx=10, pady=(2, 8))
+
+        log_section = self._section(page, "云端日志")
+        self.cloud_log = tk.Text(log_section, bg=PANEL_ALT, fg=FG, height=7,
+                                 wrap="word", state="disabled")
+        self.cloud_log.pack(fill="x", padx=10, pady=(2, 8))
+
+    def _append_cloud_log(self, text: str) -> None:
+        if not hasattr(self, "cloud_log"):
+            return
+        self.cloud_log.configure(state="normal")
+        self.cloud_log.insert("end", f"{time.strftime('%H:%M:%S')} {text}\n")
+        self.cloud_log.see("end")
+        self.cloud_log.configure(state="disabled")
+
+    def cloud_log_line(self, text: str) -> None:
+        self.ui_queue.put(("log", text))
+
+    def _browse_key(self) -> None:
+        path = filedialog.askopenfilename(title="选择 SSH 私钥文件")
+        if path:
+            self.cloud_key_path.set(path)
+
+    def recognize_ssh_command(self) -> None:
+        try:
+            parsed = parse_ssh_command(self.ssh_command.get())
+        except ValueError as exc:
+            messagebox.showerror("识别登录指令失败", str(exc))
+            return
+        self.cloud_host.set(parsed["host"])
+        if parsed.get("port"):
+            self.cloud_port.set(str(parsed["port"]))
+        if parsed.get("user"):
+            self.cloud_user.set(parsed["user"])
+        if parsed.get("key_path"):
+            self.cloud_key_path.set(parsed["key_path"])
+        self.set_status(
+            f"已识别: {self.cloud_user.get()}@{parsed['host']}:{self.cloud_port.get()}")
+        self.cloud_log_line(f"识别登录指令: {parsed}")
+
+    def _cloud_kwargs(self) -> dict:
+        try:
+            port = int(self.cloud_port.get() or 22)
+        except ValueError:
+            raise cloud_mod.CloudError(f"SSH 端口不合法: {self.cloud_port.get()!r}")
+        return {
+            "host": self.cloud_host.get().strip(),
+            "port": port,
+            "user": self.cloud_user.get().strip() or "root",
+            "password": self.cloud_password.get(),
+            "key_path": self.cloud_key_path.get().strip(),
+            "confirm_host_key": self._confirm_host_key,
+        }
+
+    def cloud_test(self) -> None:
+        kwargs = self._cloud_kwargs()
+        self.run_async("SSH 测试连接", lambda: cloud_mod.test_ssh(**kwargs),
+                       on_done=lambda msg: (self.cloud_log_line(msg),
+                                            self.set_status(msg)))
+
+    def cloud_detect_gpu(self) -> None:
+        kwargs = self._cloud_kwargs()
+
+        def done(result):
+            name = result.get("gpu_name") or "(未检测到)"
+            recommended = result.get("recommended_gpu_type", "")
+            if recommended:
+                self.gpu_type.set(recommended)
+            self.cloud_log_line(
+                f"显卡检测: {name}, 推荐包类型: {recommended} (已自动选中, "
+                "可手动改选)")
+            self.set_status(f"显卡: {name} -> {recommended}")
+
+        self.run_async("检测显卡", lambda: cloud_mod.detect_gpu_remote(**kwargs),
+                       on_done=done)
+
+    def cloud_deploy(self) -> None:
+        kwargs = self._cloud_kwargs()
+        install_dir = self.cloud_install_dir.get()
+        gpu_type = normalize_gpu_type(self.gpu_type.get())
+
+        def work():
+            return cloud_mod.deploy_and_start(
+                install_dir=install_dir, gpu_type=gpu_type,
+                log=self.cloud_log_line, **kwargs)
+
+        def done(result):
+            # Token + port auto-fill the 变声 page; host stays 127.0.0.1
+            # because the raw-TCP service is reached via the SSH tunnel
+            # (AutoDL 6006/6008 mappings are HTTP-only).
+            self.server_token.set(result["token"])
+            self.server_host.set("127.0.0.1")
+            self.server_port.set(str(result.get("port") or "8765"))
+            self.cloud_log_line(f"部署完成, 状态: {result['status']}")
+            if result.get("gpu_name"):
+                self.cloud_log_line(
+                    f"显卡: {result['gpu_name']} (部署包类型: "
+                    f"{result.get('gpu_type')}, {result.get('package_file')})")
+            if result.get("rvc_root"):
+                self.cloud_log_line(f"RVC 根目录: {result['rvc_root']}")
+            if result.get("deps_status"):
+                self.cloud_log_line(f"依赖状态: {result['deps_status']}")
+            self.cloud_log_line("令牌与端口已填入变声页 (仅本次会话)。"
+                                "下一步: 点「建立隧道」。")
+            messagebox.showinfo(
+                "部署完成",
+                "云端服务已部署并启动, 令牌与端口已自动填入变声页。\n"
+                "请点「建立隧道」, 然后回变声页测试连接 / 开始变声。")
+
+        self.run_async("一键部署并启动云端", work, on_done=done)
+
+    def cloud_service(self, action: str) -> None:
+        kwargs = self._cloud_kwargs()
+        install_dir = self.cloud_install_dir.get()
+        labels = {"start": "启动服务", "stop": "停止服务",
+                  "restart": "重启服务", "status": "刷新状态"}
+        self.run_async(
+            labels[action],
+            lambda: cloud_mod.service_action(action, install_dir=install_dir, **kwargs),
+            on_done=lambda msg: (self.cloud_log_line(msg), self.set_status(msg)))
+
+    def cloud_repair(self) -> None:
+        if not messagebox.askyesno(
+                "环境修复", "将删除云端 venv 并重新安装依赖, 然后重启服务。继续?"):
+            return
+        kwargs = self._cloud_kwargs()
+        install_dir = self.cloud_install_dir.get()
+        self.run_async(
+            "环境修复",
+            lambda: cloud_mod.repair_environment(
+                install_dir=install_dir, log=self.cloud_log_line, **kwargs),
+            on_done=lambda msg: (self.cloud_log_line(msg), self.set_status("环境修复完成")))
+
+    def cloud_download_log(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="保存云端日志", defaultextension=".log",
+            initialfile="rvclink-server.log")
+        if not path:
+            return
+        kwargs = self._cloud_kwargs()
+        install_dir = self.cloud_install_dir.get()
+        self.run_async(
+            "下载日志",
+            lambda: cloud_mod.download_log(path, install_dir=install_dir, **kwargs),
+            on_done=lambda saved: self.set_status(f"日志已保存到 {saved}"))
+
+    def cloud_toggle_tunnel(self) -> None:
+        if self.tunnel is not None and self.tunnel.active:
+            self.tunnel.stop()
+            self.tunnel = None
+            self.tunnel_button.configure(text="建立隧道")
+            self.tunnel_info.set("SSH 隧道: 未建立")
+            self.set_status("隧道已断开")
+            return
+        kwargs = self._cloud_kwargs()
+        try:
+            local_port = int(self.server_port.get() or 8765)
+        except ValueError:
+            local_port = 8765
+        tunnel = cloud_mod.SSHTunnel(local_port=local_port, remote_port=8765, **kwargs)
+
+        def done(message):
+            self.tunnel = tunnel
+            self.tunnel_button.configure(text="断开隧道")
+            self.tunnel_info.set(f"SSH 隧道: {message}")
+            self.server_host.set("127.0.0.1")
+            self.server_port.set(str(local_port))
+            self.cloud_log_line(message)
+            self.set_status(message)
+
+        self.run_async("建立 SSH 隧道", tunnel.start, on_done=done)
+
+    def cloud_delete(self) -> None:
+        install_dir = self.cloud_install_dir.get()
+        if not messagebox.askyesno(
+                "删除部署",
+                f"将停止云端服务并删除整个安装目录:\n{install_dir}\n\n"
+                "其中的云端模型也会一并删除且不可恢复。确定继续?"):
+            return
+        kwargs = self._cloud_kwargs()
+        self.run_async(
+            "删除部署",
+            lambda: cloud_mod.delete_deployment(install_dir=install_dir, **kwargs),
+            on_done=lambda msg: (self.cloud_log_line(msg), self.set_status(msg)))
+
+    def cloud_balance(self) -> None:
+        token = self.autodl_token.get()
+        endpoint = self.autodl_endpoint.get().strip()
+
+        def work():
+            return cloud_mod.autodl_balance(token, endpoint)
+
+        self.run_async("查询 AutoDL 余额", work,
+                       on_done=lambda msg: self.autodl_result.set(msg))
+
+    # ---------------------------------------------------------------- misc
+    def on_close(self) -> None:
+        try:
+            save_config(self._gather_config())
+        except (OSError, ValueError):
+            pass
+        self._stop_audio()
+        if self.client is not None:
+            self.client.disconnect()
+        if self.tunnel is not None:
+            self.tunnel.stop()
+        self.destroy()
+
+
+def smoke_test() -> int:
+    """Build the UI, visit every page/tab, destroy, exit 0 (xvfb-friendly)."""
+    app = RVCLinkApp()
+    app.update_idletasks()
+    app.update()
+    for page in ("voice", "params", "cloud"):
+        app.show_page(page)
+        app.update_idletasks()
+        app.update()
+        assert app.current_page == page
+    for tab in range(len(app.param_notebook.tabs())):
+        app.param_notebook.select(tab)
+        app.update_idletasks()
+        app.update()
+    # Exercise preset application and config round-trip in-memory.
+    app.apply_preset_ui("低延迟")
+    app.apply_preset_ui("自动调优")
+    assert normalize_gpu_type(app.gpu_type.get()) in GPU_TYPES
+    app.gpu_type.set("50 系")
+    app.update_idletasks()
+    assert "50x0" in app.gpu_package_info.get()
+    app.gpu_type.set("普通 Nvidia")
+    app.update_idletasks()
+    assert app._gather_config()["gpu_type"] == "普通 Nvidia"
+    params = app.current_params()
+    assert params["f0_method"] in F0_METHODS
+    app.destroy()
+    print("SMOKE OK: UI built, 3 pages + 3 param tabs switched, presets applied")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="RVCLink client (clean-room rebuild)")
+    parser.add_argument("--smoke-test", action="store_true",
+                        help="build UI, switch all pages, exit 0 (for xvfb-run)")
+    args = parser.parse_args(argv)
+    if args.smoke_test:
+        return smoke_test()
+    app = RVCLinkApp()
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
