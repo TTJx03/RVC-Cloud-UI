@@ -1,0 +1,67 @@
+name: Build Windows EXE
+
+# Builds dist/RVCLink-win64.zip on a real Windows runner (PyInstaller
+# cannot cross-build a Windows exe from Linux). Runs automatically on
+# pushes to main, on version tags, or manually from the Actions tab.
+# The built zip is uploaded as a workflow artifact and attached to a
+# GitHub Release (build-<run number>) for easy download.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install client + build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-client.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build RVCLink.exe (PyInstaller)
+        run: python packaging/build_exe.py --skip-install
+
+      - name: Smoke-test the built exe
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "dist\RVCLink\RVCLink.exe" `
+            -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "RVCLink.exe --smoke-test exited with $($proc.ExitCode)"
+          }
+
+      - name: Upload RVCLink-win64.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RVCLink-win64
+          path: dist/RVCLink-win64.zip
+          if-no-files-found: error
+
+      - name: Publish RVCLink-win64.zip to a GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: RVCLink Windows build ${{ github.run_number }}
+          body: |
+            Windows client build from commit ${{ github.sha }}.
+            Download RVCLink-win64.zip, unzip, and run RVCLink.exe.
+          files: dist/RVCLink-win64.zip
+          fail_on_unmatched_files: true
