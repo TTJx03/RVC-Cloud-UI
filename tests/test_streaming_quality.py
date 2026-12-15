@@ -210,3 +210,101 @@ class TestDefaults(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from client.app import decay_tail_pcm, fade_in_pcm, hostapi_rank, sort_devices
+from client.config import DEFAULT_PARAMS as _DP
+from server.rvc_engine_adapter import NoiseGate, input_rms_db
+
+
+class TestNoiseGate(unittest.TestCase):
+    """Silence must not come out as synthesised hiss (2026-12-15)."""
+
+    def test_silence_stays_closed(self):
+        gate = NoiseGate()
+        out = gate.apply(np.ones(4800, dtype=np.float32),
+                         -120.0, -40.0, SR)
+        self.assertTrue(np.all(out == 0.0))
+        self.assertEqual(gate.gain, 0.0)
+
+    def test_loud_block_opens_with_fast_attack(self):
+        gate = NoiseGate()
+        env = gate.envelope(-20.0, -40.0, 4800, SR)
+        self.assertEqual(env[-1], 1.0)
+        # fully open within ~10 ms, monotonic ramp, no click step
+        self.assertGreaterEqual(env[int(SR * 0.010)], 0.99)
+        self.assertTrue(np.all(np.diff(env) >= 0))
+        self.assertLess(float(np.max(np.diff(env))), 0.01)
+
+    def test_hangover_then_release_to_zero(self):
+        gate = NoiseGate()
+        gate.envelope(-20.0, -40.0, 4800, SR)      # open
+        # 100 ms blocks of silence: hangover 250 ms keeps gate open
+        env = gate.envelope(-120.0, -40.0, 4800, SR)
+        self.assertEqual(env[-1], 1.0)
+        env = gate.envelope(-120.0, -40.0, 4800, SR)
+        self.assertEqual(env[-1], 1.0)
+        # hangover exhausted: release fades to zero, monotonic
+        for _ in range(3):
+            env = gate.envelope(-120.0, -40.0, 4800, SR)
+        self.assertEqual(env[-1], 0.0)
+        self.assertTrue(np.all(np.diff(env) <= 0))
+
+    def test_quiet_speech_below_threshold_gated(self):
+        gate = NoiseGate()
+        gate.envelope(-20.0, -40.0, 4800, SR)
+        for _ in range(6):
+            env = gate.envelope(-55.0, -40.0, 4800, SR)
+        self.assertEqual(env[-1], 0.0)
+
+    def test_input_rms_db(self):
+        silence = np.zeros(4800, dtype="<i2").tobytes()
+        self.assertEqual(input_rms_db(silence), -120.0)
+        loud = (np.ones(4800) * 16384).astype("<i2").tobytes()
+        self.assertAlmostEqual(input_rms_db(loud), -6.02, places=1)
+
+    def test_default_threshold_is_minus_40(self):
+        self.assertEqual(_DP["response_threshold"], -40.0)
+
+
+class TestUnderrunConcealment(unittest.TestCase):
+    def test_decay_tail_to_zero(self):
+        pcm = decay_tail_pcm(20000, 1024, SR)
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        self.assertEqual(samples.size, 1024)
+        self.assertLess(abs(samples[0]), 20000)     # no hard step up
+        self.assertLess(abs(samples[-1]), 20000 * 0.02)  # ~98% decayed
+        self.assertTrue(np.all(np.diff(np.abs(samples)) <= 0))
+
+    def test_decay_tail_zero_and_empty(self):
+        self.assertTrue(np.all(
+            np.frombuffer(decay_tail_pcm(0, 100, SR), dtype="<i2") == 0))
+        self.assertEqual(decay_tail_pcm(1000, 0, SR), b"")
+
+    def test_fade_in_ramps_from_zero(self):
+        pcm = (np.ones(4800) * 10000).astype("<i2").tobytes()
+        out = np.frombuffer(fade_in_pcm(pcm, SR), dtype="<i2")
+        self.assertEqual(out[0], 0)
+        fade_len = int(SR * 0.005)
+        self.assertTrue(np.all(np.diff(out[:fade_len].astype(int)) >= 0))
+        self.assertEqual(out[fade_len + 10], 10000)  # untouched after
+
+
+class TestDeviceOrdering(unittest.TestCase):
+    def test_wasapi_before_mme_same_device(self):
+        devices = [
+            {"index": 4, "name": "Mix 03", "hostapi": "MME"},
+            {"index": 26, "name": "Mix 03", "hostapi": "Windows DirectSound"},
+            {"index": 40, "name": "Mix 03", "hostapi": "Windows WASAPI"},
+            {"index": 41, "name": "Other", "hostapi": "Windows WASAPI"},
+        ]
+        ordered = sort_devices(devices)
+        self.assertEqual([d["index"] for d in ordered], [40, 41, 26, 4])
+        # indices preserved for opening the real device
+        self.assertEqual(ordered[0]["name"], "Mix 03")
+
+    def test_rank_order(self):
+        self.assertLess(hostapi_rank("Windows WASAPI"),
+                        hostapi_rank("Windows DirectSound"))
+        self.assertLess(hostapi_rank("Windows DirectSound"),
+                        hostapi_rank("MME"))

@@ -26,7 +26,7 @@ PARAM_DEFS: List[dict] = [
     # --- 基础 -------------------------------------------------------------
     {"key": "response_threshold", "label": "响应阈值", "page": "basic",
      "min": -80.0, "max": 0.0, "step": 1.0, "default": -40.0, "unit": "dB",
-     "desc": "低于此响度的输入块按静音处理"},
+     "desc": "噪声门: 低于此响度静音输出, 默认 -40; -60 近乎关闭门控, 静音时会有底噪"},
     {"key": "pitch_semitones", "label": "音调", "page": "basic",
      "min": -24.0, "max": 24.0, "step": 1.0, "default": 0.0, "unit": "半音",
      "desc": "音高偏移, 正数升调, 负数降调"},

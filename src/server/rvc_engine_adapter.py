@@ -215,6 +215,74 @@ def sola_crossfade(prev_buffer: Optional[np.ndarray],
     return out, new_buffer
 
 
+
+# ---------------------------------------------------------------------------
+# Noise gate (pure helper, unit-tested)
+# ---------------------------------------------------------------------------
+# RVC synthesises audible background noise from digital silence (real-
+# device report 2026-12-15: mic muted, output still hissed).  The
+# passthrough engine gates on response_threshold but the adapter
+# ignored it.  Inference still runs every block (rolling-buffer /
+# SOLA continuity); only the emitted block is multiplied by a smooth
+# gain envelope: fast attack, ~250 ms hangover so quiet speech tails
+# are not chopped, ~80 ms release fade so closing makes no click.
+
+def input_rms_db(pcm: bytes) -> float:
+    """RMS level of mono int16 PCM in dBFS (-120 for silence)."""
+    samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2],
+                            dtype="<i2").astype(np.float64) / 32768.0
+    if samples.size == 0:
+        return -120.0
+    rms = float(np.sqrt(np.mean(np.square(samples))))
+    return 20.0 * np.log10(rms) if rms > 1e-9 else -120.0
+
+
+class NoiseGate:
+    """Smooth per-block gain envelope driven by input level."""
+
+    def __init__(self, attack_ms: float = 8.0, hangover_ms: float = 250.0,
+                 release_ms: float = 80.0) -> None:
+        self.attack_ms = attack_ms
+        self.hangover_ms = hangover_ms
+        self.release_ms = release_ms
+        self.gain = 0.0
+        self._hangover_left_ms = 0.0
+
+    def reset(self) -> None:
+        self.gain = 0.0
+        self._hangover_left_ms = 0.0
+
+    def envelope(self, level_db: float, threshold_db: float,
+                 block_len: int, sample_rate: int) -> np.ndarray:
+        """Gain envelope for one block; advances gate state."""
+        if block_len <= 0 or sample_rate <= 0:
+            return np.zeros(max(0, block_len), dtype=np.float32)
+        block_ms = block_len / sample_rate * 1000.0
+        if level_db >= threshold_db:
+            target = 1.0
+            self._hangover_left_ms = self.hangover_ms
+        elif self._hangover_left_ms > 0.0:
+            target = 1.0
+            self._hangover_left_ms = max(
+                0.0, self._hangover_left_ms - block_ms)
+        else:
+            target = 0.0
+        ramp_ms = self.attack_ms if target > self.gain else self.release_ms
+        step = 1.0 / max(1.0, ramp_ms / 1000.0 * sample_rate)
+        steps = step * np.arange(1, block_len + 1, dtype=np.float64)
+        if target > self.gain:
+            env = np.minimum(target, self.gain + steps)
+        else:
+            env = np.maximum(target, self.gain - steps)
+        self.gain = float(env[-1])
+        return env.astype(np.float32)
+
+    def apply(self, out: np.ndarray, level_db: float,
+              threshold_db: float, sample_rate: int) -> np.ndarray:
+        env = self.envelope(level_db, threshold_db, out.size, sample_rate)
+        return (out * env).astype(np.float32)
+
+
 class RVCPackageEngine:
     """RVC-package-backed engine with passthrough fallback + status."""
 
@@ -239,6 +307,7 @@ class RVCPackageEngine:
         self._buffer_16k = np.zeros(0, dtype=np.float32)
         self._sola_buffer: Optional[np.ndarray] = None
         self._sola_key: Optional[tuple] = None
+        self._gate = NoiseGate()
         self.model_path: Optional[str] = None
         self.index_path: Optional[str] = None
         self._model_loaded = False
@@ -346,6 +415,7 @@ class RVCPackageEngine:
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             self._sola_buffer = None
             self._sola_key = None
+            self._gate.reset()
             self._fallback.set_model(model_path, index_path)
             self._ensure_loaded()
             if self._pipeline_cls is None or not model_path:
@@ -372,6 +442,7 @@ class RVCPackageEngine:
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
                 self._sola_buffer = None
                 self._sola_key = None
+                self._gate.reset()
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
             except Exception as exc:  # noqa: BLE001
@@ -450,6 +521,15 @@ class RVCPackageEngine:
             if out_samples.size == 0 or not np.all(np.isfinite(out_samples)):
                 raise RuntimeError("RVC 推理返回空/非有限音频")
             self._inference_verified = True
+            # Noise gate: inference ran (buffer continuity), but
+            # silence must not come out as synthesised hiss.
+            level_db = input_rms_db(pcm)
+            try:
+                threshold_db = float(config.get("response_threshold", -40.0))
+            except (TypeError, ValueError):
+                threshold_db = -40.0
+            out_samples = self._gate.apply(
+                out_samples, level_db, threshold_db, int(sample_rate))
             pcm_out = (np.clip(out_samples, -1.0, 1.0)
                        * 32767.0).astype("<i2").tobytes()
             return pcm_out, {
@@ -457,6 +537,8 @@ class RVCPackageEngine:
                     (time.perf_counter() - started) * 1000.0, 3),
                 "engine": self.name,
                 "engine_status": self.status(),
+                "input_rms_db": round(float(level_db), 2),
+                "gate_gain": round(float(self._gate.gain), 3),
                 "extensions_seen": sorted(
                     (config.get("extensions") or {}).keys()),
             }

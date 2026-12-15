@@ -94,6 +94,86 @@ BORDER = "#3d2f52"
 SAMPLE_RATE = 48000
 
 
+
+# Host-API preference: on Windows the same physical device appears
+# once per host API.  MME (the 2026-12-15 real-device setup) has
+# large buffers and drops out on alt-tab; WASAPI is far better.
+# Sorting is stable, so enumeration order is kept within one API and
+# every entry keeps its real device index for selection/opening.
+_HOSTAPI_RANK = (
+    ("wasapi", 0),
+    ("asio", 1),
+    ("wdm-ks", 2),
+    ("core audio", 2),
+    ("alsa", 2),
+    ("pulse", 2),
+    ("jack", 2),
+    ("directsound", 3),
+    ("mme", 4),
+)
+
+
+def hostapi_rank(api_name: str) -> int:
+    lowered = str(api_name or "").lower()
+    for needle, rank in _HOSTAPI_RANK:
+        if needle in lowered:
+            return rank
+    return 3
+
+
+def sort_devices(devices: list) -> list:
+    """Prefer WASAPI entries over MME/DirectSound (stable sort)."""
+    return sorted(devices, key=lambda d: hostapi_rank(d.get("hostapi", "")))
+
+
+def raise_process_priority() -> bool:
+    """Best-effort ABOVE_NORMAL priority on Windows (alt-tab dropouts).
+
+    No-op elsewhere; never raises.  Returns True when applied.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetCurrentProcess()
+        # ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+        return bool(kernel32.SetPriorityClass(handle, 0x00008000))
+    except Exception:
+        return False
+
+
+# Underrun concealment: hard silence padding clicks.  Decay the last
+# played sample exponentially to zero, then fade in ~5 ms when data
+# resumes, so a network/alt-tab hiccup is a soft dip, not a crackle.
+UNDERRUN_FADE_MS = 5.0
+
+
+def decay_tail_pcm(last_sample: int, frames: int,
+                   sample_rate: int) -> bytes:
+    """Mono int16 tail decaying from ``last_sample`` to ~zero."""
+    if frames <= 0 or sample_rate <= 0 or np is None:
+        return b"\x00\x00" * max(0, frames)
+    t = np.arange(1, frames + 1, dtype=np.float64) / sample_rate
+    tau = UNDERRUN_FADE_MS / 1000.0
+    values = float(last_sample) * np.exp(-t / tau)
+    return np.clip(values, -32768, 32767).astype("<i2").tobytes()
+
+
+def fade_in_pcm(pcm: bytes, sample_rate: int,
+                fade_ms: float = UNDERRUN_FADE_MS) -> bytes:
+    """Ramp the first ``fade_ms`` of mono int16 PCM from 0 to full."""
+    if not pcm or sample_rate <= 0 or np is None:
+        return pcm
+    samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2],
+                            dtype="<i2").astype(np.float32)
+    fade_len = min(samples.size, int(sample_rate * fade_ms / 1000.0))
+    if fade_len > 1:
+        samples[:fade_len] *= np.linspace(
+            0.0, 1.0, fade_len, endpoint=False, dtype=np.float32)
+    return np.clip(samples, -32768, 32767).astype("<i2").tobytes()
+
+
 def list_audio_devices():
     """Return (inputs, outputs, error). Devices are dicts with index/name."""
     if sd is None:
@@ -122,7 +202,7 @@ def list_audio_devices():
             inputs.append(entry)
         if dev.get("max_output_channels", 0) > 0:
             outputs.append(entry)
-    return inputs, outputs, ""
+    return sort_devices(inputs), sort_devices(outputs), ""
 
 
 def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
@@ -224,6 +304,9 @@ class RVCLinkApp(tk.Tk):
         self._out_rate = SAMPLE_RATE
         self.dropped_blocks = 0
         self.underruns = 0
+        self._last_out_sample = 0
+        self._underrun_active = False
+        self._audio_started_at = 0.0
         self.last_inference_ms: float | None = None
         self._passthrough_warned = False
 
@@ -578,8 +661,13 @@ class RVCLinkApp(tk.Tk):
             if not silent:
                 self.set_status(error)
         else:
-            self.device_note.set(
-                f"输入设备 {len(self.input_devices)} 个, 输出设备 {len(self.output_devices)} 个")
+            note = (f"输入设备 {len(self.input_devices)} 个, "
+                    f"输出设备 {len(self.output_devices)} 个")
+            if any("wasapi" in d.get("hostapi", "").lower()
+                   for d in self.input_devices + self.output_devices):
+                note += ("; 优先选 (Windows WASAPI) 版本的设备, "
+                         "避免 MME 以降低延迟和切屏断音")
+            self.device_note.set(note)
             if not silent:
                 self.set_status("设备已刷新")
 
@@ -1274,6 +1362,10 @@ class RVCLinkApp(tk.Tk):
             extra = sd.WasapiSettings(exclusive=True)
         self.dropped_blocks = 0
         self.underruns = 0
+        self._last_out_sample = 0
+        self._underrun_active = False
+        self._audio_started_at = time.monotonic()
+        raise_process_priority()
         with self._out_lock:
             self._out_buffer.clear()
         while True:  # never replay stale mic audio from a prior session
@@ -1356,9 +1448,21 @@ class RVCLinkApp(tk.Tk):
             chunk = bytes(self._out_buffer[:needed])
             del self._out_buffer[:needed]
         if len(chunk) < needed:
-            self.underruns += 1
-            chunk += b"\x00" * (needed - len(chunk))
-        outdata[:] = chunk
+            # Ignore the first second (buffer still filling) so the
+            # counter reflects real dropouts, not stream startup.
+            if time.monotonic() - self._audio_started_at > 1.0:
+                self.underruns += 1
+            missing_frames = (needed - len(chunk)) // 2
+            chunk += decay_tail_pcm(self._last_out_sample,
+                                    missing_frames, self._out_rate)
+            self._underrun_active = True
+        elif self._underrun_active:
+            chunk = fade_in_pcm(chunk, self._out_rate)
+            self._underrun_active = False
+        if len(chunk) >= 2 and np is not None:
+            self._last_out_sample = int(
+                np.frombuffer(chunk[-2:], dtype="<i2")[0])
+        outdata[:] = chunk[:needed].ljust(needed, b"\x00")
 
     def _stop_audio(self) -> None:
         self.audio_active = False

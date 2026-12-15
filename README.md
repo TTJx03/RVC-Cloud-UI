@@ -58,7 +58,10 @@ py -m client.app
 - `sounddevice` 负责麦克风/输出与设备枚举；`paramiko` 负责云端页
   SSH 部署/隧道；`soxr` 可选（高质量重采样，缺失时用 numpy 插值）。
   缺哪个依赖，界面会明确提示装哪个，其余功能照常可用。
-- WASAPI 独占开关仅在 Windows + sounddevice 支持时生效。
+- WASAPI 独占开关仅在 Windows + sounddevice 支持时生效。设备列表
+  已把 WASAPI 版本排在 MME/DirectSound 前面：同一设备优先选
+  (Windows WASAPI) 的那条，MME 缓冲大、切屏容易断音。开始变声时
+  客户端会把自身进程优先级提到高于正常，减少切屏/后台时的断音。
 - 无头自检：`python -m client.app --smoke-test`
   （Linux 下用 `xvfb-run -a python -m client.app --smoke-test`），
   会构建界面、切换三页与参数子页后以退出码 0 结束。
@@ -219,6 +222,13 @@ filter_radius、protect、sid、extra_frame、crossfade、SOLA 搜索窗。
 服务端对每块做 SOLA 交叉淡化（crossfade 默认 0.05 秒、SOLA
 搜索窗默认 20 ms）消除块边界咔哒声；客户端播放缓冲目标约
 300 ms、超过 600 ms 丢弃最旧音频，避免延迟越积越大。
+
+响应阈值是噪声门（默认 -40 dB）：输入低于阈值时服务端把输出
+平滑淡出到静音（带约 250 ms 保持，不切小声尾音），否则 RVC 会
+把静音合成出底噪，关麦也能听见。调法：静音时还有底噪就往
+-40 方向调高（-45~-35 之间试）；小声说话被切掉就调低。
+**-60 dB 近乎关闭门控**，不要设这么低。旧配置里保存的低阈值
+不会被默认值覆盖，需要手动改回 -40 左右。
 
 ## 接入真实 RVC（引擎扩展）
 
