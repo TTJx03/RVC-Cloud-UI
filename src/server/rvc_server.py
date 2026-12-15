@@ -351,16 +351,24 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             )
             return True
         self.current_model = pth.stem
+        engine_status = self._engine_status() or {}
+        passthrough = engine_status.get("mode") not in (None, "rvc")
         self.send(
             proto.MODEL_STATE,
             {
                 "name": self.current_model,
                 "ok": True,
-                "state": "已加载",
+                # Never claim plain 已加载 when the pipeline failed to
+                # load and audio will only be pitch-shifted.
+                "state": "已加载 (直通假变声)" if passthrough else "已加载",
                 "has_index": index is not None,
                 "engine": getattr(self.server_cfg.engine, "name", "unknown"),
-                "engine_status": self._engine_status(),
-                "message": f"已切换到模型 {self.current_model}",
+                "engine_status": engine_status,
+                "message": (
+                    f"已切换到模型 {self.current_model}, 但 RVC 引擎未加载, "
+                    f"当前是直通假变声: {engine_status.get('reason', '')}"
+                    if passthrough else
+                    f"已切换到模型 {self.current_model}"),
             },
         )
         self.send_models()

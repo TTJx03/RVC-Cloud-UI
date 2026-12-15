@@ -172,6 +172,7 @@ class RVCLinkApp(tk.Tk):
         self.dropped_blocks = 0
         self.underruns = 0
         self.last_inference_ms: float | None = None
+        self._passthrough_warned = False
 
         self._init_vars()
         self._init_styles()
@@ -332,6 +333,25 @@ class RVCLinkApp(tk.Tk):
     def set_status(self, text: str) -> None:
         self.status_text.set(text)
 
+    def _warn_if_passthrough(self, meta) -> bool:
+        """Loud warning when the server engine is passthrough.
+
+        ``meta`` is a READY / MODEL_STATE / stats dict carrying
+        ``engine_status``.  Returns True when a warning was shown.
+        Without this the client happily shows 已加载/变声中 while the
+        server only pitch-shifts (2026-12-15 incident).
+        """
+        if not isinstance(meta, dict):
+            return False
+        warning = cloud_mod.passthrough_warning(
+            meta.get("engine_status"), str(meta.get("engine") or ""))
+        if not warning:
+            return False
+        self.set_status("警告: RVC 引擎未加载, 当前是直通假变声")
+        self.cloud_log_line("警告: " + warning.replace("\n", " "))
+        messagebox.showwarning("RVC 引擎未加载 (直通假变声)", warning)
+        return True
+
     def _poll_ui_queue(self) -> None:
         try:
             while True:
@@ -348,6 +368,11 @@ class RVCLinkApp(tk.Tk):
                     if inference is not None:
                         self.last_inference_ms = float(inference)
                     self._update_latency_panel()
+                    if self.streaming and not self._passthrough_warned:
+                        # READY may predate model selection; stats
+                        # carry the live engine_status.
+                        if self._warn_if_passthrough(payload):
+                            self._passthrough_warned = True
                 elif kind == "error_dialog":
                     messagebox.showerror("RVCLink", payload)
                 elif kind == "info_dialog":
@@ -659,6 +684,7 @@ class RVCLinkApp(tk.Tk):
             self._set_remote_models(models)
             if state is not None:
                 self.set_status(state.get("message", "已切换模型"))
+                self._warn_if_passthrough(state)
             else:
                 self.set_status(f"模型 {entry['name']} 已上传到云端")
 
@@ -689,6 +715,7 @@ class RVCLinkApp(tk.Tk):
             self._set_remote_models(models)
             if state.get("ok"):
                 self.set_status(state.get("message", "已切换模型"))
+                self._warn_if_passthrough(state)
             else:
                 messagebox.showerror("使用模型失败", state.get("message", "未知错误"))
 
@@ -1015,6 +1042,8 @@ class RVCLinkApp(tk.Tk):
             self.set_status(
                 f"连接成功: TCP {tcp_ms:.0f} ms, 引擎 {ready.get('engine', '?')}, "
                 f"云端模型 {len(ready.get('models', []))} 个")
+            if self._warn_if_passthrough(ready):
+                return
             messagebox.showinfo(
                 "测试连接",
                 f"连接成功!\nTCP 建连: {tcp_ms:.0f} ms\n"
@@ -1150,6 +1179,7 @@ class RVCLinkApp(tk.Tk):
             ready, models = result
             self._set_remote_models(models)
             self.streaming = True
+            self._passthrough_warned = self._warn_if_passthrough(ready)
             self.start_button.configure(state="normal", text="■ 停止变声")
             missing = self._start_audio()
             if missing:
@@ -1611,12 +1641,29 @@ class RVCLinkApp(tk.Tk):
                 self.client.disconnect()
                 self.client = None
 
+            deps_ok = result.get("deps_ok", True)
+            deps_warning = (
+                "" if deps_ok else
+                f"\n\n警告: RVC 依赖未就绪, 引擎将直通假变声。\n"
+                f"{result.get('deps_status', '')}\n"
+                "请点云端页「环境修复」或重新一键部署, "
+                "修好前不要开始变声。")
+            if not deps_ok:
+                self.set_status("警告: 部署完成但 RVC 依赖未就绪, "
+                                "当前只能直通假变声")
+
             def tunnel_ready():
-                messagebox.showinfo(
-                    "部署完成",
-                    "云端服务已部署并启动, SSH 隧道已自动建立, "
-                    "令牌与端口已填入变声页。\n"
-                    "回变声页上传模型 / 测试连接 / 开始变声即可。")
+                if deps_ok:
+                    messagebox.showinfo(
+                        "部署完成",
+                        "云端服务已部署并启动, SSH 隧道已自动建立, "
+                        "令牌与端口已填入变声页。\n"
+                        "回变声页上传模型 / 测试连接 / 开始变声即可。")
+                else:
+                    messagebox.showwarning(
+                        "部署完成, 但 RVC 依赖未就绪",
+                        "云端服务已启动, SSH 隧道已自动建立, "
+                        "令牌与端口已填入变声页。" + deps_warning)
 
             def tunnel_failed(exc):
                 messagebox.showwarning(
@@ -1624,7 +1671,7 @@ class RVCLinkApp(tk.Tk):
                     "云端服务已部署并启动, 令牌与端口已填入变声页, "
                     f"但 SSH 隧道建立失败:\n{exc}\n\n"
                     "请检查云端页 SSH 信息后, 点变声页「一键建立隧道」"
-                    "或云端页「建立隧道」重试。")
+                    "或云端页「建立隧道」重试。" + deps_warning)
 
             self._start_tunnel_async(on_ready=tunnel_ready,
                                      on_failed=tunnel_failed)
@@ -1651,11 +1698,22 @@ class RVCLinkApp(tk.Tk):
         if kwargs is None:
             return
         install_dir = self.cloud_install_dir.get()
+
+        def done(msg):
+            self.cloud_log_line(msg)
+            if "依赖验证失败" in msg or "未完全成功" in msg:
+                self.set_status("警告: 环境修复后依赖仍未就绪, "
+                                "引擎仍是直通假变声")
+                messagebox.showwarning("环境修复未完全成功", msg)
+            else:
+                self.set_status("环境修复完成")
+                messagebox.showinfo("环境修复完成", msg)
+
         self.run_async(
             "环境修复",
             lambda: cloud_mod.repair_environment(
                 install_dir=install_dir, log=self.cloud_log_line, **kwargs),
-            on_done=lambda msg: (self.cloud_log_line(msg), self.set_status("环境修复完成")))
+            on_done=done)
 
     def cloud_download_log(self) -> None:
         path = filedialog.asksaveasfilename(

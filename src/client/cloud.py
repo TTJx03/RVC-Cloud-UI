@@ -584,6 +584,155 @@ def filter_requirements(text: str) -> Tuple[List[str], List[str]]:
 
 
 # ---------------------------------------------------------------------------
+# RVC dependency verification (pure helpers, unit-tested)
+# ---------------------------------------------------------------------------
+# Modules infer.rtrvc (and its import chain) needs at pipeline load.
+# If any is missing the engine silently falls back to passthrough
+# pitch-shift — the 2026-12-15 incident — so deploy/repair verify
+# these imports in the venv python and report loudly instead.
+REQUIRED_RVC_MODULES = (
+    "faiss", "soundfile", "librosa", "transformers", "parselmouth",
+    "torchaudio", "scipy",
+)
+# Verified live on the AutoDL PyTorch 2.1.2+cu118 / Python 3.10 image.
+# The package's own requirments_cu118_py312.txt targets Python 3.12 /
+# torch 2.7; filtering it for py3.10 yields pins pip cannot install,
+# and one bad pin fails the whole pip transaction (nothing gets
+# installed).  On the verified image we therefore install this pinned
+# minimal set; the filtered package requirements are the fallback for
+# other images (and vice versa if the first attempt fails).
+VERIFIED_MINIMAL_DEPS = (
+    "--extra-index-url https://download.pytorch.org/whl/cu118",
+    "faiss-cpu==1.9.0",
+    "praat-parselmouth==0.4.7",
+    "transformers==4.49.0",
+    "librosa==0.10.2",
+    "scipy==1.13.1",
+    "soundfile",
+    "torchaudio==2.1.2+cu118",
+)
+
+
+def is_verified_image(python_version: str, torch_version: str) -> bool:
+    """True for the live-verified AutoDL image: py3.10 + torch 2.1.2."""
+    py = str(python_version or "").strip()
+    torch_v = str(torch_version or "").strip()
+    return py.startswith("3.10") and torch_v.startswith("2.1.2")
+
+
+def parse_env_probe(output: str) -> Tuple[str, str]:
+    """Parse ``<python_version> <torch_version>`` probe output."""
+    parts = str(output or "").strip().split()
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return (parts[0] if parts else ""), ""
+
+
+def parse_missing_modules(output: str) -> List[str]:
+    """Parse import-check output lines ``MISSING <module>[: detail]``."""
+    missing: List[str] = []
+    for line in str(output or "").splitlines():
+        line = line.strip()
+        if line.startswith("MISSING "):
+            name = line[len("MISSING "):].split(":")[0].strip()
+            if name and name not in missing:
+                missing.append(name)
+    return missing
+
+
+def classify_deps_status(missing: List[str], pip_code: int = 0,
+                         pip_tail: str = "") -> Tuple[bool, str]:
+    """(ok, status) for a deps install + import verification.
+
+    ``ok`` is True only when every required module imports.  A pip
+    failure with all imports present (e.g. one optional pin failed)
+    is reported but not fatal; missing modules always are.
+    """
+    if missing:
+        status = (f"依赖验证失败: venv 里缺少模块 {', '.join(missing)}, "
+                  "RVC 引擎无法加载, 服务只能直通假变声")
+        if pip_code != 0:
+            status += f" (pip 退出码 {pip_code})"
+        if pip_tail.strip():
+            status += f"\npip 输出尾部:\n{pip_tail.strip()[-800:]}"
+        return False, status
+    if pip_code != 0:
+        return True, (f"依赖验证通过 (所需模块均可导入; pip 退出码 "
+                      f"{pip_code}, 可能有个别非必需包未装上)")
+    return True, "依赖验证通过 (faiss/soundfile/librosa/transformers/" \
+                 "parselmouth/torchaudio/scipy 均可导入)"
+
+
+# Reasons that mean "not loaded yet" rather than "load failed": READY
+# before any model is selected legitimately reports passthrough.
+_PASSTHROUGH_WAITING_MARKERS = ("等待选择模型", "尚未加载", "等待首个")
+_PASSTHROUGH_FAILURE_MARKERS = (
+    "No module named", "未能加载", "构造/模型加载失败", "推理异常",
+    "未设置", "不存在", "不像 RVC", "导入失败", "已回退直通",
+    "管线未就绪", "使用直通引擎",
+)
+
+
+def passthrough_warning(engine_status, engine_name: str = "") -> Optional[str]:
+    """Warning text when the engine is passthrough, else ``None``.
+
+    Pure.  ``engine_status`` is the server's status dict (READY /
+    MODEL_STATE / stats).  Mode ``rvc`` never warns (inference may
+    simply not have run yet).  Passthrough warns when a model was
+    selected but not loaded, or the reason shows a load failure;
+    the initial "waiting for model selection" state does not warn.
+    """
+    status = engine_status if isinstance(engine_status, dict) else {}
+    mode = str(status.get("mode") or "")
+    if mode == "rvc":
+        return None
+    reason = str(status.get("reason") or "")
+    model = status.get("model")
+    model_loaded = bool(status.get("model_loaded"))
+    failed = any(marker in reason
+                 for marker in _PASSTHROUGH_FAILURE_MARKERS)
+    waiting = any(marker in reason
+                  for marker in _PASSTHROUGH_WAITING_MARKERS)
+    if mode == "passthrough":
+        if failed or (model and not model_loaded) or not waiting:
+            detail = reason or "引擎处于直通模式"
+            return ("RVC 引擎未加载, 当前是直通假变声 (只是简单变调, "
+                    f"不是模型变声)。\n原因: {detail}\n"
+                    "建议: 到云端页点「环境修复」重装依赖, "
+                    "或重新一键部署; 修好前选模型/变声都不会是真变声。")
+        return None
+    if not status and str(engine_name or "").startswith("passthrough"):
+        return ("RVC 引擎未加载, 当前是直通假变声 (只是简单变调, "
+                "不是模型变声)。\n建议: 到云端页点「环境修复」重装依赖, "
+                "或重新一键部署。")
+    return None
+
+
+def build_import_check_command(install_dir: str) -> str:
+    """Remote command: import each required module in the venv python.
+
+    Prints ``OK <module>`` / ``MISSING <module>: <error>`` per module
+    and always exits 0; the caller parses with
+    :func:`parse_missing_modules`.
+    """
+    install_dir = _validate_install_dir(install_dir)
+    q = shlex.quote(install_dir)
+    modules = ",".join(REQUIRED_RVC_MODULES)
+    script = (
+        "import importlib,sys\n"
+        f"for name in {modules!r}.split(','):\n"
+        "    try:\n"
+        "        importlib.import_module(name); print('OK', name)\n"
+        "    except Exception as exc:\n"
+        "        print('MISSING', name + ':', exc)\n"
+    )
+    return (
+        f"cd {q} && if [ -x .venv/bin/python ]; then PY=.venv/bin/python; "
+        f"else PY=python3; fi; \"$PY\" -c {shlex.quote(script)}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Remote command builders (pure, unit-tested for quoting/guards)
 # ---------------------------------------------------------------------------
 def build_download_command(install_dir: str, url: str, filename: str) -> str:
@@ -767,64 +916,146 @@ def _download_and_extract_package(
     return None  # unreachable
 
 
+def _verify_rvc_imports(client, install_dir: str,
+                        log: Callable[[str], None]) -> List[str]:
+    """Import-check required modules in the venv; return missing list."""
+    code, out, err = _run(
+        client, build_import_check_command(install_dir), timeout=300)
+    missing = parse_missing_modules(out)
+    if code != 0 and not out.strip():
+        # The check itself blew up (no venv python, ...): treat every
+        # module as unverified rather than claiming success.
+        log(f"警告: 依赖导入检查未能运行 (退出码 {code}): "
+            f"{(err or out).strip()[-300:]}")
+        return list(REQUIRED_RVC_MODULES)
+    if missing:
+        log(f"警告: venv 缺少 RVC 必需模块: {', '.join(missing)}")
+    else:
+        log("依赖导入检查通过: " + ", ".join(REQUIRED_RVC_MODULES))
+    return missing
+
+
+def _pip_install_requirements(client, install_dir: str, lines: List[str],
+                              filename: str, what: str,
+                              log: Callable[[str], None]) -> Tuple[int, str]:
+    """Write ``lines`` to a requirements file on the server and pip it."""
+    path = f"{install_dir}/{filename}"
+    sftp = client.open_sftp()
+    try:
+        with sftp.open(path, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+    finally:
+        sftp.close()
+    q = shlex.quote(install_dir)
+    return _run_streaming(
+        client,
+        f"cd {q} && if [ -x .venv/bin/python ]; then "
+        f".venv/bin/python -m pip install -r {shlex.quote(path)}; "
+        f"else python3 -m pip install --user "
+        f"-r {shlex.quote(path)}; fi",
+        what, log, timeout=3600,
+    )
+
+
 def _install_package_dependencies(
     client, install_dir: str, rvc_root: Optional[str],
     log: Callable[[str], None],
-) -> str:
-    """Best-effort install of the RVC package's requirements.
+) -> Tuple[bool, str]:
+    """Install RVC deps into the venv and verify the imports.
 
-    Filtered for Linux/Python 3.10 (see :func:`filter_requirements`)
-    and installed into the deploy venv (created with
-    ``--system-site-packages`` so the image's PyTorch stays visible).
-    Failure is reported, not fatal: the service still starts and the
-    engine adapter surfaces the precise reason in READY/stats.
+    Returns ``(deps_ok, status)``.  ``deps_ok`` is False when any
+    module the pipeline needs still cannot import afterwards — the
+    caller must surface that as a failed deployment, not success
+    (2026-12-15: filtered py312 requirements failed pip wholesale,
+    the failure was swallowed, and the engine silently fell back to
+    passthrough pitch-shift).
+
+    Strategy: on the live-verified AutoDL image (py3.10/torch2.1.2)
+    install the pinned minimal set; otherwise install the filtered
+    package requirements.  If the first attempt leaves modules
+    missing, try the other set once.  Either way the result is
+    decided by an import check in the venv python, not pip's exit
+    code alone.
     """
     if not rvc_root:
-        return "未定位 RVC 包, 仅安装服务端依赖 (numpy)"
-    out = ""
+        return False, ("未定位 RVC 包, 未安装 RVC 依赖, "
+                       "服务只能直通假变声")
+
+    # Probe the image to pick the install set.
+    _c, probe_out, _e = _run(
+        client,
+        'python3 -c \'import sys; '
+        'print(".".join(map(str, sys.version_info[:3])), end=" "); '
+        "import torch; print(torch.__version__)' 2>/dev/null || "
+        "python3 -c 'import sys; "
+        'print(".".join(map(str, sys.version_info[:3])))\'',
+        timeout=60)
+    py_version, torch_version = parse_env_probe(probe_out)
+    verified = is_verified_image(py_version, torch_version)
+    if py_version:
+        log(f"云端 Python {py_version}, torch {torch_version or '未知'}"
+            + (" (已验证镜像, 使用固定最小依赖集)" if verified else ""))
+
+    # Filtered package requirements (fallback set).
+    filtered: List[str] = []
+    skipped_count = 0
     for candidate in _REQUIREMENTS_CANDIDATES:
-        requirements_path = f"{rvc_root}/{candidate}"
         code, out, _err = _run(
-            client, f"cat {shlex.quote(requirements_path)}", timeout=60)
+            client, f"cat {shlex.quote(rvc_root + '/' + candidate)}",
+            timeout=60)
         if code == 0 and out.strip():
             log(f"使用包内依赖文件: {candidate}")
+            kept, skipped = filter_requirements(out)
+            skipped_count = len(skipped)
+            for line in skipped:
+                log(f"依赖过滤: {line}")
+            if kept and not any(
+                    line.lower().startswith("torchaudio")
+                    for line in kept):
+                kept = ["--extra-index-url "
+                        "https://download.pytorch.org/whl/cu118",
+                        "torchaudio==2.1.2+cu118"] + kept
+            filtered = kept
             break
-        out = ""
-    if not out.strip():
-        log("RVC 包内没有 requirements 文件, 仅安装服务端依赖 (numpy)")
-        return "包内无 requirements 文件, 仅服务端依赖"
-    kept, skipped = filter_requirements(out)
-    for line in skipped:
-        log(f"依赖过滤: {line}")
-    if not any(line.lower().startswith("torchaudio") for line in kept):
-        # infer.rtrvc imports torchaudio; the AutoDL image lacks it.
-        kept = ["--extra-index-url https://download.pytorch.org/whl/cu118",
-                "torchaudio==2.1.2+cu118"] + kept
-    if not kept:
-        return f"包内依赖全部被过滤 ({len(skipped)} 项), 仅服务端依赖"
-    filtered_path = f"{install_dir}/requirements-rvc-filtered.txt"
-    sftp = client.open_sftp()
-    try:
-        with sftp.open(filtered_path, "w") as fh:
-            fh.write("\n".join(kept) + "\n")
-    finally:
-        sftp.close()
-    log(f"安装 RVC 包依赖 ({len(kept)} 项, 已过滤 {len(skipped)} 项; "
-        "首次可能需要较久)…")
-    q = shlex.quote(install_dir)
-    code, tail = _run_streaming(
-        client,
-        f"cd {q} && if [ -x .venv/bin/python ]; then "
-        f".venv/bin/python -m pip install -r {shlex.quote(filtered_path)}; "
-        f"else python3 -m pip install --user "
-        f"-r {shlex.quote(filtered_path)}; fi",
-        "安装 RVC 包依赖", log, timeout=3600,
-    )
-    if code != 0:
-        log("警告: RVC 包依赖安装未完全成功, 服务仍会启动; "
-            "真实推理可能不可用, 原因见 READY/stats 与部署日志。")
-        return f"包依赖安装失败 (退出码 {code}), 服务以直通引擎启动"
-    return f"包依赖安装完成 ({len(kept)} 项, 过滤 {len(skipped)} 项)"
+    if not filtered:
+        log("RVC 包内没有可用的 requirements 文件")
+
+    attempts: List[Tuple[str, List[str], str]] = []
+    if verified:
+        attempts.append(("固定最小依赖集", list(VERIFIED_MINIMAL_DEPS),
+                         "requirements-rvc-verified.txt"))
+        if filtered:
+            attempts.append(("过滤后的包内依赖", filtered,
+                             "requirements-rvc-filtered.txt"))
+    else:
+        if filtered:
+            attempts.append(("过滤后的包内依赖", filtered,
+                             "requirements-rvc-filtered.txt"))
+        attempts.append(("固定最小依赖集", list(VERIFIED_MINIMAL_DEPS),
+                         "requirements-rvc-verified.txt"))
+
+    pip_code, pip_tail = 0, ""
+    missing: List[str] = list(REQUIRED_RVC_MODULES)
+    for label, lines, filename in attempts:
+        log(f"安装 RVC 依赖 ({label}, {len(lines)} 项"
+            + (f", 已过滤 {skipped_count} 项" if label.startswith("过滤")
+               else "")
+            + "; 首次可能需要较久)…")
+        pip_code, pip_tail = _pip_install_requirements(
+            client, install_dir, lines, filename,
+            f"安装 RVC 依赖 ({label})", log)
+        if pip_code != 0:
+            log(f"警告: {label} pip 安装失败 (退出码 {pip_code}), "
+                "继续做导入检查确认实际缺失…")
+        missing = _verify_rvc_imports(client, install_dir, log)
+        if not missing:
+            break
+        log(f"警告: {label} 后仍缺模块 {', '.join(missing)}"
+            + ("，尝试另一套依赖…" if label != attempts[-1][0] else ""))
+    ok, status = classify_deps_status(missing, pip_code, pip_tail)
+    if not ok:
+        log("警告: " + status)
+    return ok, status
 
 
 def deploy_and_start(
@@ -962,9 +1193,15 @@ def deploy_and_start(
             "bash src/server/deploy.sh install",
             "安装依赖", timeout=900,
         )
-        deps_status = _install_package_dependencies(
+        deps_ok, deps_status = _install_package_dependencies(
             client, install_dir, rvc_root, log)
         log(f"依赖状态: {deps_status}")
+        if not deps_ok:
+            # Service still starts (so 环境修复 can fix it in place),
+            # but the result is flagged: the GUI must not report this
+            # deployment as a success — the engine would be passthrough.
+            log("警告: RVC 依赖未就绪, 引擎将直通假变声。"
+                "请点「环境修复」或重新一键部署。")
 
         log("启动服务…")
         out = _run_checked(
@@ -994,6 +1231,7 @@ def deploy_and_start(
             "package_file": package["filename"],
             "rvc_root": rvc_root or "",
             "deps_status": deps_status,
+            "deps_ok": deps_ok,
         }
     finally:
         client.close()
@@ -1029,9 +1267,14 @@ def repair_environment(
 ) -> str:
     """环境修复: recreate venv/deps, ensure dirs + token, restart.
 
-    The downloaded RVC package under ``rvc-package/`` is kept; only
-    the venv is rebuilt (with ``--system-site-packages`` so the image
-    PyTorch remains visible to the engine adapter).
+    The downloaded RVC package under ``rvc-package/`` is kept; the
+    venv is rebuilt (with ``--system-site-packages`` so the image
+    PyTorch remains visible), the RVC package dependencies are
+    reinstalled and import-verified, then the service restarts.
+    The returned message contains 依赖验证失败 when modules are
+    still missing, so the GUI can warn instead of claiming success.
+    (Previously repair only reinstalled numpy — it could not fix a
+    missing-faiss passthrough at all.)
     """
     install_dir = _validate_install_dir(install_dir)
     client = ssh_connect(**connect_kwargs)
@@ -1039,8 +1282,19 @@ def repair_environment(
         q = shlex.quote(install_dir)
         _c, marker, _e = _run(client, f"cat {q}/.rvc_package.json 2>/dev/null",
                               timeout=30)
+        rvc_root: Optional[str] = None
         if marker.strip():
             log(f"已部署的 RVC 包信息: {marker.strip()[:300]}")
+            try:
+                rvc_root = json.loads(marker).get("rvc_root") or None
+            except (ValueError, AttributeError):
+                rvc_root = None
+        if not rvc_root:
+            # Fall back to re-detecting under the extracted package dir.
+            rvc_root = _remote_find_rvc_root(
+                client, f"{install_dir}/rvc-package")
+            if rvc_root:
+                log(f"重新定位 RVC 根目录: {rvc_root}")
         log("清理旧 venv 并重新安装依赖 (保留已下载的 RVC 包)…")
         _run_checked(client, f"rm -rf {q}/.venv && mkdir -p {q}/models", "清理环境")
         out = _run_checked(
@@ -1049,7 +1303,14 @@ def repair_environment(
             "重装依赖", timeout=900,
         )
         log(out.strip())
-        return _restart(client, install_dir)
+        deps_ok, deps_status = _install_package_dependencies(
+            client, install_dir, rvc_root, log)
+        log(f"依赖状态: {deps_status}")
+        restart_out = _restart(client, install_dir)
+        if not deps_ok:
+            return (f"环境修复未完全成功: {deps_status}\n"
+                    f"服务已重启但引擎仍是直通假变声。\n{restart_out}")
+        return f"环境修复完成: {deps_status}\n{restart_out}"
     finally:
         client.close()
 

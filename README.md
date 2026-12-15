@@ -125,9 +125,17 @@ Ubuntu 22.04、CUDA 11.8（如 AutoDL 的 RTX 4090D 实例）。
      最后 apt 装 p7zip-full），自动定位真正的 RVC 根目录
      （处理多层嵌套，按 `infer-web.py`/`configs`/`assets` 等标记）
    - 安装依赖：服务端 venv（`--system-site-packages`，保留镜像的
-     PyTorch 可见）+ numpy；包内 `requirements.txt` 会先过滤
-     Windows 专用包、Windows 平台标记、本地路径与 torch 三件套
-     （镜像已提供），过滤项逐条记日志，安装失败不阻断启动
+     PyTorch 可见）+ numpy；RVC 依赖在已验证的 AutoDL 镜像
+     （Python 3.10 / torch 2.1.2+cu118）上装固定最小集
+     （faiss-cpu、librosa、transformers、praat-parselmouth、
+     torchaudio 等），其它镜像装过滤后的包内 requirements
+     （过滤 Windows 专用包/平台标记/本地路径与 torch 三件套，
+     过滤项逐条记日志），一套失败自动试另一套。装完会在 venv
+     里逐个 import 验证必需模块；仍有缺失时部署会明确报
+     「依赖未就绪、只能直通假变声」，不会假装成功——此时点
+     云端页「环境修复」重装依赖（修复也会做同样的导入验证）。
+     选模型/测试连接/开始变声时若引擎是直通模式，客户端会
+     弹窗警告并给出原因
    - 把 RVC 根目录写入安装目录的 `rvc_env.sh`
      （`RVC_PACKAGE_ROOT`，无秘密），后续启动/重启/修复自动生效
    - 在服务器上生成令牌（`token.txt`，权限 600，不进日志）、
