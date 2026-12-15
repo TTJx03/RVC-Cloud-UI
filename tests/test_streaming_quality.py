@@ -430,3 +430,103 @@ class TestAdaptiveJitterBuffer(unittest.TestCase):
         buf2 = bytearray(int(SR * 0.7) * 2)         # 700 ms < ceiling
         self.assertEqual(
             trim_playback_buffer(buf2, SR, target_ms=500, max_ms=800), 0)
+
+
+class TestUnderrunWatchdog(unittest.TestCase):
+    def _wd(self):
+        from client.app import UnderrunWatchdog
+        return UnderrunWatchdog()
+
+    def _tick(self, wd, now, underruns=0, dropped=0, buffer_ms=300,
+              out_age=0.1, streaming=True, mic_age=0.1):
+        return wd.tick(now, underruns, dropped, buffer_ms, out_age,
+                       streaming, last_mic_send_age_s=mic_age)
+
+    def test_healthy_and_idle_never_trigger(self):
+        wd = self._wd()
+        for i in range(20):
+            self.assertIsNone(self._tick(wd, i * 0.5, underruns=i))
+        # Idle: even terrible counters/empty buffer do not trigger.
+        self.assertIsNone(self._tick(wd, 100.0, underruns=999,
+                                     buffer_ms=0, out_age=99,
+                                     streaming=False))
+        self.assertEqual(wd.recovery_count, 0)
+
+    def test_burst_triggers_soft_then_cooldown(self):
+        wd = self._wd()
+        self.assertIsNone(self._tick(wd, 0.0, underruns=0))
+        self.assertIsNone(self._tick(wd, 2.0, underruns=29))
+        self.assertEqual(self._tick(wd, 4.0, underruns=30), "soft")
+        self.assertEqual(wd.recovery_count, 1)
+        # Counters reset by recovery; another burst inside the 10 s
+        # cooldown must not re-trigger.
+        self.assertIsNone(self._tick(wd, 5.0, underruns=0))
+        self.assertIsNone(self._tick(wd, 8.0, underruns=40))
+        self.assertEqual(wd.recovery_count, 1)
+
+    def test_burst_counts_drops_too_and_window_expires(self):
+        wd = self._wd()
+        self.assertIsNone(self._tick(wd, 0.0, underruns=0, dropped=0))
+        # Spread over >5 s: never 30 inside the window.
+        self.assertIsNone(self._tick(wd, 6.0, underruns=20, dropped=9))
+        self.assertIsNone(self._tick(wd, 12.0, underruns=40, dropped=18))
+        # Drops + underruns combined inside 5 s do trigger.
+        wd2 = self._wd()
+        self._tick(wd2, 0.0)
+        self.assertEqual(
+            self._tick(wd2, 3.0, underruns=15, dropped=15), "soft")
+
+    def test_empty_buffer_triggers_after_1p5s(self):
+        wd = self._wd()
+        self.assertIsNone(self._tick(wd, 0.0, buffer_ms=0))
+        self.assertIsNone(self._tick(wd, 1.4, buffer_ms=0))
+        self.assertEqual(self._tick(wd, 1.5, buffer_ms=0), "soft")
+        # Refill before 1.5 s clears the empty timer.
+        wd2 = self._wd()
+        self._tick(wd2, 0.0, buffer_ms=0)
+        self._tick(wd2, 1.0, buffer_ms=200)
+        self.assertIsNone(self._tick(wd2, 2.0, buffer_ms=0))
+        self.assertIsNone(self._tick(wd2, 3.4, buffer_ms=0))
+        # No audio ever flowed (priming): empty is not abnormal.
+        wd3 = self._wd()
+        self.assertIsNone(self._tick(wd3, 0.0, buffer_ms=0,
+                                     out_age=None))
+        self.assertIsNone(self._tick(wd3, 5.0, buffer_ms=0,
+                                     out_age=None))
+
+    def test_stall_triggers_only_while_mic_sending(self):
+        wd = self._wd()
+        self.assertIsNone(self._tick(wd, 0.0, out_age=2.9))
+        self.assertEqual(self._tick(wd, 0.5, out_age=3.0), "soft")
+        # Mic not sending (user stopped speaking / muted upstream):
+        # no AUDIO_OUT is expected, not a stall.
+        wd2 = self._wd()
+        self.assertIsNone(self._tick(wd2, 0.0, out_age=10.0,
+                                     mic_age=10.0))
+        self.assertIsNone(self._tick(wd2, 1.0, out_age=10.0,
+                                     mic_age=None))
+
+    def test_escalation_soft_then_hard_then_clean_reset(self):
+        wd = self._wd()
+        self._tick(wd, 0.0)
+        self.assertEqual(self._tick(wd, 1.0, underruns=30), "soft")
+        # Another burst after cooldown but within 60 s: hard.
+        self._tick(wd, 12.0, underruns=0)
+        self.assertEqual(self._tick(wd, 13.0, underruns=30), "hard")
+        # Still within 60 s of last recovery: stays hard.
+        self._tick(wd, 24.0, underruns=0)
+        self.assertEqual(self._tick(wd, 25.0, underruns=30), "hard")
+        # 120 s clean resets escalation to soft.
+        self._tick(wd, 100.0, underruns=0)
+        self._tick(wd, 146.0, underruns=0)
+        self.assertEqual(self._tick(wd, 147.0, underruns=30), "soft")
+        self.assertEqual(wd.recovery_count, 4)
+
+    def test_reset_clears_cooldown_and_escalation(self):
+        wd = self._wd()
+        self._tick(wd, 0.0)
+        self.assertEqual(self._tick(wd, 1.0, underruns=30), "soft")
+        wd.reset()
+        self.assertEqual(wd.recovery_count, 0)
+        self._tick(wd, 2.0)
+        self.assertEqual(self._tick(wd, 3.0, underruns=30), "soft")

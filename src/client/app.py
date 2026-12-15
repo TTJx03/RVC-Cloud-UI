@@ -416,6 +416,106 @@ class AdaptiveJitterBuffer:
                 self._last_underrun_at = now
 
 
+
+class UnderrunWatchdog:
+    """Detect fatal underrun/stall states and decide auto-recovery.
+
+    Real-device failure (2026-12-15): window switching / system
+    scheduling makes drops+underruns climb, then output goes silent
+    until the user stops and restarts voice changing -- fatal when
+    the client sits minimized in the background during a game.
+    Stop/start fixing it means the session itself is fine; only the
+    local audio stream/buffer state is wedged.  This watchdog spots
+    the wedged state so the app can resync in place.
+
+    Pure logic, fake-clock testable.  ``tick`` returns None, "soft"
+    (clear buffers, re-prime, reset counters) or "hard" (restart
+    the input/output streams, keep connection/model).  Triggers:
+
+    - underruns+drops increase >= 30 within a 5 s window, or
+    - playback buffer empty continuously >= 1.5 s after audio has
+      flowed, or
+    - no AUDIO_OUT for >= 3 s while mic blocks are being sent.
+
+    Cooldown 10 s between recoveries.  Escalation: first recovery
+    is soft; another trigger within 60 s of a recovery goes hard;
+    120 s clean resets escalation back to soft.
+    """
+
+    BURST_WINDOW_SEC = 5.0
+    BURST_THRESHOLD = 30
+    EMPTY_SEC = 1.5
+    STALL_SEC = 3.0
+    COOLDOWN_SEC = 10.0
+    ESCALATE_WINDOW_SEC = 60.0
+    CLEAN_RESET_SEC = 120.0
+
+    def __init__(self):
+        self.recovery_count = 0
+        self.reset()
+
+    def reset(self) -> None:
+        """Full reset (stream start): history, cooldown, escalation."""
+        self._samples = []          # (now, underruns+drops)
+        self._empty_since = None
+        self._last_recovery_at = None
+        self._last_action = None
+        self.recovery_count = 0
+
+    def tick(self, now: float, underruns_total: int, dropped_total: int,
+             buffer_ms: float, last_audio_out_age_s,
+             streaming: bool, last_mic_send_age_s=None):
+        if not streaming:
+            # Idle: forget transient state so a later start is not
+            # judged against stale counters/windows.
+            self._samples = []
+            self._empty_since = None
+            return None
+        # 120 s without a recovery: escalation resets to soft.
+        if (self._last_recovery_at is not None
+                and now - self._last_recovery_at >= self.CLEAN_RESET_SEC):
+            self._last_action = None
+        bad_total = int(underruns_total) + int(dropped_total)
+        if self._samples and bad_total < self._samples[-1][1]:
+            self._samples = []      # counters were reset externally
+        self._samples.append((now, bad_total))
+        self._samples = [(t, v) for t, v in self._samples
+                         if now - t <= self.BURST_WINDOW_SEC]
+        burst = bad_total - self._samples[0][1] >= self.BURST_THRESHOLD
+        # Buffer-empty: only after audio has flowed at least once
+        # (age is not None); initial priming is not an abnormality.
+        if buffer_ms <= 0 and last_audio_out_age_s is not None:
+            if self._empty_since is None:
+                self._empty_since = now
+        else:
+            self._empty_since = None
+        empty = (self._empty_since is not None
+                 and now - self._empty_since >= self.EMPTY_SEC)
+        stall = (last_audio_out_age_s is not None
+                 and last_audio_out_age_s >= self.STALL_SEC
+                 and last_mic_send_age_s is not None
+                 and last_mic_send_age_s <= 1.0)
+        if not (burst or empty or stall):
+            return None
+        if (self._last_recovery_at is not None
+                and now - self._last_recovery_at < self.COOLDOWN_SEC):
+            return None
+        if (self._last_recovery_at is not None
+                and now - self._last_recovery_at
+                <= self.ESCALATE_WINDOW_SEC
+                and self._last_action is not None):
+            action = "hard"
+        else:
+            action = "soft"
+        self._last_recovery_at = now
+        self._last_action = action
+        self.recovery_count += 1
+        # Counters reset by the recovery; start judging afresh.
+        self._samples = []
+        self._empty_since = None
+        return action
+
+
 class RVCLinkApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -454,6 +554,12 @@ class RVCLinkApp(tk.Tk):
         self._audio_started_at = 0.0
         self._playback_gate = PlaybackGate()
         self._jitter = AdaptiveJitterBuffer()
+        self._watchdog = UnderrunWatchdog()
+        self._last_audio_out_at = None
+        self._last_mic_send_at = None
+        self._recovery_in_progress = False
+        self._hard_retry_at = None
+        self._audio_generation = 0
         self.last_inference_ms: float | None = None
         self._passthrough_warned = False
 
@@ -465,6 +571,7 @@ class RVCLinkApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll_ui_queue)
         self.after(2000, self._ping_tick)
+        self.after(500, self._watchdog_tick)
 
     # ------------------------------------------------------------------ vars
     def _init_vars(self) -> None:
@@ -1486,7 +1593,7 @@ class RVCLinkApp(tk.Tk):
         self._run_cloud_action("开始变声 (连接云端)", work, on_done=done,
                                on_error_extra=failed)
 
-    def _start_audio(self) -> str:
+    def _start_audio(self, preserve_state: bool = False) -> str:
         """Start mic->server->speaker. Returns '' or what's missing."""
         if sd is None:
             return ("未安装 sounddevice (pip install sounddevice)。\n"
@@ -1524,7 +1631,17 @@ class RVCLinkApp(tk.Tk):
         self._underrun_active = False
         self._audio_started_at = time.monotonic()
         self._playback_gate.reset()
-        self._jitter.reset()
+        if not preserve_state:
+            # Fresh user start.  A watchdog hard restart preserves
+            # the adaptive jitter target (frequent underruns already
+            # earned a bigger cushion) and watchdog escalation.
+            self._jitter.reset()
+            self._watchdog.reset()
+            self._hard_retry_at = None
+        self._last_audio_out_at = self._audio_started_at
+        self._last_mic_send_at = None
+        self._audio_generation += 1
+        generation = self._audio_generation
         raise_process_priority()
         with self._out_lock:
             self._out_buffer.clear()
@@ -1563,8 +1680,9 @@ class RVCLinkApp(tk.Tk):
                 hint = "\n提示: 已开启 WASAPI 独占, 可关闭后重试。"
             return f"音频设备打开失败: {exc}{hint}"
         self.audio_active = True
-        self._send_thread = threading.Thread(target=self._audio_send_loop,
-                                             daemon=True, name="rvc-audio-send")
+        self._send_thread = threading.Thread(
+            target=lambda: self._audio_send_loop(generation),
+            daemon=True, name="rvc-audio-send")
         self._send_thread.start()
         return ""
 
@@ -1577,8 +1695,9 @@ class RVCLinkApp(tk.Tk):
         self.dropped_blocks += put_drop_oldest(
             self._send_queue, (bytes(data), in_rate))
 
-    def _audio_send_loop(self) -> None:
-        while self.audio_active and self.client is not None and self.client.connected:
+    def _audio_send_loop(self, generation: int) -> None:
+        while (self.audio_active and generation == self._audio_generation
+               and self.client is not None and self.client.connected):
             try:
                 raw_pcm, in_rate = self._send_queue.get(timeout=0.5)
             except queue.Empty:
@@ -1587,11 +1706,13 @@ class RVCLinkApp(tk.Tk):
             self._audio_seq += 1
             try:
                 self.client.send_audio(pcm, self._audio_seq, SAMPLE_RATE)
+                self._last_mic_send_at = time.monotonic()
             except Exception:
                 break
 
     def _on_audio_out(self, meta: dict, pcm: bytes) -> None:
         """Receiver-thread callback: enqueue processed audio for playback."""
+        self._last_audio_out_at = time.monotonic()
         if meta.get("inference_ms") is not None:
             self.last_inference_ms = float(meta["inference_ms"])
         volume = float(self.param_vars["local_output_volume"].get())
@@ -1654,6 +1775,7 @@ class RVCLinkApp(tk.Tk):
 
     def _stop_audio(self) -> None:
         self.audio_active = False
+        self._audio_generation += 1
         for stream in (self._in_stream, self._out_stream):
             if stream is not None:
                 try:
@@ -1665,6 +1787,99 @@ class RVCLinkApp(tk.Tk):
         self._out_stream = None
         with self._out_lock:
             self._out_buffer.clear()
+
+    # ------------------------------------------- underrun watchdog
+    def _watchdog_tick(self) -> None:
+        """500 ms UI-thread tick: detect wedged audio, auto-recover.
+
+        Never runs in an audio callback.  Recovery keeps the cloud
+        connection and selected model; only local stream/buffer
+        state is resynced (what stop/start used to fix by hand).
+        """
+        try:
+            now = time.monotonic()
+            if (self._hard_retry_at is not None and self.streaming
+                    and not self.audio_active
+                    and now >= self._hard_retry_at
+                    and not self._recovery_in_progress):
+                self._hard_retry_at = None
+                self._recover_audio("hard", retry=True)
+            elif self.streaming and self.audio_active \
+                    and not self._recovery_in_progress:
+                with self._out_lock:
+                    buffer_bytes = len(self._out_buffer)
+                buffer_ms = (buffer_bytes / 2
+                             / max(self._out_rate, 1) * 1000.0)
+                out_age = (now - self._last_audio_out_at
+                           if self._last_audio_out_at is not None
+                           else None)
+                mic_age = (now - self._last_mic_send_at
+                           if self._last_mic_send_at is not None
+                           else None)
+                action = self._watchdog.tick(
+                    now, self.underruns, self.dropped_blocks,
+                    buffer_ms, out_age, True,
+                    last_mic_send_age_s=mic_age)
+                if action:
+                    self._recover_audio(action)
+        except Exception as exc:  # watchdog must never crash the app
+            self.set_status(f"欠载看门狗异常 (已忽略): {exc}")
+        finally:
+            self.after(500, self._watchdog_tick)
+
+    def _clear_send_queue(self) -> None:
+        while True:
+            try:
+                self._send_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _recover_audio(self, action: str, retry: bool = False) -> None:
+        """Soft resync or hard stream restart; session untouched."""
+        if self._recovery_in_progress:
+            return
+        self._recovery_in_progress = True
+        try:
+            if action == "hard":
+                self._stop_audio()
+                error = self._start_audio(preserve_state=True)
+                if error:
+                    self.set_status(
+                        f"欠载自动恢复失败 (硬重启): {error} "
+                        "连接与模型保持, 稍后自动重试一次")
+                    self.cloud_log_line(
+                        f"欠载看门狗硬重启失败: {error}")
+                    if not retry:
+                        self._hard_retry_at = (
+                            time.monotonic()
+                            + UnderrunWatchdog.COOLDOWN_SEC)
+                    return
+            else:
+                with self._out_lock:
+                    self._out_buffer.clear()
+                self._playback_gate.reset()
+                self._clear_send_queue()
+                self._last_out_sample = 0
+                self._underrun_active = False
+                # Judge stall from now, not from before the wedge.
+                self._last_audio_out_at = time.monotonic()
+            # User-visible 复位: counters restart from zero.
+            self.dropped_blocks = 0
+            self.underruns = 0
+            self._update_latency_panel()
+            self.set_status(
+                f"检测到欠载异常, 已自动恢复 "
+                f"({'硬重启音频流' if action == 'hard' else '软同步缓冲'}, "
+                f"第 {self._watchdog.recovery_count} 次), "
+                "丢块/欠载计数已复位")
+        except Exception as exc:  # log, never crash the session
+            self.set_status(f"欠载自动恢复异常 (连接保持): {exc}")
+            try:
+                self.cloud_log_line(f"欠载看门狗恢复异常: {exc}")
+            except Exception:
+                pass
+        finally:
+            self._recovery_in_progress = False
 
     def _stop_streaming_ui(self) -> None:
         self.streaming = False
