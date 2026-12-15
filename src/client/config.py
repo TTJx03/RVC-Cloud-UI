@@ -87,14 +87,19 @@ DEFAULT_PARAMS: Dict[str, float] = {p["key"]: p["default"] for p in PARAM_DEFS}
 # Presets: only streaming/latency-relevant keys change; voice identity
 # parameters （音调/性别因子/检索特征占比…) are left alone.
 # --------------------------------------------------------------------------
+# extra_inference_time is past context: it drives clarity (咬字) but
+# costs almost nothing -- measured on RTX 2080 Ti, inference only
+# rose 18 -> 21 ms when extra went 0.25 -> 1.4 s (2026-12-15).
+# So every preset carries generous context; presets differ mainly
+# in sample_length (block latency), not in clarity.
 PRESETS: Dict[str, Dict[str, float]] = {
-    "极低延迟": {"sample_length": 0.05, "extra_inference_time": 0.1,
+    "极低延迟": {"sample_length": 0.05, "extra_inference_time": 0.5,
                  "fade_in_out": 5.0, "extra_frame": 0.0,
                  "crossfade": 0.01, "sola_search_window": 5.0},
-    "低延迟": {"sample_length": 0.1, "extra_inference_time": 0.25,
+    "低延迟": {"sample_length": 0.1, "extra_inference_time": 0.8,
                "fade_in_out": 10.0, "extra_frame": 1.0,
                "crossfade": 0.02, "sola_search_window": 10.0},
-    "平衡": {"sample_length": 0.25, "extra_inference_time": 0.5,
+    "平衡": {"sample_length": 0.25, "extra_inference_time": 1.0,
              "fade_in_out": 20.0, "extra_frame": 2.0,
              "crossfade": 0.05, "sola_search_window": 20.0},
     # Matches the user's local realtime_gui settings (2026-12-15):
@@ -104,7 +109,7 @@ PRESETS: Dict[str, Dict[str, float]] = {
     "本地同款": {"sample_length": 0.26, "extra_inference_time": 1.4,
                  "fade_in_out": 50.0, "extra_frame": 2.0,
                  "crossfade": 0.05, "sola_search_window": 20.0},
-    "抗抖动": {"sample_length": 0.5, "extra_inference_time": 0.75,
+    "抗抖动": {"sample_length": 0.5, "extra_inference_time": 1.4,
                "fade_in_out": 40.0, "extra_frame": 4.0,
                "crossfade": 0.1, "sola_search_window": 40.0},
     "音质优先": {"sample_length": 1.0, "extra_inference_time": 1.5,

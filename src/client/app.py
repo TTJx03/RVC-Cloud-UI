@@ -274,32 +274,42 @@ def put_drop_oldest(send_queue: "queue.Queue", item) -> int:
 
 
 PLAYBACK_PRIME_MS = 250
-REPRIME_EMPTY_MS = 300
+# Re-priming is deliberately much less aggressive than initial
+# priming: a brief mid-stream silence followed by a 250 ms refill
+# wait was itself heard as a dropout (2026-12-15 report: sudden
+# silence + latency jump after long running).  Only a full second
+# of empty buffer re-primes, and then only to 150 ms.
+REPRIME_MS = 150
+REPRIME_EMPTY_MS = 1000
 PRIME_TIMEOUT_SEC = 2.0
 
 
 class PlaybackGate:
     """Priming gate for the playback jitter buffer.
 
-    After stream start (or a severe dropout) the output callback
-    emits silence -- not counted as underrun -- until ~250 ms is
-    buffered, so playback starts from a cushion instead of
-    stuttering through the first blocks.  If the buffer then stays
-    completely empty for >300 ms, re-prime the same way.  A timeout
-    prevents silence forever if audio trickles in below the prime
-    level (e.g. very large sample_length blocks).
+    After stream start the output callback emits silence -- not
+    counted as underrun -- until ~250 ms is buffered, so playback
+    starts from a cushion instead of stuttering through the first
+    blocks.  Mid-stream, only a buffer empty for >1 s re-primes,
+    and then only to 150 ms: shorter gaps just play through with
+    underrun fade, because the refill wait itself sounds like a
+    dropout.  A timeout prevents silence forever if audio trickles
+    in below the prime level (e.g. very large sample_length).
     """
 
     def __init__(self, prime_ms: int = PLAYBACK_PRIME_MS,
+                 reprime_ms: int = REPRIME_MS,
                  reprime_empty_ms: int = REPRIME_EMPTY_MS,
                  prime_timeout_sec: float = PRIME_TIMEOUT_SEC):
         self.prime_ms = prime_ms
+        self.reprime_ms = reprime_ms
         self.reprime_empty_sec = reprime_empty_ms / 1000.0
         self.prime_timeout_sec = prime_timeout_sec
         self.reset()
 
     def reset(self) -> None:
         self.primed = False
+        self._prime_target_ms = self.prime_ms
         self._prime_since = None
         self._empty_since = None
 
@@ -311,7 +321,7 @@ class PlaybackGate:
         if not self.primed:
             if self._prime_since is None:
                 self._prime_since = now
-            if buffered_ms >= self.prime_ms or (
+            if buffered_ms >= self._prime_target_ms or (
                     buffered_ms > 0
                     and now - self._prime_since >= self.prime_timeout_sec):
                 self.primed = True
@@ -324,6 +334,7 @@ class PlaybackGate:
                 self._empty_since = now
             elif now - self._empty_since >= self.reprime_empty_sec:
                 self.primed = False
+                self._prime_target_ms = self.reprime_ms
                 self._prime_since = now
                 self._empty_since = None
             return False
@@ -336,10 +347,18 @@ class AdaptiveJitterBuffer:
 
     DirectSound/MME on the real device underran hundreds of times
     at a 300 ms target; a larger cushion trades a little latency
-    for continuity.  >5 underruns in 10 s steps 300->400->500 ms
-    (trim ceiling = target + 300 ms); 60 s without underruns steps
-    back down.  Thread-safe: noted from the output callback, read
-    from the receiver thread.
+    for continuity.  >5 underruns in 10 s steps 300->400->500 ms;
+    60 s without underruns steps back down.  Thread-safe: noted
+    from the output callback, read from the receiver thread.
+
+    Block-aware: audio arrives in sample_length bursts (260 ms
+    with the 本地同款 preset), so the trim ceiling must leave
+    headroom for a whole burst on top of the target -- otherwise
+    every normal burst arrival crosses the ceiling, gets trimmed
+    to target, and counts as drops (buffer read 667 ms with
+    drops ticking up on the real device).  Effective target is
+    at least one block; ceiling is target + max(300 ms, 1.5
+    blocks), always >= target + block.
     """
 
     TARGETS_MS = (300, 400, 500)
@@ -356,15 +375,24 @@ class AdaptiveJitterBuffer:
             self._index = 0
             self._underrun_times = []
             self._last_underrun_at = None
+            self._block_ms = 0
+
+    def set_block_ms(self, block_ms: float) -> None:
+        """Record the arrival block duration (sample_length)."""
+        with self._lock:
+            self._block_ms = max(0, int(round(block_ms)))
 
     @property
     def target_ms(self) -> int:
         with self._lock:
-            return self.TARGETS_MS[self._index]
+            return max(self.TARGETS_MS[self._index], self._block_ms)
 
     @property
     def max_ms(self) -> int:
-        return self.target_ms + 300
+        with self._lock:
+            target = max(self.TARGETS_MS[self._index], self._block_ms)
+            headroom = max(300, int(self._block_ms * 1.5))
+            return target + headroom
 
     def note_underrun(self, now: float) -> None:
         with self._lock:
@@ -1560,10 +1588,14 @@ class RVCLinkApp(tk.Tk):
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
             pcm = (np.clip(samples * volume, -32768, 32767)).astype("<i2").tobytes()
         pcm = resample_int16(pcm, SAMPLE_RATE, self._out_rate)
+        if self._out_rate > 0:
+            # Arrival burst size drives the trim ceiling headroom.
+            self._jitter.set_block_ms(
+                len(pcm) / 2 / self._out_rate * 1000.0)
         with self._out_lock:
-            # Jitter buffer: adaptive target (300-500 ms), hard-trim
-            # oldest audio beyond target+300 ms rather than playing
-            # seconds late.
+            # Jitter buffer: adaptive target (300-500 ms, at least
+            # one block), hard-trim oldest audio beyond the
+            # block-aware ceiling rather than playing seconds late.
             self._out_buffer.extend(pcm)
             if trim_playback_buffer(self._out_buffer, self._out_rate,
                                     target_ms=self._jitter.target_ms,

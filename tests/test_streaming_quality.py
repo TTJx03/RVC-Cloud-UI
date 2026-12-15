@@ -341,13 +341,15 @@ class TestPlaybackGate(unittest.TestCase):
         self.assertTrue(gate.decide(self._bytes(300), SR, 0.0))
         self.assertFalse(gate.decide(0, SR, 1.0))   # empty starts
         self.assertTrue(gate.primed)                # not yet severe
-        self.assertFalse(gate.decide(0, SR, 1.29))
+        # 300-900 ms empty no longer re-primes (that refill wait
+        # was itself heard as a dropout after long running).
+        self.assertFalse(gate.decide(0, SR, 1.9))
         self.assertTrue(gate.primed)
-        self.assertFalse(gate.decide(0, SR, 1.31))  # >300 ms empty
+        self.assertFalse(gate.decide(0, SR, 2.01))  # >1 s empty
         self.assertFalse(gate.primed)
-        # Must refill to 250 ms before playing again.
-        self.assertFalse(gate.decide(self._bytes(100), SR, 1.4))
-        self.assertTrue(gate.decide(self._bytes(260), SR, 1.5))
+        # Re-prime target is only 150 ms, not the initial 250 ms.
+        self.assertFalse(gate.decide(self._bytes(100), SR, 2.1))
+        self.assertTrue(gate.decide(self._bytes(150), SR, 2.2))
 
     def test_brief_empty_does_not_reprime(self):
         from client.app import PlaybackGate
@@ -396,6 +398,29 @@ class TestAdaptiveJitterBuffer(unittest.TestCase):
         self.assertEqual(jitter.target_ms, 300)
         jitter.poll(1000.0)
         self.assertEqual(jitter.target_ms, 300)     # floor
+
+    def test_block_aware_ceiling_absorbs_bursts(self):
+        from client.app import AdaptiveJitterBuffer
+        jitter = AdaptiveJitterBuffer()
+        jitter.set_block_ms(260)                    # 本地同款 blocks
+        self.assertEqual(jitter.target_ms, 300)
+        # Ceiling >= target + block, with burst headroom: a normal
+        # 667 ms post-burst buffer must not be trimmed/counted.
+        self.assertGreaterEqual(jitter.max_ms, 300 + 260)
+        buf = bytearray(int(SR * 0.667) * 2)
+        self.assertEqual(trim_playback_buffer(
+            buf, SR, target_ms=jitter.target_ms,
+            max_ms=jitter.max_ms), 0)
+        # Truly stale audio still trims to target.
+        buf2 = bytearray(SR * 2)                    # 1000 ms
+        self.assertGreater(trim_playback_buffer(
+            buf2, SR, target_ms=jitter.target_ms,
+            max_ms=jitter.max_ms), 0)
+        self.assertEqual(len(buf2), int(SR * 0.3) * 2)
+        # Target never below one block (0.5 s 抗抖动 blocks).
+        jitter.set_block_ms(500)
+        self.assertEqual(jitter.target_ms, 500)
+        self.assertGreaterEqual(jitter.max_ms, 500 + 500)
 
     def test_trim_with_raised_target(self):
         buf = bytearray(SR * 2)                     # 1000 ms
