@@ -168,10 +168,15 @@ class TestInstallFlow(unittest.TestCase):
             raise AssertionError(command)
 
         pip_iter = iter(pip_results)
+
+        def fake_streaming(_client, _command, what, _log, timeout=3600):
+            if "fcpe" in what:  # auxiliary --no-deps install
+                return 0, "ok"
+            return next(pip_iter)
+
         with mock.patch.object(cloud, "_run", fake_run), \
-                mock.patch.object(
-                    cloud, "_run_streaming",
-                    lambda *a, **k: next(pip_iter)):
+                mock.patch.object(cloud, "_run_streaming",
+                                  fake_streaming):
             ok, status = cloud._install_package_dependencies(
                 client, "/root/autodl-tmp/rvc-cloud",
                 "/root/autodl-tmp/rvc-cloud/rvc-package/RVC",
@@ -213,7 +218,8 @@ class TestInstallFlow(unittest.TestCase):
             pip_results=[(1, "ERROR"), (0, "ok")],
             import_outputs=[missing, "OK faiss\n"])
         self.assertTrue(ok)
-        self.assertEqual(len(client.files), 2)  # both sets attempted
+        self.assertGreaterEqual(len(client.files), 2)  # both sets
+        self.assertIn("torchfcpe", "".join(client.files.values()))
 
     def test_no_rvc_root_is_failure(self):
         ok, status = cloud._install_package_dependencies(

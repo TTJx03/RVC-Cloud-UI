@@ -529,7 +529,7 @@ _NOT_NEEDED_PACKAGES = {
     "nvidia-cuda-nvrtc-cu11", "nvidia-cufft-cu11", "av",
     "ffmpeg-python", "matplotlib", "networkx", "altair", "fastapi",
     "uvicorn", "starlette", "websockets", "httpx", "pydantic",
-    "anyio", "markdown-it-py", "local-attention",
+    "anyio", "markdown-it-py",
 }
 # The verified ModelScope package ships requirments_cu118_py312.txt
 # (sic) instead of requirements.txt.
@@ -592,7 +592,7 @@ def filter_requirements(text: str) -> Tuple[List[str], List[str]]:
 # these imports in the venv python and report loudly instead.
 REQUIRED_RVC_MODULES = (
     "faiss", "soundfile", "librosa", "transformers", "parselmouth",
-    "torchaudio", "scipy",
+    "torchaudio", "scipy", "torchfcpe",
 )
 # Verified live on the AutoDL PyTorch 2.1.2+cu118 / Python 3.10 image.
 # The package's own requirments_cu118_py312.txt targets Python 3.12 /
@@ -613,6 +613,18 @@ VERIFIED_MINIMAL_DEPS = (
     "scipy==1.13.1",
     "soundfile",
     "torchaudio==2.1.2+cu118",
+)
+# fcpe f0 method needs torchfcpe; installed --no-deps because its
+# metadata pulls a fresh torch (554 MB) over the image's torch.
+# Chain verified live 2026-12-15: torchfcpe -> einops,
+# local-attention -> rotary-embedding-torch, hyper-connections.
+VERIFIED_FCPE_DEPS = (
+    "--no-deps",
+    "torchfcpe",
+    "einops",
+    "local-attention",
+    "rotary-embedding-torch",
+    "hyper-connections",
 )
 
 
@@ -1050,6 +1062,9 @@ def _install_package_dependencies(
         if pip_code != 0:
             log(f"警告: {label} pip 安装失败 (退出码 {pip_code}), "
                 "继续做导入检查确认实际缺失…")
+        _pip_install_requirements(
+            client, install_dir, list(VERIFIED_FCPE_DEPS),
+            "requirements-rvc-fcpe.txt", "安装 fcpe 依赖", log)
         missing = _verify_rvc_imports(client, install_dir, log)
         if not missing:
             break
