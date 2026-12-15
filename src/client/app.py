@@ -143,6 +143,26 @@ def raise_process_priority() -> bool:
         return False
 
 
+def set_mmcss_pro_audio() -> bool:
+    """Best-effort MMCSS "Pro Audio" characteristic for this thread.
+
+    Windows-only; call from the audio send/receiver threads so game
+    load / alt-tab scheduling is less likely to starve them.  Never
+    raises; returns True when applied.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        avrt = ctypes.windll.avrt  # type: ignore[attr-defined]
+        task_index = ctypes.c_ulong(0)
+        handle = avrt.AvSetMmThreadCharacteristicsW(
+            "Pro Audio", ctypes.byref(task_index))
+        return bool(handle)
+    except Exception:
+        return False
+
+
 # Underrun concealment: hard silence padding clicks.  Decay the last
 # played sample exponentially to zero, then fade in ~5 ms when data
 # resumes, so a network/alt-tab hiccup is a soft dip, not a crackle.
@@ -228,7 +248,10 @@ def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 PLAYBACK_TARGET_MS = 300
 PLAYBACK_MAX_MS = 600
 SEND_QUEUE_MAX_BLOCKS = 8
-OUTPUT_BLOCKSIZE = 1024
+# 2048 frames (~43 ms at 48 kHz): half the callbacks of 1024 under
+# game load / alt-tab scheduling, still small vs the 300+ ms jitter
+# buffer, so added latency is negligible.
+OUTPUT_BLOCKSIZE = 2048
 
 
 def trim_playback_buffer(buffer: bytearray, sample_rate: int,
@@ -271,6 +294,43 @@ def put_drop_oldest(send_queue: "queue.Queue", item) -> int:
                 dropped += 1
             except queue.Empty:  # consumer drained it meanwhile
                 continue
+
+
+class RollingCounter:
+    """Timestamped event counter over a rolling window (60 s).
+
+    Cumulative drop/underrun totals never return to zero, which
+    reads as "still broken" minutes after a stable recovery
+    (2026-12-15: 8/5 stuck after minutes of clean background
+    gaming).  The latency panel shows both totals and the last
+    minute's rate.  Thread-safe: noted from audio/receiver
+    threads, read from the UI thread.
+    """
+
+    def __init__(self, window_sec: float = 60.0):
+        self.window_sec = window_sec
+        self._lock = threading.Lock()
+        self._times: list = []
+
+    def add(self, now: float, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self._times.extend([now] * count)
+            self._prune(now)
+
+    def count(self, now: float) -> int:
+        with self._lock:
+            self._prune(now)
+            return len(self._times)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._times = []
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_sec
+        self._times = [t for t in self._times if t > cutoff]
 
 
 PLAYBACK_PRIME_MS = 250
@@ -406,6 +466,20 @@ class AdaptiveJitterBuffer:
                 self._index += 1
                 self._underrun_times = []
 
+    def step_up(self, now: float) -> int:
+        """Raise the target one step now; return the new target ms.
+
+        Used by the watchdog "adapt" action: a drop/underrun burst
+        with a non-empty buffer needs a bigger cushion, not a
+        buffer clear (clearing mid-speech is itself a cutout).
+        """
+        with self._lock:
+            if self._index < len(self.TARGETS_MS) - 1:
+                self._index += 1
+            self._underrun_times = []
+            self._last_underrun_at = now
+            return max(self.TARGETS_MS[self._index], self._block_ms)
+
     def poll(self, now: float) -> None:
         """Step back down after a clean minute (call periodically)."""
         with self._lock:
@@ -428,18 +502,28 @@ class UnderrunWatchdog:
     local audio stream/buffer state is wedged.  This watchdog spots
     the wedged state so the app can resync in place.
 
-    Pure logic, fake-clock testable.  ``tick`` returns None, "soft"
-    (clear buffers, re-prime, reset counters) or "hard" (restart
-    the input/output streams, keep connection/model).  Triggers:
+    Pure logic, fake-clock testable.  ``tick`` returns None,
+    "adapt", "soft" or "hard".  Triggers:
 
     - underruns+drops increase >= 30 within a 5 s window, or
     - playback buffer empty continuously >= 1.5 s after audio has
       flowed, or
     - no AUDIO_OUT for >= 3 s while mic blocks are being sent.
 
-    Cooldown 10 s between recoveries.  Escalation: first recovery
-    is soft; another trigger within 60 s of a recovery goes hard;
-    120 s clean resets escalation back to soft.
+    Recovery grading (2026-12-15 game/alt-tab report): a burst
+    while the buffer is NOT empty is "adapt" only -- raise the
+    jitter target one step and reset counters, without clearing
+    the buffer.  Clearing a healthy/full buffer mid-speech caused
+    the very cutout the watchdog exists to prevent, then latency
+    ballooned.  Empty/stall (or burst with an empty buffer) is
+    "soft": clear buffers, re-prime, reset counters -- the buffer
+    is empty anyway, so no added cutout.
+
+    Cooldown 10 s between any actions.  Escalation counts only
+    soft/hard: another soft trigger within 60 s of a soft/hard
+    recovery goes "hard" (restart input/output streams, keep
+    connection/model); adapt never escalates.  120 s without a
+    soft/hard recovery resets escalation back to soft.
     """
 
     BURST_WINDOW_SEC = 5.0
@@ -452,15 +536,18 @@ class UnderrunWatchdog:
 
     def __init__(self):
         self.recovery_count = 0
+        self.adapt_count = 0
         self.reset()
 
     def reset(self) -> None:
         """Full reset (stream start): history, cooldown, escalation."""
         self._samples = []          # (now, underruns+drops)
         self._empty_since = None
-        self._last_recovery_at = None
-        self._last_action = None
+        self._last_trigger_at = None    # any action (cooldown)
+        self._last_recovery_at = None   # soft/hard only (escalation)
+        self._last_action = None        # last soft/hard action
         self.recovery_count = 0
+        self.adapt_count = 0
 
     def tick(self, now: float, underruns_total: int, dropped_total: int,
              buffer_ms: float, last_audio_out_age_s,
@@ -497,9 +584,17 @@ class UnderrunWatchdog:
                  and last_mic_send_age_s <= 1.0)
         if not (burst or empty or stall):
             return None
-        if (self._last_recovery_at is not None
-                and now - self._last_recovery_at < self.COOLDOWN_SEC):
+        if (self._last_trigger_at is not None
+                and now - self._last_trigger_at < self.COOLDOWN_SEC):
             return None
+        # Burst with audio still buffered: adapt only.  The stream
+        # is alive; clearing it would manufacture a cutout.
+        if burst and not empty and not stall and buffer_ms > 0:
+            self._last_trigger_at = now
+            self.adapt_count += 1
+            self._samples = []
+            self._empty_since = None
+            return "adapt"
         if (self._last_recovery_at is not None
                 and now - self._last_recovery_at
                 <= self.ESCALATE_WINDOW_SEC
@@ -507,6 +602,7 @@ class UnderrunWatchdog:
             action = "hard"
         else:
             action = "soft"
+        self._last_trigger_at = now
         self._last_recovery_at = now
         self._last_action = action
         self.recovery_count += 1
@@ -549,6 +645,9 @@ class RVCLinkApp(tk.Tk):
         self._out_rate = SAMPLE_RATE
         self.dropped_blocks = 0
         self.underruns = 0
+        self._recent_drops = RollingCounter(60.0)
+        self._recent_underruns = RollingCounter(60.0)
+        self._mmcss_receiver_done = False
         self._last_out_sample = 0
         self._underrun_active = False
         self._audio_started_at = 0.0
@@ -1536,6 +1635,22 @@ class RVCLinkApp(tk.Tk):
             threading.Thread(target=work, daemon=True).start()
         self.after(2000, self._ping_tick)
 
+    def _note_dropped(self, count: int = 1) -> None:
+        if count > 0:
+            self.dropped_blocks += count
+            self._recent_drops.add(time.monotonic(), count)
+
+    def _note_underrun(self, now: float) -> None:
+        self.underruns += 1
+        self._recent_underruns.add(now)
+        self._jitter.note_underrun(now)
+
+    def _reset_drop_counters(self) -> None:
+        self.dropped_blocks = 0
+        self.underruns = 0
+        self._recent_drops.reset()
+        self._recent_underruns.reset()
+
     def _update_latency_panel(self) -> None:
         rtt = self.client.last_rtt_ms if self.client else None
         inference = self.last_inference_ms
@@ -1547,7 +1662,11 @@ class RVCLinkApp(tk.Tk):
         self.latency_vars["inference"].set(
             f"{inference:.1f} ms" if inference is not None else "—")
         self.latency_vars["buffer"].set(f"{buffer_ms:.0f} ms" if self.audio_active else "—")
-        self.latency_vars["drops"].set(f"{self.dropped_blocks}/{self.underruns}")
+        now = time.monotonic()
+        self.latency_vars["drops"].set(
+            f"{self.dropped_blocks}/{self.underruns}"
+            f"（近1分钟 {self._recent_drops.count(now)}"
+            f"/{self._recent_underruns.count(now)}）")
         if rtt is not None and inference is not None:
             e2e = sample_ms + rtt + inference + buffer_ms
             self.latency_vars["e2e"].set(f"≈{e2e:.0f} ms")
@@ -1625,8 +1744,7 @@ class RVCLinkApp(tk.Tk):
         if self.wasapi_exclusive.get() and extra_out is None and extra_in is None:
             self.set_status("WASAPI 独占已忽略: 当前设备不是 WASAPI 版, "
                             "请选择带 (Windows WASAPI) 的设备后再开启独占")
-        self.dropped_blocks = 0
-        self.underruns = 0
+        self._reset_drop_counters()
         self._last_out_sample = 0
         self._underrun_active = False
         self._audio_started_at = time.monotonic()
@@ -1691,11 +1809,12 @@ class RVCLinkApp(tk.Tk):
         # here blocks the audio thread and causes dropouts when the
         # window loses focus / CPU spikes; the send loop does it.
         if status:
-            self.dropped_blocks += 1
-        self.dropped_blocks += put_drop_oldest(
-            self._send_queue, (bytes(data), in_rate))
+            self._note_dropped(1)
+        self._note_dropped(put_drop_oldest(
+            self._send_queue, (bytes(data), in_rate)))
 
     def _audio_send_loop(self, generation: int) -> None:
+        set_mmcss_pro_audio()
         while (self.audio_active and generation == self._audio_generation
                and self.client is not None and self.client.connected):
             try:
@@ -1712,6 +1831,9 @@ class RVCLinkApp(tk.Tk):
 
     def _on_audio_out(self, meta: dict, pcm: bytes) -> None:
         """Receiver-thread callback: enqueue processed audio for playback."""
+        if not self._mmcss_receiver_done:
+            self._mmcss_receiver_done = True
+            set_mmcss_pro_audio()
         self._last_audio_out_at = time.monotonic()
         if meta.get("inference_ms") is not None:
             self.last_inference_ms = float(meta["inference_ms"])
@@ -1732,7 +1854,7 @@ class RVCLinkApp(tk.Tk):
             if trim_playback_buffer(self._out_buffer, self._out_rate,
                                     target_ms=self._jitter.target_ms,
                                     max_ms=self._jitter.max_ms):
-                self.dropped_blocks += 1
+                self._note_dropped(1)
 
     def _output_callback(self, outdata, frames, _time_info, status) -> None:
         needed = frames * 2
@@ -1750,8 +1872,7 @@ class RVCLinkApp(tk.Tk):
             if self._playback_gate.primed:
                 # Buffer empty but not yet severe enough to re-prime:
                 # a real underrun.
-                self.underruns += 1
-                self._jitter.note_underrun(now)
+                self._note_underrun(now)
             # Else priming (start / severe dropout): silence, not an
             # underrun, until the cushion refills.
             self._underrun_active = True
@@ -1759,8 +1880,7 @@ class RVCLinkApp(tk.Tk):
             outdata[:] = b"\x00" * needed
             return
         if len(chunk) < needed:
-            self.underruns += 1
-            self._jitter.note_underrun(now)
+            self._note_underrun(now)
             missing_frames = (needed - len(chunk)) // 2
             chunk += decay_tail_pcm(self._last_out_sample,
                                     missing_frames, self._out_rate)
@@ -1835,11 +1955,25 @@ class RVCLinkApp(tk.Tk):
                 break
 
     def _recover_audio(self, action: str, retry: bool = False) -> None:
-        """Soft resync or hard stream restart; session untouched."""
+        """Adapt / soft resync / hard restart; session untouched.
+
+        "adapt" (burst with audio still buffered) only raises the
+        jitter target: clearing a healthy buffer mid-speech was
+        itself the audible cutout in the game/alt-tab report.
+        """
         if self._recovery_in_progress:
             return
         self._recovery_in_progress = True
         try:
+            if action == "adapt":
+                target = self._jitter.step_up(time.monotonic())
+                self._reset_drop_counters()
+                self._update_latency_panel()
+                self.set_status(
+                    f"检测到丢块/欠载增多, 已自动增大播放缓冲至 "
+                    f"{target} ms (不清缓冲, 不中断声音), "
+                    "丢块/欠载计数已复位")
+                return
             if action == "hard":
                 self._stop_audio()
                 error = self._start_audio(preserve_state=True)
@@ -1864,8 +1998,7 @@ class RVCLinkApp(tk.Tk):
                 # Judge stall from now, not from before the wedge.
                 self._last_audio_out_at = time.monotonic()
             # User-visible 复位: counters restart from zero.
-            self.dropped_blocks = 0
-            self.underruns = 0
+            self._reset_drop_counters()
             self._update_latency_panel()
             self.set_status(
                 f"检测到欠载异常, 已自动恢复 "

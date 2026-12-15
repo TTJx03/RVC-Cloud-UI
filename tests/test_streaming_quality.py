@@ -452,17 +452,27 @@ class TestUnderrunWatchdog(unittest.TestCase):
                                      streaming=False))
         self.assertEqual(wd.recovery_count, 0)
 
-    def test_burst_triggers_soft_then_cooldown(self):
+    def test_burst_full_buffer_adapts_then_cooldown(self):
+        # Burst with audio still buffered: adapt only, never clear.
         wd = self._wd()
         self.assertIsNone(self._tick(wd, 0.0, underruns=0))
         self.assertIsNone(self._tick(wd, 2.0, underruns=29))
-        self.assertEqual(self._tick(wd, 4.0, underruns=30), "soft")
-        self.assertEqual(wd.recovery_count, 1)
-        # Counters reset by recovery; another burst inside the 10 s
-        # cooldown must not re-trigger.
+        self.assertEqual(self._tick(wd, 4.0, underruns=30), "adapt")
+        self.assertEqual(wd.adapt_count, 1)
+        self.assertEqual(wd.recovery_count, 0)
+        # Counters reset; another burst inside the 10 s cooldown
+        # must not re-trigger.
         self.assertIsNone(self._tick(wd, 5.0, underruns=0))
         self.assertIsNone(self._tick(wd, 8.0, underruns=40))
+        self.assertEqual(wd.adapt_count, 1)
+
+    def test_burst_empty_buffer_soft_resyncs(self):
+        wd = self._wd()
+        self._tick(wd, 0.0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 1.0, underruns=30, buffer_ms=0), "soft")
         self.assertEqual(wd.recovery_count, 1)
+        self.assertEqual(wd.adapt_count, 0)
 
     def test_burst_counts_drops_too_and_window_expires(self):
         wd = self._wd()
@@ -470,11 +480,12 @@ class TestUnderrunWatchdog(unittest.TestCase):
         # Spread over >5 s: never 30 inside the window.
         self.assertIsNone(self._tick(wd, 6.0, underruns=20, dropped=9))
         self.assertIsNone(self._tick(wd, 12.0, underruns=40, dropped=18))
-        # Drops + underruns combined inside 5 s do trigger.
+        # Drops + underruns combined inside 5 s do trigger
+        # (buffered audio -> adapt, not a buffer-clearing resync).
         wd2 = self._wd()
         self._tick(wd2, 0.0)
         self.assertEqual(
-            self._tick(wd2, 3.0, underruns=15, dropped=15), "soft")
+            self._tick(wd2, 3.0, underruns=15, dropped=15), "adapt")
 
     def test_empty_buffer_triggers_after_1p5s(self):
         wd = self._wd()
@@ -507,26 +518,81 @@ class TestUnderrunWatchdog(unittest.TestCase):
                                      mic_age=None))
 
     def test_escalation_soft_then_hard_then_clean_reset(self):
+        # Escalation is driven by empty-buffer (soft) triggers;
+        # adapt bursts in between do not count toward hard.
         wd = self._wd()
-        self._tick(wd, 0.0)
-        self.assertEqual(self._tick(wd, 1.0, underruns=30), "soft")
-        # Another burst after cooldown but within 60 s: hard.
+        self._tick(wd, 0.0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 1.0, underruns=30, buffer_ms=0), "soft")
+        # Adapt burst after cooldown: still just adapt, and it
+        # does not refresh the escalation window.
         self._tick(wd, 12.0, underruns=0)
-        self.assertEqual(self._tick(wd, 13.0, underruns=30), "hard")
-        # Still within 60 s of last recovery: stays hard.
-        self._tick(wd, 24.0, underruns=0)
-        self.assertEqual(self._tick(wd, 25.0, underruns=30), "hard")
-        # 120 s clean resets escalation to soft.
+        self.assertEqual(self._tick(wd, 13.0, underruns=30), "adapt")
+        # Empty again within 60 s of the soft recovery: hard.
+        self._tick(wd, 24.0, underruns=0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 25.0, underruns=30, buffer_ms=0), "hard")
+        # Still within 60 s of last soft/hard: stays hard.
+        self._tick(wd, 36.0, underruns=0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 37.0, underruns=30, buffer_ms=0), "hard")
+        # 120 s without soft/hard resets escalation to soft.
         self._tick(wd, 100.0, underruns=0)
-        self._tick(wd, 146.0, underruns=0)
-        self.assertEqual(self._tick(wd, 147.0, underruns=30), "soft")
+        self._tick(wd, 158.0, underruns=0)
+        self.assertEqual(
+            self._tick(wd, 159.0, underruns=30, buffer_ms=0), "soft")
         self.assertEqual(wd.recovery_count, 4)
+        self.assertEqual(wd.adapt_count, 1)
+
+    def test_adapt_never_escalates_on_its_own(self):
+        wd = self._wd()
+        for i, t in enumerate((0.0, 12.0, 24.0)):
+            self._tick(wd, t, underruns=0)
+            self.assertEqual(
+                self._tick(wd, t + 1.0, underruns=30), "adapt")
+        self.assertEqual(wd.recovery_count, 0)
+        self.assertEqual(wd.adapt_count, 3)
 
     def test_reset_clears_cooldown_and_escalation(self):
         wd = self._wd()
-        self._tick(wd, 0.0)
-        self.assertEqual(self._tick(wd, 1.0, underruns=30), "soft")
+        self._tick(wd, 0.0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 1.0, underruns=30, buffer_ms=0), "soft")
         wd.reset()
         self.assertEqual(wd.recovery_count, 0)
-        self._tick(wd, 2.0)
-        self.assertEqual(self._tick(wd, 3.0, underruns=30), "soft")
+        self.assertEqual(wd.adapt_count, 0)
+        self._tick(wd, 2.0, buffer_ms=0)
+        self.assertEqual(
+            self._tick(wd, 3.0, underruns=30, buffer_ms=0), "soft")
+
+
+class TestRollingCounter(unittest.TestCase):
+    def test_rolling_60s_window(self):
+        from client.app import RollingCounter
+        rc = RollingCounter(60.0)
+        rc.add(0.0, 8)
+        rc.add(30.0, 5)
+        self.assertEqual(rc.count(30.0), 13)
+        # After a clean minute the recent rate returns to 0 even
+        # though cumulative totals would stay stuck at 8/5.
+        self.assertEqual(rc.count(61.0), 5)
+        self.assertEqual(rc.count(91.0), 0)
+        rc.add(100.0)
+        self.assertEqual(rc.count(100.0), 1)
+        rc.reset()
+        self.assertEqual(rc.count(100.0), 0)
+        rc.add(100.0, 0)          # no-op
+        self.assertEqual(rc.count(100.0), 0)
+
+
+class TestJitterStepUp(unittest.TestCase):
+    def test_step_up_raises_target_and_caps(self):
+        from client.app import AdaptiveJitterBuffer
+        jitter = AdaptiveJitterBuffer()
+        self.assertEqual(jitter.target_ms, 300)
+        self.assertEqual(jitter.step_up(0.0), 400)
+        self.assertEqual(jitter.step_up(1.0), 500)
+        self.assertEqual(jitter.step_up(2.0), 500)   # capped
+        # Clean minute steps back down as before.
+        jitter.poll(62.0)
+        self.assertEqual(jitter.target_ms, 400)
