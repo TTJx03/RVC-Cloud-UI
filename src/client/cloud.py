@@ -601,8 +601,11 @@ REQUIRED_RVC_MODULES = (
 # installed).  On the verified image we therefore install this pinned
 # minimal set; the filtered package requirements are the fallback for
 # other images (and vice versa if the first attempt fails).
+# torchaudio+cu118 comes from the Aliyun pytorch-wheels mirror:
+# download.pytorch.org hung for 20+ min from AutoDL on 2026-12-15,
+# and plain torchaudio==2.1.2 from PyPI needs libcudart.so.12.
 VERIFIED_MINIMAL_DEPS = (
-    "--extra-index-url https://download.pytorch.org/whl/cu118",
+    "--find-links https://mirrors.aliyun.com/pytorch-wheels/cu118/",
     "faiss-cpu==1.9.0",
     "praat-parselmouth==0.4.7",
     "transformers==4.49.0",
@@ -1012,8 +1015,8 @@ def _install_package_dependencies(
             if kept and not any(
                     line.lower().startswith("torchaudio")
                     for line in kept):
-                kept = ["--extra-index-url "
-                        "https://download.pytorch.org/whl/cu118",
+                kept = ["--find-links "
+                        "https://mirrors.aliyun.com/pytorch-wheels/cu118/",
                         "torchaudio==2.1.2+cu118"] + kept
             filtered = kept
             break
