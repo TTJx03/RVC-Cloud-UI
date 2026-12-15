@@ -1504,9 +1504,20 @@ class RVCLinkApp(tk.Tk):
         self._out_rate = out["default_samplerate"] or SAMPLE_RATE
         block = int(in_rate * float(self.param_vars["sample_length"].get()))
         block = max(512, min(block, in_rate))
-        extra = None
-        if self.wasapi_exclusive.get() and hasattr(sd, "WasapiSettings"):
-            extra = sd.WasapiSettings(exclusive=True)
+        # WASAPI exclusive settings are only valid for WASAPI hostapi
+        # devices; passing them to MME/DirectSound raises PaErrorCode
+        # -9984 (incompatible host API stream info).  Apply per device.
+        def _extra_for(dev):
+            if (self.wasapi_exclusive.get()
+                    and "WASAPI" in str(dev.get("hostapi", "")).upper()
+                    and hasattr(sd, "WasapiSettings")):
+                return sd.WasapiSettings(exclusive=True)
+            return None
+        extra_out = _extra_for(out)
+        extra_in = _extra_for(mic)
+        if self.wasapi_exclusive.get() and extra_out is None and extra_in is None:
+            self.set_status("WASAPI 独占已忽略: 当前设备不是 WASAPI 版, "
+                            "请选择带 (Windows WASAPI) 的设备后再开启独占")
         self.dropped_blocks = 0
         self.underruns = 0
         self._last_out_sample = 0
@@ -1530,19 +1541,19 @@ class RVCLinkApp(tk.Tk):
                     samplerate=self._out_rate, blocksize=OUTPUT_BLOCKSIZE,
                     device=out["index"], channels=1, dtype="int16",
                     callback=self._output_callback, latency="low",
-                    extra_settings=extra)
+                    extra_settings=extra_out)
             except Exception:
                 self._out_stream = sd.RawOutputStream(
                     samplerate=self._out_rate, blocksize=OUTPUT_BLOCKSIZE,
                     device=out["index"], channels=1, dtype="int16",
                     callback=self._output_callback,
-                    extra_settings=extra)
+                    extra_settings=extra_out)
             self._in_stream = sd.RawInputStream(
                 samplerate=in_rate, blocksize=block, device=mic["index"],
                 channels=1, dtype="int16",
                 callback=lambda data, frames, t, s: self._input_callback(
                     data, in_rate, s),
-                extra_settings=extra)
+                extra_settings=extra_in)
             self._out_stream.start()
             self._in_stream.start()
         except Exception as exc:
