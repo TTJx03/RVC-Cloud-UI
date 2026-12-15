@@ -254,7 +254,7 @@ def trim_playback_buffer(buffer: bytearray, sample_rate: int,
     return drop
 
 
-def put_drop_oldest(send_queue: "queue.Queue[bytes]", item: bytes) -> int:
+def put_drop_oldest(send_queue: "queue.Queue", item) -> int:
     """Enqueue ``item``, dropping the oldest queued block if full.
 
     Stale microphone audio must never accumulate: a late block only
@@ -271,6 +271,121 @@ def put_drop_oldest(send_queue: "queue.Queue[bytes]", item: bytes) -> int:
                 dropped += 1
             except queue.Empty:  # consumer drained it meanwhile
                 continue
+
+
+PLAYBACK_PRIME_MS = 250
+REPRIME_EMPTY_MS = 300
+PRIME_TIMEOUT_SEC = 2.0
+
+
+class PlaybackGate:
+    """Priming gate for the playback jitter buffer.
+
+    After stream start (or a severe dropout) the output callback
+    emits silence -- not counted as underrun -- until ~250 ms is
+    buffered, so playback starts from a cushion instead of
+    stuttering through the first blocks.  If the buffer then stays
+    completely empty for >300 ms, re-prime the same way.  A timeout
+    prevents silence forever if audio trickles in below the prime
+    level (e.g. very large sample_length blocks).
+    """
+
+    def __init__(self, prime_ms: int = PLAYBACK_PRIME_MS,
+                 reprime_empty_ms: int = REPRIME_EMPTY_MS,
+                 prime_timeout_sec: float = PRIME_TIMEOUT_SEC):
+        self.prime_ms = prime_ms
+        self.reprime_empty_sec = reprime_empty_ms / 1000.0
+        self.prime_timeout_sec = prime_timeout_sec
+        self.reset()
+
+    def reset(self) -> None:
+        self.primed = False
+        self._prime_since = None
+        self._empty_since = None
+
+    def decide(self, buffered_bytes: int, sample_rate: int,
+               now: float) -> bool:
+        """True: consume from buffer.  False: emit silence."""
+        buffered_ms = (buffered_bytes / 2 / sample_rate * 1000.0
+                       if sample_rate > 0 else 0.0)
+        if not self.primed:
+            if self._prime_since is None:
+                self._prime_since = now
+            if buffered_ms >= self.prime_ms or (
+                    buffered_ms > 0
+                    and now - self._prime_since >= self.prime_timeout_sec):
+                self.primed = True
+                self._prime_since = None
+                self._empty_since = None
+                return True
+            return False
+        if buffered_bytes <= 0:
+            if self._empty_since is None:
+                self._empty_since = now
+            elif now - self._empty_since >= self.reprime_empty_sec:
+                self.primed = False
+                self._prime_since = now
+                self._empty_since = None
+            return False
+        self._empty_since = None
+        return True
+
+
+class AdaptiveJitterBuffer:
+    """Step the playback target up under frequent underruns.
+
+    DirectSound/MME on the real device underran hundreds of times
+    at a 300 ms target; a larger cushion trades a little latency
+    for continuity.  >5 underruns in 10 s steps 300->400->500 ms
+    (trim ceiling = target + 300 ms); 60 s without underruns steps
+    back down.  Thread-safe: noted from the output callback, read
+    from the receiver thread.
+    """
+
+    TARGETS_MS = (300, 400, 500)
+    WINDOW_SEC = 10.0
+    THRESHOLD = 5
+    CLEAN_SEC = 60.0
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._index = 0
+            self._underrun_times = []
+            self._last_underrun_at = None
+
+    @property
+    def target_ms(self) -> int:
+        with self._lock:
+            return self.TARGETS_MS[self._index]
+
+    @property
+    def max_ms(self) -> int:
+        return self.target_ms + 300
+
+    def note_underrun(self, now: float) -> None:
+        with self._lock:
+            self._last_underrun_at = now
+            self._underrun_times = [
+                t for t in self._underrun_times
+                if now - t <= self.WINDOW_SEC]
+            self._underrun_times.append(now)
+            if (len(self._underrun_times) > self.THRESHOLD
+                    and self._index < len(self.TARGETS_MS) - 1):
+                self._index += 1
+                self._underrun_times = []
+
+    def poll(self, now: float) -> None:
+        """Step back down after a clean minute (call periodically)."""
+        with self._lock:
+            if (self._index > 0 and self._last_underrun_at is not None
+                    and now - self._last_underrun_at >= self.CLEAN_SEC):
+                self._index -= 1
+                # Require another clean minute for the next step.
+                self._last_underrun_at = now
 
 
 class RVCLinkApp(tk.Tk):
@@ -294,7 +409,9 @@ class RVCLinkApp(tk.Tk):
         self._ping_inflight = False
         self._debounce_id = None
         self._audio_seq = 0
-        self._send_queue: "queue.Queue[bytes]" = queue.Queue(
+        # Items are (raw_pcm, in_rate): resampling happens in the
+        # send loop, never in the PortAudio input callback.
+        self._send_queue: "queue.Queue[tuple]" = queue.Queue(
             maxsize=SEND_QUEUE_MAX_BLOCKS)
         self._send_thread: threading.Thread | None = None
         self._in_stream = None
@@ -307,6 +424,8 @@ class RVCLinkApp(tk.Tk):
         self._last_out_sample = 0
         self._underrun_active = False
         self._audio_started_at = 0.0
+        self._playback_gate = PlaybackGate()
+        self._jitter = AdaptiveJitterBuffer()
         self.last_inference_ms: float | None = None
         self._passthrough_warned = False
 
@@ -1365,6 +1484,8 @@ class RVCLinkApp(tk.Tk):
         self._last_out_sample = 0
         self._underrun_active = False
         self._audio_started_at = time.monotonic()
+        self._playback_gate.reset()
+        self._jitter.reset()
         raise_process_priority()
         with self._out_lock:
             self._out_buffer.clear()
@@ -1409,17 +1530,21 @@ class RVCLinkApp(tk.Tk):
         return ""
 
     def _input_callback(self, data, in_rate: int, status) -> None:
+        # PortAudio callback: copy + enqueue only.  soxr resampling
+        # here blocks the audio thread and causes dropouts when the
+        # window loses focus / CPU spikes; the send loop does it.
         if status:
             self.dropped_blocks += 1
-        pcm = resample_int16(bytes(data), in_rate, SAMPLE_RATE)
-        self.dropped_blocks += put_drop_oldest(self._send_queue, pcm)
+        self.dropped_blocks += put_drop_oldest(
+            self._send_queue, (bytes(data), in_rate))
 
     def _audio_send_loop(self) -> None:
         while self.audio_active and self.client is not None and self.client.connected:
             try:
-                pcm = self._send_queue.get(timeout=0.5)
+                raw_pcm, in_rate = self._send_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            pcm = resample_int16(raw_pcm, in_rate, SAMPLE_RATE)
             self._audio_seq += 1
             try:
                 self.client.send_audio(pcm, self._audio_seq, SAMPLE_RATE)
@@ -1436,22 +1561,42 @@ class RVCLinkApp(tk.Tk):
             pcm = (np.clip(samples * volume, -32768, 32767)).astype("<i2").tobytes()
         pcm = resample_int16(pcm, SAMPLE_RATE, self._out_rate)
         with self._out_lock:
-            # Jitter buffer: target ~300 ms, hard-trim oldest audio
-            # beyond 600 ms rather than playing seconds late.
+            # Jitter buffer: adaptive target (300-500 ms), hard-trim
+            # oldest audio beyond target+300 ms rather than playing
+            # seconds late.
             self._out_buffer.extend(pcm)
-            if trim_playback_buffer(self._out_buffer, self._out_rate):
+            if trim_playback_buffer(self._out_buffer, self._out_rate,
+                                    target_ms=self._jitter.target_ms,
+                                    max_ms=self._jitter.max_ms):
                 self.dropped_blocks += 1
 
     def _output_callback(self, outdata, frames, _time_info, status) -> None:
         needed = frames * 2
+        now = time.monotonic()
+        self._jitter.poll(now)
         with self._out_lock:
-            chunk = bytes(self._out_buffer[:needed])
-            del self._out_buffer[:needed]
-        if len(chunk) < needed:
-            # Ignore the first second (buffer still filling) so the
-            # counter reflects real dropouts, not stream startup.
-            if time.monotonic() - self._audio_started_at > 1.0:
+            buffered = len(self._out_buffer)
+            play = self._playback_gate.decide(buffered, self._out_rate, now)
+            if play:
+                chunk = bytes(self._out_buffer[:needed])
+                del self._out_buffer[:needed]
+            else:
+                chunk = b""
+        if not play:
+            if self._playback_gate.primed:
+                # Buffer empty but not yet severe enough to re-prime:
+                # a real underrun.
                 self.underruns += 1
+                self._jitter.note_underrun(now)
+            # Else priming (start / severe dropout): silence, not an
+            # underrun, until the cushion refills.
+            self._underrun_active = True
+            self._last_out_sample = 0
+            outdata[:] = b"\x00" * needed
+            return
+        if len(chunk) < needed:
+            self.underruns += 1
+            self._jitter.note_underrun(now)
             missing_frames = (needed - len(chunk)) // 2
             chunk += decay_tail_pcm(self._last_out_sample,
                                     missing_frames, self._out_rate)

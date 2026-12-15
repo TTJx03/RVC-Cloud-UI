@@ -308,3 +308,100 @@ class TestDeviceOrdering(unittest.TestCase):
                         hostapi_rank("Windows DirectSound"))
         self.assertLess(hostapi_rank("Windows DirectSound"),
                         hostapi_rank("MME"))
+
+
+class TestPlaybackGate(unittest.TestCase):
+    def _bytes(self, ms):
+        return int(SR * ms / 1000) * 2
+
+    def test_primes_until_250ms(self):
+        from client.app import PlaybackGate
+        gate = PlaybackGate()
+        self.assertFalse(gate.decide(0, SR, 0.0))
+        self.assertFalse(gate.decide(self._bytes(200), SR, 0.2))
+        self.assertTrue(gate.decide(self._bytes(250), SR, 0.3))
+        self.assertTrue(gate.primed)
+        # Once primed, partial buffer still plays.
+        self.assertTrue(gate.decide(self._bytes(20), SR, 0.4))
+
+    def test_prime_timeout_with_trickle(self):
+        from client.app import PlaybackGate
+        gate = PlaybackGate()
+        self.assertFalse(gate.decide(self._bytes(50), SR, 0.0))
+        self.assertFalse(gate.decide(self._bytes(50), SR, 1.9))
+        self.assertTrue(gate.decide(self._bytes(50), SR, 2.1))
+        # No audio at all never primes, even past the timeout.
+        gate2 = PlaybackGate()
+        self.assertFalse(gate2.decide(0, SR, 0.0))
+        self.assertFalse(gate2.decide(0, SR, 10.0))
+
+    def test_reprimes_after_severe_empty(self):
+        from client.app import PlaybackGate
+        gate = PlaybackGate()
+        self.assertTrue(gate.decide(self._bytes(300), SR, 0.0))
+        self.assertFalse(gate.decide(0, SR, 1.0))   # empty starts
+        self.assertTrue(gate.primed)                # not yet severe
+        self.assertFalse(gate.decide(0, SR, 1.29))
+        self.assertTrue(gate.primed)
+        self.assertFalse(gate.decide(0, SR, 1.31))  # >300 ms empty
+        self.assertFalse(gate.primed)
+        # Must refill to 250 ms before playing again.
+        self.assertFalse(gate.decide(self._bytes(100), SR, 1.4))
+        self.assertTrue(gate.decide(self._bytes(260), SR, 1.5))
+
+    def test_brief_empty_does_not_reprime(self):
+        from client.app import PlaybackGate
+        gate = PlaybackGate()
+        self.assertTrue(gate.decide(self._bytes(300), SR, 0.0))
+        self.assertFalse(gate.decide(0, SR, 1.0))
+        self.assertTrue(gate.decide(self._bytes(100), SR, 1.1))
+        self.assertTrue(gate.primed)
+
+
+class TestAdaptiveJitterBuffer(unittest.TestCase):
+    def test_steps_up_on_frequent_underruns_and_caps(self):
+        from client.app import AdaptiveJitterBuffer
+        jitter = AdaptiveJitterBuffer()
+        self.assertEqual((jitter.target_ms, jitter.max_ms), (300, 600))
+        for i in range(5):
+            jitter.note_underrun(i * 1.0)
+        self.assertEqual(jitter.target_ms, 300)     # >5 required
+        jitter.note_underrun(5.0)
+        self.assertEqual((jitter.target_ms, jitter.max_ms), (400, 700))
+        for i in range(6):
+            jitter.note_underrun(6.0 + i)
+        self.assertEqual(jitter.target_ms, 500)
+        for i in range(6):
+            jitter.note_underrun(20.0 + i)
+        self.assertEqual(jitter.target_ms, 500)     # capped
+
+    def test_sparse_underruns_do_not_step_up(self):
+        from client.app import AdaptiveJitterBuffer
+        jitter = AdaptiveJitterBuffer()
+        for i in range(10):
+            jitter.note_underrun(i * 5.0)           # never >5 in 10 s
+        self.assertEqual(jitter.target_ms, 300)
+
+    def test_steps_down_after_clean_minute(self):
+        from client.app import AdaptiveJitterBuffer
+        jitter = AdaptiveJitterBuffer()
+        for i in range(12):
+            jitter.note_underrun(float(i))
+        self.assertEqual(jitter.target_ms, 500)
+        jitter.poll(11.0 + 59.0)
+        self.assertEqual(jitter.target_ms, 500)
+        jitter.poll(11.0 + 61.0)
+        self.assertEqual(jitter.target_ms, 400)
+        jitter.poll(11.0 + 61.0 + 61.0)
+        self.assertEqual(jitter.target_ms, 300)
+        jitter.poll(1000.0)
+        self.assertEqual(jitter.target_ms, 300)     # floor
+
+    def test_trim_with_raised_target(self):
+        buf = bytearray(SR * 2)                     # 1000 ms
+        dropped = trim_playback_buffer(buf, SR, target_ms=500, max_ms=800)
+        self.assertGreater(dropped, 0)
+        self.assertEqual(len(buf), int(SR * 0.5) * 2)
+        buf2 = bytearray(int(SR * 0.7) * 2)         # 700 ms < ceiling
+        self.assertEqual(
+            trim_playback_buffer(buf2, SR, target_ms=500, max_ms=800), 0)
