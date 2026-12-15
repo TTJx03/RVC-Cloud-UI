@@ -193,7 +193,9 @@ class RVCLinkApp(tk.Tk):
         self.wasapi_exclusive = tk.BooleanVar(value=bool(cfg.get("wasapi_exclusive", False)))
         self.local_models_dir = tk.StringVar(
             value=str(cfg.get("local_models_dir") or Path.home() / "RVCLinkModels"))
-        self.tunnel_info = tk.StringVar(value="SSH 隧道: 未建立 (云端页可建立, 或直连服务器地址)")
+        self.tunnel_info = tk.StringVar(
+            value="SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
+                  "开始变声时会自动建立)")
         self.status_text = tk.StringVar(value="就绪")
         self.latency_vars = {
             key: tk.StringVar(value="—")
@@ -364,8 +366,13 @@ class RVCLinkApp(tk.Tk):
             pass
         self.after(100, self._poll_ui_queue)
 
-    def run_async(self, label: str, fn, on_done=None) -> None:
-        """Run fn() in a thread; on_done(result) runs on the UI thread."""
+    def run_async(self, label: str, fn, on_done=None, on_error=None) -> None:
+        """Run fn() in a thread; callbacks run on the UI thread.
+
+        ``on_error(exc)`` replaces the default error dialog (the status
+        line still reports the failure), letting callers offer e.g.
+        建立隧道并重试 instead of a bare OS error.
+        """
         self.set_status(f"{label}…")
 
         def worker():
@@ -373,7 +380,10 @@ class RVCLinkApp(tk.Tk):
                 result = fn()
             except Exception as exc:
                 self.ui_queue.put(("status", f"{label}失败: {exc}"))
-                self.ui_queue.put(("error_dialog", f"{label}失败:\n{exc}"))
+                if on_error is not None:
+                    self.ui_queue.put(("call", lambda: on_error(exc)))
+                else:
+                    self.ui_queue.put(("error_dialog", f"{label}失败:\n{exc}"))
                 return
             self.ui_queue.put(("status", f"{label}完成"))
             if on_done:
@@ -404,6 +414,9 @@ class RVCLinkApp(tk.Tk):
         row2 = tk.Frame(conn, bg=PANEL)
         row2.pack(fill="x", padx=10, pady=(2, 4))
         ttk.Button(row2, text="测试连接", command=self.test_connection).pack(side="left")
+        self.voice_tunnel_button = ttk.Button(
+            row2, text="一键建立隧道", command=self.cloud_toggle_tunnel)
+        self.voice_tunnel_button.pack(side="left", padx=6)
         ttk.Button(row2, text="设备列表", command=self.show_device_list).pack(
             side="left", padx=6)
         ttk.Button(row2, text="保存配置", command=lambda: self.save_config_ui()).pack(
@@ -603,8 +616,13 @@ class RVCLinkApp(tk.Tk):
         def work():
             client = self._ensure_client()
             return client.request_models()
-        self.run_async("刷新云端模型", work,
-                       on_done=lambda models: self._set_remote_models(models))
+
+        def start():
+            self._run_cloud_action(
+                "刷新云端模型", work,
+                on_done=lambda models: self._set_remote_models(models))
+
+        self._ensure_tunnel_then("刷新云端模型", start)
 
     def _set_remote_models(self, models) -> None:
         self.remote_models = models
@@ -644,7 +662,10 @@ class RVCLinkApp(tk.Tk):
             else:
                 self.set_status(f"模型 {entry['name']} 已上传到云端")
 
-        self.run_async(f"上传模型 {entry['name']}", work, on_done=done)
+        label = f"上传模型 {entry['name']}"
+        self._ensure_tunnel_then(
+            label,
+            lambda: self._run_cloud_action(label, work, on_done=done))
 
     def use_selected_model(self) -> None:
         entry = self._selected_model_entry()
@@ -671,7 +692,10 @@ class RVCLinkApp(tk.Tk):
             else:
                 messagebox.showerror("使用模型失败", state.get("message", "未知错误"))
 
-        self.run_async(f"切换模型 {entry['name']}", work, on_done=done)
+        label = f"切换模型 {entry['name']}"
+        self._ensure_tunnel_then(
+            label,
+            lambda: self._run_cloud_action(label, work, on_done=done))
 
     def delete_selected_model(self) -> None:
         entry = self._selected_model_entry()
@@ -699,7 +723,10 @@ class RVCLinkApp(tk.Tk):
             self._set_remote_models(models)
             self.set_status(state.get("message", "已删除"))
 
-        self.run_async(f"删除云端模型 {entry['name']}", work, on_done=done)
+        label = f"删除云端模型 {entry['name']}"
+        self._ensure_tunnel_then(
+            label,
+            lambda: self._run_cloud_action(label, work, on_done=done))
 
     # ---------------------------------------------------------- connection
     def _server_address(self):
@@ -744,6 +771,234 @@ class RVCLinkApp(tk.Tk):
             self.set_status(f"连接已断开: {reason}")
             self._stop_streaming_ui()
 
+    # ------------------------------------------------- SSH tunnel (auto)
+    # The cloud service only listens on the server's 127.0.0.1:8765;
+    # every 变声页 action that talks to it goes through the tunnel
+    # helpers below so the user never has to visit the 云端 page first.
+    def _tunnel_active(self) -> bool:
+        return self.tunnel is not None and self.tunnel.active
+
+    def _sync_tunnel_ui(self, message: str | None = None) -> None:
+        active = self._tunnel_active()
+        voice_btn = getattr(self, "voice_tunnel_button", None)
+        if voice_btn is not None:
+            voice_btn.configure(text="断开隧道" if active else "一键建立隧道")
+        cloud_btn = getattr(self, "tunnel_button", None)
+        if cloud_btn is not None:
+            cloud_btn.configure(text="断开隧道" if active else "建立隧道")
+        if message is not None:
+            self.tunnel_info.set(f"SSH 隧道: {message}")
+        elif active:
+            self.tunnel_info.set(f"SSH 隧道: {self.tunnel.describe()}")
+        else:
+            self.tunnel_info.set(
+                "SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
+                "开始变声时会自动建立)")
+
+    def _apply_parsed_ssh(self, parsed: dict) -> None:
+        self.cloud_host.set(parsed["host"])
+        if parsed.get("port"):
+            self.cloud_port.set(str(parsed["port"]))
+        if parsed.get("user"):
+            self.cloud_user.set(parsed["user"])
+        if parsed.get("key_path"):
+            self.cloud_key_path.set(parsed["key_path"])
+
+    def _autofill_ssh_from_command(self) -> None:
+        """Host field empty but 登录指令 filled -> parse and fill fields."""
+        if self.cloud_host.get().strip():
+            return
+        command = self.ssh_command.get().strip()
+        if not command:
+            return
+        try:
+            parsed = parse_ssh_command(command)
+        except ValueError:
+            return  # _require_ssh_info will explain what is missing
+        self._apply_parsed_ssh(parsed)
+        self.cloud_log_line(
+            f"已自动识别登录指令: {self.cloud_user.get()}"
+            f"@{parsed['host']}:{self.cloud_port.get()}")
+
+    @staticmethod
+    def _ssh_missing(kwargs: dict) -> str:
+        """'' when SSH info is complete, else what the user must fill."""
+        missing = []
+        if not kwargs.get("host"):
+            missing.append("主机 (或在「登录指令」里粘贴完整的 ssh 登录指令)")
+        if not kwargs.get("password") and not kwargs.get("key_path"):
+            missing.append("密码或私钥路径 (二选一)")
+        return "、".join(missing)
+
+    def _require_ssh_info(self) -> dict | None:
+        """SSH kwargs (auto-parsing 登录指令), or None after a dialog."""
+        kwargs = self._cloud_kwargs()
+        missing = self._ssh_missing(kwargs)
+        if not missing:
+            return kwargs
+        if messagebox.askyesno(
+                "还缺少 SSH 信息",
+                f"建立隧道/连接云端需要先补齐: {missing}。\n\n"
+                "这些在「云端」页填写 (密码只保存在本次会话内存中)。"
+                "现在去云端页填写吗?"):
+            self.show_page("cloud")
+        return None
+
+    def _start_tunnel_async(self, on_ready=None, on_failed=None) -> None:
+        """Establish the tunnel (and fetch the token if empty) async.
+
+        ``on_ready()`` / ``on_failed(exc)`` run on the UI thread.  When
+        SSH info is missing a dialog has already been shown and neither
+        callback fires.
+        """
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
+        try:
+            local_port = int(self.server_port.get() or 8765)
+        except ValueError:
+            local_port = 8765
+        install_dir = self.cloud_install_dir.get()
+        fetch_token = not self.server_token.get().strip()
+        if self._tunnel_active():
+            # Redeploy/restart: drop the old forward before rebinding.
+            self.tunnel.stop()
+            self.tunnel = None
+            self._sync_tunnel_ui()
+        tunnel = cloud_mod.SSHTunnel(
+            local_port=local_port, remote_port=8765, **kwargs)
+
+        def work():
+            message = tunnel.start()
+            token, warning = "", ""
+            if fetch_token:
+                try:
+                    token = cloud_mod.fetch_token(install_dir, **kwargs)
+                except Exception as exc:  # non-fatal, surfaced below
+                    warning = (f"自动读取云端令牌失败: {exc} "
+                               "(可手动填写令牌, 或重新一键部署)")
+            return message, token, warning
+
+        def done(result):
+            message, token, warning = result
+            self.tunnel = tunnel
+            self.server_host.set("127.0.0.1")
+            self.server_port.set(str(local_port))
+            if token:
+                self.server_token.set(token)
+                self.cloud_log_line("已自动读取云端令牌并填入变声页 "
+                                    "(仅本次会话, 不写入日志)")
+            if warning:
+                self.cloud_log_line(warning)
+                self.set_status(warning)
+            self._sync_tunnel_ui(message)
+            self.cloud_log_line(message)
+            if not warning:
+                self.set_status(message)
+            if on_ready is not None:
+                on_ready()
+
+        def failed(exc):
+            self._sync_tunnel_ui()
+            if on_failed is not None:
+                on_failed(exc)
+            else:
+                messagebox.showerror(
+                    "建立隧道失败",
+                    f"SSH 隧道建立失败:\n{exc}\n\n"
+                    "请检查云端页的主机/端口/密码 (或私钥), "
+                    "确认实例正在运行后点「一键建立隧道」重试。")
+
+        self.run_async("建立 SSH 隧道", work, on_done=done, on_error=failed)
+
+    def _fetch_token_then(self, continue_fn) -> None:
+        """Token field empty but tunnel up: fetch it, then continue.
+
+        Fetch failure is non-fatal (the action may still work with a
+        manually filled token / no-token server) but is surfaced.
+        """
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.cloud_install_dir.get()
+
+        def done(token):
+            if token:
+                self.server_token.set(token)
+                self.cloud_log_line("已自动读取云端令牌并填入变声页 "
+                                    "(仅本次会话, 不写入日志)")
+            continue_fn()
+
+        def failed(exc):
+            warning = (f"自动读取云端令牌失败: {exc} "
+                       "(可手动填写令牌, 或重新一键部署)")
+            self.cloud_log_line(warning)
+            self.set_status(warning)
+            continue_fn()
+
+        self.run_async("读取云端令牌",
+                       lambda: cloud_mod.fetch_token(install_dir, **kwargs),
+                       on_done=done, on_error=failed)
+
+    def _ensure_tunnel_then(self, label: str, continue_fn) -> None:
+        """Gate for cloud actions: auto-tunnel first, then continue.
+
+        Loopback target + inactive tunnel -> establish it (fetching the
+        token too when empty) and run ``continue_fn`` automatically.
+        Non-loopback targets connect directly, as before.
+        """
+        try:
+            host, _port = self._server_address()
+        except ClientError as exc:
+            messagebox.showerror(label, str(exc))
+            return
+        if cloud_mod.needs_tunnel(host, self._tunnel_active()):
+            self._start_tunnel_async(on_ready=continue_fn)
+        elif cloud_mod.is_loopback_host(host) \
+                and not self.server_token.get().strip():
+            self._fetch_token_then(continue_fn)
+        else:
+            continue_fn()
+
+    def _run_cloud_action(self, label: str, work, on_done=None,
+                          on_error_extra=None, _retried: bool = False) -> None:
+        """run_async for cloud actions with friendly failure handling.
+
+        Connection-refused on loopback without a tunnel offers
+        建立隧道并重试 (once); other failures show the friendly
+        translation instead of a bare WinError 10061.
+        """
+        def handle_error(exc):
+            try:
+                host, port = self._server_address()
+            except ClientError:
+                host, port = "127.0.0.1", 8765
+            if not _retried and cloud_mod.is_connection_refused(exc) \
+                    and cloud_mod.needs_tunnel(host, self._tunnel_active()):
+                message = cloud_mod.friendly_connection_error(
+                    host, port, exc, tunnel_active=False)
+                if messagebox.askyesno(
+                        "连接失败",
+                        message + "\n\n是否现在建立隧道并重试?"):
+                    self._ensure_tunnel_then(
+                        label,
+                        lambda: self._run_cloud_action(
+                            label, work, on_done, on_error_extra,
+                            _retried=True))
+                    return
+            if on_error_extra is not None:
+                on_error_extra()
+            if cloud_mod.is_connection_refused(exc):
+                messagebox.showerror(
+                    f"{label}失败",
+                    cloud_mod.friendly_connection_error(
+                        host, port, exc,
+                        tunnel_active=self._tunnel_active()))
+            else:
+                messagebox.showerror(f"{label}失败", f"{label}失败:\n{exc}")
+
+        self.run_async(label, work, on_done=on_done, on_error=handle_error)
+
     def test_connection(self) -> None:
         def work():
             host, port = self._server_address()
@@ -767,7 +1022,9 @@ class RVCLinkApp(tk.Tk):
                 f"引擎: {ready.get('engine', '?')}\n"
                 f"云端模型: {len(ready.get('models', []))} 个")
 
-        self.run_async("测试连接", work, on_done=done)
+        self._ensure_tunnel_then(
+            "测试连接",
+            lambda: self._run_cloud_action("测试连接", work, on_done=done))
 
     # -------------------------------------------------------------- config
     def current_params(self) -> dict:
@@ -878,6 +1135,10 @@ class RVCLinkApp(tk.Tk):
         if self.streaming:
             self._stop_streaming()
             return
+        # Auto-establish the SSH tunnel first when needed, then start.
+        self._ensure_tunnel_then("开始变声", self._start_streaming)
+
+    def _start_streaming(self) -> None:
         self.start_button.configure(state="disabled")
 
         def work():
@@ -904,18 +1165,8 @@ class RVCLinkApp(tk.Tk):
         def failed(_result=None):
             self.start_button.configure(state="normal")
 
-        # run_async shows its own error dialog; re-enable the button via
-        # a status poll fallback if the worker raised.
-        original = self.run_async
-
-        def work_wrapped():
-            try:
-                return work()
-            except Exception:
-                self.ui_queue.put(("call", failed))
-                raise
-
-        original("开始变声 (连接云端)", work_wrapped, on_done=done)
+        self._run_cloud_action("开始变声 (连接云端)", work, on_done=done,
+                               on_error_extra=failed)
 
     def _start_audio(self) -> str:
         """Start mic->server->speaker. Returns '' or what's missing."""
@@ -1231,12 +1482,16 @@ class RVCLinkApp(tk.Tk):
 
         notes = self._section(page, "注意事项")
         note_text = (
-            "1. 云端服务默认只监听 127.0.0.1:8765, 请先「建立隧道」, 再回变声页连接 "
-            "127.0.0.1:8765; 不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
-            "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。\n"
+            "1. 云端服务默认只监听服务器自己的 127.0.0.1:8765, 本机靠 SSH 隧道访问; "
+            "不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
+            "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。"
+            "隧道会自动建立: 一键部署成功后自动建, 变声页测试连接/上传模型/开始变声时"
+            "也会自动建 (令牌为空时还会自动从云端 token.txt 读取), 无需手动操作; "
+            "也可点变声页「一键建立隧道」。\n"
             "2. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
             "在服务器上下载所选魔塔 RVC 包并解压定位根目录、安装依赖、生成新令牌并启动服务; "
-            "令牌与端口会自动填入变声页 (令牌仅本次会话, 重启客户端后需从云端 token.txt 读取)。\n"
+            "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。"
+            "主机为空时粘贴登录指令即可, 部署/建隧道前会自动识别。\n"
             "3. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
             "并在连接状态/统计中给出具体原因。真实推理效果需用真实模型在云端实测确认。\n"
             "4. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
@@ -1273,18 +1528,14 @@ class RVCLinkApp(tk.Tk):
         except ValueError as exc:
             messagebox.showerror("识别登录指令失败", str(exc))
             return
-        self.cloud_host.set(parsed["host"])
-        if parsed.get("port"):
-            self.cloud_port.set(str(parsed["port"]))
-        if parsed.get("user"):
-            self.cloud_user.set(parsed["user"])
-        if parsed.get("key_path"):
-            self.cloud_key_path.set(parsed["key_path"])
+        self._apply_parsed_ssh(parsed)
         self.set_status(
             f"已识别: {self.cloud_user.get()}@{parsed['host']}:{self.cloud_port.get()}")
         self.cloud_log_line(f"识别登录指令: {parsed}")
 
     def _cloud_kwargs(self) -> dict:
+        # 主机为空但填了登录指令时自动识别, 所有云端动作共用此入口。
+        self._autofill_ssh_from_command()
         try:
             port = int(self.cloud_port.get() or 22)
         except ValueError:
@@ -1299,13 +1550,17 @@ class RVCLinkApp(tk.Tk):
         }
 
     def cloud_test(self) -> None:
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         self.run_async("SSH 测试连接", lambda: cloud_mod.test_ssh(**kwargs),
                        on_done=lambda msg: (self.cloud_log_line(msg),
                                             self.set_status(msg)))
 
     def cloud_detect_gpu(self) -> None:
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
 
         def done(result):
             name = result.get("gpu_name") or "(未检测到)"
@@ -1321,7 +1576,9 @@ class RVCLinkApp(tk.Tk):
                        on_done=done)
 
     def cloud_deploy(self) -> None:
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         install_dir = self.cloud_install_dir.get()
         gpu_type = normalize_gpu_type(self.gpu_type.get())
 
@@ -1346,17 +1603,38 @@ class RVCLinkApp(tk.Tk):
                 self.cloud_log_line(f"RVC 根目录: {result['rvc_root']}")
             if result.get("deps_status"):
                 self.cloud_log_line(f"依赖状态: {result['deps_status']}")
-            self.cloud_log_line("令牌与端口已填入变声页 (仅本次会话)。"
-                                "下一步: 点「建立隧道」。")
-            messagebox.showinfo(
-                "部署完成",
-                "云端服务已部署并启动, 令牌与端口已自动填入变声页。\n"
-                "请点「建立隧道」, 然后回变声页测试连接 / 开始变声。")
+            self.cloud_log_line("令牌与端口已填入变声页 (仅本次会话), "
+                                "正在自动建立 SSH 隧道…")
+            if self.client is not None:
+                # Service restarted with a fresh token; drop the stale
+                # connection so the next action reconnects cleanly.
+                self.client.disconnect()
+                self.client = None
+
+            def tunnel_ready():
+                messagebox.showinfo(
+                    "部署完成",
+                    "云端服务已部署并启动, SSH 隧道已自动建立, "
+                    "令牌与端口已填入变声页。\n"
+                    "回变声页上传模型 / 测试连接 / 开始变声即可。")
+
+            def tunnel_failed(exc):
+                messagebox.showwarning(
+                    "部署成功, 隧道建立失败",
+                    "云端服务已部署并启动, 令牌与端口已填入变声页, "
+                    f"但 SSH 隧道建立失败:\n{exc}\n\n"
+                    "请检查云端页 SSH 信息后, 点变声页「一键建立隧道」"
+                    "或云端页「建立隧道」重试。")
+
+            self._start_tunnel_async(on_ready=tunnel_ready,
+                                     on_failed=tunnel_failed)
 
         self.run_async("一键部署并启动云端", work, on_done=done)
 
     def cloud_service(self, action: str) -> None:
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         install_dir = self.cloud_install_dir.get()
         labels = {"start": "启动服务", "stop": "停止服务",
                   "restart": "重启服务", "status": "刷新状态"}
@@ -1369,7 +1647,9 @@ class RVCLinkApp(tk.Tk):
         if not messagebox.askyesno(
                 "环境修复", "将删除云端 venv 并重新安装依赖, 然后重启服务。继续?"):
             return
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         install_dir = self.cloud_install_dir.get()
         self.run_async(
             "环境修复",
@@ -1383,7 +1663,9 @@ class RVCLinkApp(tk.Tk):
             initialfile="rvclink-server.log")
         if not path:
             return
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         install_dir = self.cloud_install_dir.get()
         self.run_async(
             "下载日志",
@@ -1391,30 +1673,14 @@ class RVCLinkApp(tk.Tk):
             on_done=lambda saved: self.set_status(f"日志已保存到 {saved}"))
 
     def cloud_toggle_tunnel(self) -> None:
-        if self.tunnel is not None and self.tunnel.active:
+        """Shared by 云端页「建立隧道」and 变声页「一键建立隧道」."""
+        if self._tunnel_active():
             self.tunnel.stop()
             self.tunnel = None
-            self.tunnel_button.configure(text="建立隧道")
-            self.tunnel_info.set("SSH 隧道: 未建立")
+            self._sync_tunnel_ui()
             self.set_status("隧道已断开")
             return
-        kwargs = self._cloud_kwargs()
-        try:
-            local_port = int(self.server_port.get() or 8765)
-        except ValueError:
-            local_port = 8765
-        tunnel = cloud_mod.SSHTunnel(local_port=local_port, remote_port=8765, **kwargs)
-
-        def done(message):
-            self.tunnel = tunnel
-            self.tunnel_button.configure(text="断开隧道")
-            self.tunnel_info.set(f"SSH 隧道: {message}")
-            self.server_host.set("127.0.0.1")
-            self.server_port.set(str(local_port))
-            self.cloud_log_line(message)
-            self.set_status(message)
-
-        self.run_async("建立 SSH 隧道", tunnel.start, on_done=done)
+        self._start_tunnel_async()
 
     def cloud_delete(self) -> None:
         install_dir = self.cloud_install_dir.get()
@@ -1423,7 +1689,9 @@ class RVCLinkApp(tk.Tk):
                 f"将停止云端服务并删除整个安装目录:\n{install_dir}\n\n"
                 "其中的云端模型也会一并删除且不可恢复。确定继续?"):
             return
-        kwargs = self._cloud_kwargs()
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
         self.run_async(
             "删除部署",
             lambda: cloud_mod.delete_deployment(install_dir=install_dir, **kwargs),

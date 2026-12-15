@@ -16,6 +16,8 @@ user explicitly trust it (TOFU), after which the key is appended to
 
 from __future__ import annotations
 
+import errno
+import ipaddress
 import json
 import os
 import re
@@ -281,6 +283,110 @@ def test_ssh(**connect_kwargs) -> str:
         client.close()
 
 
+# ---------------------------------------------------------------------------
+# Connection-failure helpers (pure, unit-tested)
+# ---------------------------------------------------------------------------
+# The cloud service only listens on the server's own 127.0.0.1:8765, so
+# the client reaches it through an SSH tunnel that makes the *local*
+# 127.0.0.1:<port> forward there.  Without the tunnel, connecting to
+# local loopback is refused (WinError 10061 on Windows) — the raw OS
+# error tells the user nothing, so the GUI translates it via these.
+def is_loopback_host(host: object) -> bool:
+    """True for localhost / 127.0.0.0/8 / ::1 (the tunnel endpoint)."""
+    text = str(host or "").strip().strip("[]").rstrip(".").lower()
+    if text in ("localhost", ""):
+        return text == "localhost"
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def needs_tunnel(host: object, tunnel_active: bool) -> bool:
+    """Loopback target + no tunnel => must establish the tunnel first."""
+    return is_loopback_host(host) and not tunnel_active
+
+
+def _exception_chain(exc: BaseException) -> Iterable[BaseException]:
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def is_connection_refused(exc: BaseException) -> bool:
+    """True for ECONNREFUSED / WinError 10061, incl. wrapped causes."""
+    for err in _exception_chain(exc):
+        if isinstance(err, ConnectionRefusedError):
+            return True
+        if getattr(err, "errno", None) in (errno.ECONNREFUSED, 10061):
+            return True
+        if getattr(err, "winerror", None) == 10061:
+            return True
+    text = str(exc)
+    return "10061" in text or "Connection refused" in text \
+        or "积极拒绝" in text
+
+
+def friendly_connection_error(host: str, port: int, exc: BaseException,
+                              tunnel_active: bool) -> str:
+    """User-readable connection failure; never a bare WinError 10061."""
+    detail = f"原始错误: {exc}"
+    if is_loopback_host(host) and is_connection_refused(exc):
+        if not tunnel_active:
+            return (
+                "连接被拒绝: SSH 隧道尚未建立。\n\n"
+                "云端服务只监听服务器自己的 127.0.0.1:8765, 本机必须先建 "
+                "SSH 隧道, 把本地 127.0.0.1 端口转发过去才能连接。"
+                "点「一键建立隧道」即可 (测试连接/上传模型/开始变声也会"
+                "自动建立)。\n\n" + detail)
+        return (
+            "连接被拒绝: SSH 隧道已建立, 但云端服务没有在监听。\n\n"
+            "请到「云端」页点「刷新状态」确认服务在运行, 未运行则点"
+            "「启动」或重新一键部署。\n\n" + detail)
+    if is_connection_refused(exc):
+        return (f"连接被拒绝: {host}:{port} 没有服务在监听, "
+                f"或被防火墙拦截。\n\n" + detail)
+    return f"无法连接 {host}:{port}。\n\n" + detail
+
+
+def _fetch_token_on_client(client, install_dir: str) -> str:
+    """Read <install_dir>/token.txt over SFTP. Never logs the token."""
+    install_dir = _validate_install_dir(install_dir)
+    sftp = client.open_sftp()
+    try:
+        with sftp.open(f"{install_dir}/token.txt", "r") as fh:
+            token = fh.read().decode("utf-8", "replace").strip()
+    except OSError as exc:
+        raise CloudError(
+            f"无法读取云端令牌 {install_dir}/token.txt "
+            f"(服务可能尚未部署): {exc}") from exc
+    finally:
+        sftp.close()
+    if not token:
+        raise CloudError(f"云端令牌文件为空: {install_dir}/token.txt")
+    return token
+
+
+def fetch_token(install_dir: str = DEFAULT_INSTALL_DIR,
+                **connect_kwargs) -> str:
+    """Fetch the already-deployed service token over SSH.
+
+    Lets an already-running deployment work without redeploying (the
+    token is session-only in the client, so a fresh client start has
+    an empty token field).  The token is returned to the caller only;
+    it is never logged or printed here.
+    """
+    install_dir = _validate_install_dir(install_dir)
+    client = ssh_connect(**connect_kwargs)
+    try:
+        return _fetch_token_on_client(client, install_dir)
+    finally:
+        client.close()
+
+
 def _upload_tree(sftp, local_dir: Path, remote_dir: str, log: Callable[[str], None]) -> int:
     count = 0
     _sftp_makedirs(sftp, remote_dir)
@@ -345,16 +451,23 @@ def _validate_install_dir(install_dir: str) -> str:
 # ---------------------------------------------------------------------------
 # Marker -> score.  A real RVC tree (Retrieval-based-Voice-Conversion)
 # has infer-web.py at its root plus configs/ assets/ tools/; the
-# ModelScope .7z may nest that tree one or more levels deep.
+# ModelScope .7z may nest that tree one or more levels deep (verified
+# live: RVC20260723Nvidia/RVC20260718Nvidia/{infer,configs,assets,
+# webui.py,realtime_gui.py,...} — the inner dir is the real root, and
+# that fork has no infer-web.py, hence webui.py/realtime_gui.py).
 _RVC_MARKERS = {
     "infer-web.py": 5,
+    "webui.py": 5,
+    "realtime_gui.py": 3,
     "configs": 2,
     "assets": 2,
+    "infer": 2,
     "tools": 1,
     "requirements.txt": 1,
     "lib": 1,
-    "infer": 1,
 }
+# A single one of these is enough to qualify a directory as an RVC root.
+_RVC_STRONG_MARKERS = {"infer-web.py", "webui.py", "realtime_gui.py"}
 
 
 def find_rvc_root(paths: Iterable[str]) -> Optional[str]:
@@ -365,8 +478,9 @@ def find_rvc_root(paths: Iterable[str]) -> Optional[str]:
     directly contains marker entries is scored; the highest score
     wins, ties break toward the shallower directory.  Returns the
     root as a POSIX path string, or ``None`` when no directory looks
-    like an RVC tree (``infer-web.py`` or at least two other markers
-    are required, so a stray ``tools/`` folder does not qualify).
+    like an RVC tree (a strong marker — ``infer-web.py`` / ``webui.py``
+    / ``realtime_gui.py`` — or at least two other markers are required,
+    so a stray ``tools/`` folder does not qualify).
     """
     scores: Dict[str, int] = {}
     markers_seen: Dict[str, set] = {}
@@ -383,7 +497,7 @@ def find_rvc_root(paths: Iterable[str]) -> Optional[str]:
         markers_seen.setdefault(parent, set()).add(name)
     candidates = [
         parent for parent, seen in markers_seen.items()
-        if "infer-web.py" in seen or len(seen) >= 2
+        if seen & _RVC_STRONG_MARKERS or len(seen) >= 2
     ]
     if not candidates:
         return None
