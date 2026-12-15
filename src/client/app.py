@@ -141,6 +141,58 @@ def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     return (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
+# Playback jitter-buffer targets.  The old 2 s cap let latency balloon
+# to ~2 s on real devices (buffer 1906 ms in the 2026-12-15 report):
+# once audio is that stale it is worthless for conversation, so drop
+# oldest down to the target instead of playing it late.
+PLAYBACK_TARGET_MS = 300
+PLAYBACK_MAX_MS = 600
+SEND_QUEUE_MAX_BLOCKS = 8
+OUTPUT_BLOCKSIZE = 1024
+
+
+def trim_playback_buffer(buffer: bytearray, sample_rate: int,
+                         target_ms: int = PLAYBACK_TARGET_MS,
+                         max_ms: int = PLAYBACK_MAX_MS) -> int:
+    """Drop oldest playback audio when buffered latency is too high.
+
+    Mono int16: 2 bytes per sample.  Returns bytes dropped (0 when
+    within ``max_ms``).  Dropping is sample-aligned.
+    """
+    if sample_rate <= 0:
+        return 0
+    max_bytes = int(sample_rate * max_ms / 1000) * 2
+    if len(buffer) <= max_bytes:
+        return 0
+    target_bytes = int(sample_rate * target_ms / 1000) * 2
+    # target_bytes is even, so the remainder stays sample-aligned
+    # even if the buffer somehow held an odd byte count.
+    drop = len(buffer) - target_bytes
+    if drop <= 0:
+        return 0
+    del buffer[:drop]
+    return drop
+
+
+def put_drop_oldest(send_queue: "queue.Queue[bytes]", item: bytes) -> int:
+    """Enqueue ``item``, dropping the oldest queued block if full.
+
+    Stale microphone audio must never accumulate: a late block only
+    adds latency.  Returns how many blocks were dropped.
+    """
+    dropped = 0
+    while True:
+        try:
+            send_queue.put_nowait(item)
+            return dropped
+        except queue.Full:
+            try:
+                send_queue.get_nowait()
+                dropped += 1
+            except queue.Empty:  # consumer drained it meanwhile
+                continue
+
+
 class RVCLinkApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -162,7 +214,8 @@ class RVCLinkApp(tk.Tk):
         self._ping_inflight = False
         self._debounce_id = None
         self._audio_seq = 0
-        self._send_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=64)
+        self._send_queue: "queue.Queue[bytes]" = queue.Queue(
+            maxsize=SEND_QUEUE_MAX_BLOCKS)
         self._send_thread: threading.Thread | None = None
         self._in_stream = None
         self._out_stream = None
@@ -1223,11 +1276,26 @@ class RVCLinkApp(tk.Tk):
         self.underruns = 0
         with self._out_lock:
             self._out_buffer.clear()
+        while True:  # never replay stale mic audio from a prior session
+            try:
+                self._send_queue.get_nowait()
+            except queue.Empty:
+                break
         try:
-            self._out_stream = sd.RawOutputStream(
-                samplerate=self._out_rate, blocksize=0, device=out["index"],
-                channels=1, dtype="int16", callback=self._output_callback,
-                extra_settings=extra)
+            # Small blocksize + low latency: blocksize=0 lets MME pick
+            # a large default buffer, adding hundreds of ms.
+            try:
+                self._out_stream = sd.RawOutputStream(
+                    samplerate=self._out_rate, blocksize=OUTPUT_BLOCKSIZE,
+                    device=out["index"], channels=1, dtype="int16",
+                    callback=self._output_callback, latency="low",
+                    extra_settings=extra)
+            except Exception:
+                self._out_stream = sd.RawOutputStream(
+                    samplerate=self._out_rate, blocksize=OUTPUT_BLOCKSIZE,
+                    device=out["index"], channels=1, dtype="int16",
+                    callback=self._output_callback,
+                    extra_settings=extra)
             self._in_stream = sd.RawInputStream(
                 samplerate=in_rate, blocksize=block, device=mic["index"],
                 channels=1, dtype="int16",
@@ -1252,10 +1320,7 @@ class RVCLinkApp(tk.Tk):
         if status:
             self.dropped_blocks += 1
         pcm = resample_int16(bytes(data), in_rate, SAMPLE_RATE)
-        try:
-            self._send_queue.put_nowait(pcm)
-        except queue.Full:
-            self.dropped_blocks += 1
+        self.dropped_blocks += put_drop_oldest(self._send_queue, pcm)
 
     def _audio_send_loop(self) -> None:
         while self.audio_active and self.client is not None and self.client.connected:
@@ -1279,12 +1344,10 @@ class RVCLinkApp(tk.Tk):
             pcm = (np.clip(samples * volume, -32768, 32767)).astype("<i2").tobytes()
         pcm = resample_int16(pcm, SAMPLE_RATE, self._out_rate)
         with self._out_lock:
-            # Cap the playback buffer at ~2 s; drop oldest audio rather
-            # than letting latency grow without bound.
-            max_bytes = self._out_rate * 2 * 2
+            # Jitter buffer: target ~300 ms, hard-trim oldest audio
+            # beyond 600 ms rather than playing seconds late.
             self._out_buffer.extend(pcm)
-            if len(self._out_buffer) > max_bytes:
-                del self._out_buffer[: len(self._out_buffer) - max_bytes]
+            if trim_playback_buffer(self._out_buffer, self._out_rate):
                 self.dropped_blocks += 1
 
     def _output_callback(self, outdata, frames, _time_info, status) -> None:

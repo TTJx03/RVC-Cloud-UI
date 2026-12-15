@@ -46,6 +46,11 @@ from typing import Optional, Tuple
 import numpy as np
 
 try:
+    import soxr  # high-quality resampler (ships with librosa deps)
+except ImportError:  # pragma: no cover - depends on cloud image
+    soxr = None  # type: ignore[assignment]
+
+try:
     from server.engine import PassthroughEngine
 except ImportError:  # running inside the server package directory
     from engine import PassthroughEngine  # type: ignore[no-redef]
@@ -81,6 +86,135 @@ def _resample_linear(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarra
     return np.interp(x_new, x_old, samples).astype(np.float32)
 
 
+def _resample(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Resample mono float audio (soxr if available, else linear).
+
+    Linear interpolation audibly dulls/aliases speech (48 kHz mic ->
+    16 kHz HuBERT input and model rate -> 48 kHz output); soxr is a
+    proper polyphase resampler and ships with the librosa dependency
+    set installed on the cloud host.
+    """
+    if src_sr == dst_sr or samples.size == 0:
+        return samples.astype(np.float32, copy=False)
+    if soxr is not None:
+        try:
+            out = soxr.resample(
+                np.ascontiguousarray(samples, dtype=np.float32),
+                int(src_sr), int(dst_sr))
+            return np.asarray(out, dtype=np.float32).reshape(-1)
+        except Exception:  # noqa: BLE001 - never break the stream
+            log.exception("soxr resample failed; linear fallback")
+    return _resample_linear(samples, src_sr, dst_sr)
+
+
+# ---------------------------------------------------------------------------
+# SOLA crossfade (pure helpers, unit-tested)
+# ---------------------------------------------------------------------------
+# Correct SOLA semantics (mirroring the package's realtime_gui):
+# emission is delayed by crossfade+search frames of *future* input.
+# The input window is context + block + crossfade + search frames
+# and advances exactly one block per chunk; the pipeline returns
+# block+crossfade+search frames whose timeline starts contiguous
+# with the previous emitted block's end.  The previous return's
+# segment *beyond* its emitted block (the SOLA buffer) shares its
+# timeline with the new return's head, so correlation search finds
+# the offset where they best match and the head is crossfaded from
+# buffer to new audio.  Without this, every block boundary is a
+# phase discontinuity — the "electric mic / network stutter"
+# artefact heard on real devices.  (An earlier version instead
+# re-requested head overlap from the past context and crossfaded
+# against the previous emitted tail, repeating crossfade-length
+# timeline every block — audible stutter; do not reintroduce.)
+
+def sola_params(config: dict, sample_rate: int,
+                block_len: int) -> Tuple[int, int, int, int]:
+    """(crossfade_samples, search_samples, crossfade_frames, search_frames).
+
+    ``crossfade`` config is seconds (default 0.05, clamped 0-0.1);
+    ``sola_search_window`` is ms (default 20, clamped 0-50).  Frames
+    are the pipeline's 10 ms units.  Both are capped at half the
+    block so very short blocks still emit exactly one block.
+    """
+    try:
+        cf_sec = float(config.get("crossfade", 0.05))
+    except (TypeError, ValueError):
+        cf_sec = 0.05
+    try:
+        search_ms = float(config.get("sola_search_window", 20.0))
+    except (TypeError, ValueError):
+        search_ms = 20.0
+    cf_frames = int(round(max(0.0, min(0.1, cf_sec)) * 100))
+    search_frames = int(round(max(0.0, min(50.0, search_ms)) / 10.0))
+    cap = max(0, block_len // 2)
+    cf = min(int(round(cf_frames * sample_rate / 100.0)), cap)
+    search = min(int(round(search_frames * sample_rate / 100.0)), cap)
+    if cf <= 0:
+        return 0, 0, 0, 0
+    return cf, search, cf_frames, search_frames
+
+
+def sola_crossfade(prev_buffer: Optional[np.ndarray],
+                   extended: np.ndarray,
+                   block_len: int, crossfade_len: int,
+                   search_len: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Crossfade one extended block against the previous SOLA buffer.
+
+    ``extended`` holds ``block_len + crossfade_len + search_len``
+    samples starting contiguous with the previous emitted block's
+    end; ``prev_buffer`` is the previous extended segment's
+    ``crossfade_len`` samples *beyond* its emitted block, i.e. the
+    same timeline as this head.  Returns ``(block, new_buffer)``
+    with ``block`` exactly ``block_len`` samples (head crossfaded
+    from ``prev_buffer`` to the correlation-aligned new audio) and
+    ``new_buffer`` the ``crossfade_len`` samples beyond the emitted
+    block, for the next call.  With no previous buffer (first block
+    / after a reset) the nominal mid-search offset is emitted
+    unblended.  Short ``extended`` input (pipeline returned fewer
+    frames than requested) degrades the search window, zero-pads
+    the emitted block and/or the new buffer.
+    """
+    extended = np.asarray(extended, dtype=np.float32).reshape(-1)
+    cf = max(0, min(int(crossfade_len), block_len))
+    if cf == 0:
+        out = np.zeros(block_len, dtype=np.float32)
+        n = min(block_len, extended.size)
+        out[:n] = extended[:n]
+        return out, out[:0]
+    # Search room actually available beyond block+buffer.
+    search = max(0, min(int(search_len),
+                        extended.size - block_len - cf))
+    blend = prev_buffer is not None and len(prev_buffer) >= cf
+    if not blend:
+        offset = search // 2
+    else:
+        buffer = np.asarray(prev_buffer, dtype=np.float32).reshape(-1)[:cf]
+        # Correlation search: offset whose head best matches buffer.
+        # Normalise by segment energy so loud segments don't always win.
+        offset, best_score = 0, -np.inf
+        buffer_energy = float(np.dot(buffer, buffer))
+        for candidate in range(search + 1):
+            segment = extended[candidate:candidate + cf]
+            if segment.size < cf:  # short extended: pad for scoring
+                segment = np.pad(segment, (0, cf - segment.size))
+            denom = np.sqrt(float(np.dot(segment, segment))
+                            * buffer_energy)
+            score = (float(np.dot(segment, buffer)) / denom
+                     if denom > 1e-12 else 0.0)
+            if score > best_score:
+                offset, best_score = candidate, score
+    out = np.zeros(block_len, dtype=np.float32)
+    head = extended[offset:offset + block_len]
+    out[:head.size] = head
+    if blend:
+        fade = np.linspace(0.0, 1.0, cf, endpoint=False,
+                           dtype=np.float32)
+        out[:cf] = out[:cf] * fade + buffer * (1.0 - fade)
+    new_buffer = np.zeros(cf, dtype=np.float32)
+    future = extended[offset + block_len:offset + block_len + cf]
+    new_buffer[:future.size] = future
+    return out, new_buffer
+
+
 class RVCPackageEngine:
     """RVC-package-backed engine with passthrough fallback + status."""
 
@@ -103,6 +237,8 @@ class RVCPackageEngine:
         self._inference_verified = False
         self._lock = threading.Lock()
         self._buffer_16k = np.zeros(0, dtype=np.float32)
+        self._sola_buffer: Optional[np.ndarray] = None
+        self._sola_key: Optional[tuple] = None
         self.model_path: Optional[str] = None
         self.index_path: Optional[str] = None
         self._model_loaded = False
@@ -208,6 +344,8 @@ class RVCPackageEngine:
             self.index_path = index_path
             self._model_loaded = False
             self._buffer_16k = np.zeros(0, dtype=np.float32)
+            self._sola_buffer = None
+            self._sola_key = None
             self._fallback.set_model(model_path, index_path)
             self._ensure_loaded()
             if self._pipeline_cls is None or not model_path:
@@ -232,6 +370,8 @@ class RVCPackageEngine:
                 dummy = np.zeros(48000 // 4, dtype="<i2").tobytes()
                 out = self._infer_chunk(dummy, {}, 48000)
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
+                self._sola_buffer = None
+                self._sola_key = None
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
             except Exception as exc:  # noqa: BLE001
@@ -334,10 +474,15 @@ class RVCPackageEngine:
                      sample_rate: int) -> np.ndarray:
         """One streaming block through infer.rtrvc.RVC.infer.
 
-        Framing mirrors the package's realtime_gui: a rolling 16 kHz
-        buffer of (extra context + block); ``skip_head``/``return_length``
-        are in 10 ms units.  SOLA crossfade is left to the client's
-        fade settings; here we return exactly one block.
+        Framing mirrors the package's realtime_gui: the 16 kHz input
+        window is extra context + block + crossfade + search frames
+        (emission delayed by the crossfade+search future frames),
+        advancing exactly one block per chunk; ``skip_head`` /
+        ``return_length`` are in 10 ms units.  The pipeline returns
+        block+crossfade+search frames starting contiguous with the
+        previous emitted block's end; :func:`sola_crossfade` aligns
+        and blends its head against the previous future buffer, and
+        exactly one block is emitted.
         """
         import torch
         pipeline = self._pipeline
@@ -355,32 +500,61 @@ class RVCPackageEngine:
 
         samples = (np.frombuffer(pcm[:len(pcm) - len(pcm) % 2],
                                  dtype="<i2").astype(np.float32) / 32768.0)
-        samples16 = _resample_linear(samples, int(sample_rate), 16000)
+        samples16 = _resample(samples, int(sample_rate), 16000)
         block_16k = max(160, int(round(samples16.size / 160.0)) * 160)
-        extra_sec = float(config.get("extra_inference_time", 0.5) or 0)
-        extra_16k = int(round(extra_sec * 100)) * 160
-        extra_16k = max(0, min(extra_16k, 16000 * 2))
-        self._buffer_16k = np.concatenate([self._buffer_16k, samples16])
-        total = extra_16k + block_16k
-        if self._buffer_16k.size < total:
-            pad = np.zeros(total - self._buffer_16k.size, dtype=np.float32)
-            window = np.concatenate([pad, self._buffer_16k])
+        block_frames = block_16k // 160
+        # Normalise to exactly one block so the window advances by
+        # exactly block_16k per chunk despite resampler rounding.
+        if samples16.size > block_16k:
+            samples16 = samples16[:block_16k]
+        elif samples16.size < block_16k:
+            samples16 = np.pad(samples16,
+                               (0, block_16k - samples16.size))
+        cf, search, cf_frames, search_frames = sola_params(
+            config, int(sample_rate), samples.size)
+        extra_sec = float(config.get("extra_inference_time", 0.25) or 0)
+        context_frames = int(round(extra_sec * 100))
+        context_frames = max(0, min(context_frames, 200))
+        # SOLA/rolling state is only valid for one framing; reset on
+        # change (model switches reset in set_model).
+        sola_key = (cf, search, context_frames, int(sample_rate),
+                    samples.size)
+        if sola_key != self._sola_key:
+            self._sola_key = sola_key
+            self._sola_buffer = None
+            self._buffer_16k = np.zeros(0, dtype=np.float32)
+        future_frames = cf_frames + search_frames
+        total = (context_frames + block_frames + future_frames) * 160
+        combined = np.concatenate([self._buffer_16k, samples16])
+        if combined.size < total:
+            # Initially (or after a reset) the context+future history
+            # does not exist yet: zero-pad the front, so emission
+            # starts delayed by crossfade+search frames.
+            window = np.concatenate(
+                [np.zeros(total - combined.size, dtype=np.float32),
+                 combined])
         else:
-            window = self._buffer_16k[-total:]
-        # Keep only the context the next block needs.
-        self._buffer_16k = self._buffer_16k[-extra_16k:] if extra_16k else \
-            np.zeros(0, dtype=np.float32)
+            window = combined[-total:]
+        # Keep context+future frames; appending the next block then
+        # advances the window by exactly one block.
+        keep = (context_frames + future_frames) * 160
+        self._buffer_16k = window[block_16k:] if keep \
+            else np.zeros(0, dtype=np.float32)
 
         device = getattr(pipeline, "device", "cpu")
         input_wav = torch.from_numpy(np.ascontiguousarray(window)).to(device)
         f0_method = str(config.get("f0_method", "rmvpe") or "rmvpe").lower()
         if f0_method not in ("pm", "rmvpe", "fcpe"):
             f0_method = "rmvpe"
+        # block_frame_16k stays the block size (the argument as
+        # live-verified against infer.rtrvc.RVC on 2026-12-14/15);
+        # the package source is not in this repo to re-check whether
+        # f0 framing wants total input frames instead.
         result = pipeline.infer(
             input_wav,
             block_16k,
-            extra_16k // 160,      # skip_head (10 ms units)
-            block_16k // 160,      # return_length (10 ms units)
+            context_frames,                              # skip_head
+            block_frames + cf_frames + search_frames,    # return_length
             f0_method,
         )
         if hasattr(result, "detach"):
@@ -388,12 +562,15 @@ class RVCPackageEngine:
         else:
             out = np.asarray(result, dtype=np.float32).reshape(-1)
         tgt_sr = int(getattr(pipeline, "tgt_sr", sample_rate))
-        out = _resample_linear(out, tgt_sr, int(sample_rate))
-        # Trim/pad to exactly the input chunk length for the client.
-        if out.size > samples.size:
-            out = out[:samples.size]
-        elif out.size < samples.size:
-            out = np.pad(out, (0, samples.size - out.size))
+        out = _resample(out, tgt_sr, int(sample_rate))
+        # Trim the extended output, then SOLA down to one block.
+        # (Short output degrades inside sola_crossfade; padding here
+        # would inject silence into the emitted block.)
+        extended_len = samples.size + cf + search
+        if out.size > extended_len:
+            out = out[:extended_len]
+        out, self._sola_buffer = sola_crossfade(
+            self._sola_buffer, out, samples.size, cf, search)
         loudness = float(config.get("loudness_factor", 1.0) or 1.0)
         return (out * loudness).astype(np.float32)
 

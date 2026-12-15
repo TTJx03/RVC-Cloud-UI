@@ -57,6 +57,11 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+try:
+    import soxr  # high-quality resampler (ships with librosa deps)
+except ImportError:  # pragma: no cover - depends on cloud image
+    soxr = None  # type: ignore[assignment]
+
 log = logging.getLogger("rvc_server.engine")
 
 ENGINE_ENV_VAR = "RVC_ENGINE_MODULE"
@@ -137,8 +142,23 @@ class PassthroughEngine:
         ratio = 2.0 ** (semitones / 12.0)
         n = samples.size
         src_len = max(2, int(round(n * ratio)))
-        src_pos = np.linspace(0, n - 1, src_len)
-        shifted = np.interp(src_pos, np.arange(n), samples).astype(np.float32)
+        if soxr is not None:
+            try:
+                # Arbitrary rate pair: n -> src_len samples.
+                shifted = np.asarray(
+                    soxr.resample(
+                        np.ascontiguousarray(samples, dtype=np.float32),
+                        n, src_len),
+                    dtype=np.float32).reshape(-1)
+            except Exception:  # noqa: BLE001 - never break the stream
+                log.exception("soxr pitch shift failed; linear fallback")
+                shifted = None
+        else:
+            shifted = None
+        if shifted is None:
+            src_pos = np.linspace(0, n - 1, src_len)
+            shifted = np.interp(
+                src_pos, np.arange(n), samples).astype(np.float32)
         if shifted.size >= n:
             return shifted[:n]
         return np.pad(shifted, (0, n - shifted.size))

@@ -1,0 +1,212 @@
+"""Streaming quality: SOLA crossfade, resampling, jitter buffer.
+
+Covers the 2026-12-15 real-device report (choppy "electric mic"
+audio, ~2 s playback buffer): block-boundary discontinuity, stale
+audio accumulation, and non-low-latency defaults.
+"""
+import queue
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from client.app import put_drop_oldest, trim_playback_buffer
+from client.config import DEFAULT_PARAMS
+from server.engine import PassthroughEngine
+from server.rvc_engine_adapter import _resample, sola_crossfade, sola_params
+
+SR = 48000
+
+
+def _sine(start, count, freq=200.0, phase=0.0):
+    t = (np.arange(start, start + count, dtype=np.float64)) / SR
+    return np.sin(2 * np.pi * freq * t + phase).astype(np.float32)
+
+
+class TestSolaParams(unittest.TestCase):
+    def test_defaults(self):
+        cf, search, cf_frames, search_frames = sola_params({}, SR, 4800)
+        self.assertEqual((cf_frames, search_frames), (5, 2))
+        self.assertEqual(cf, 2400)
+        self.assertEqual(search, 960)
+
+    def test_clamps(self):
+        cf, search, cf_frames, search_frames = sola_params(
+            {"crossfade": 5.0, "sola_search_window": 5000}, SR, 4800)
+        self.assertEqual((cf_frames, search_frames), (10, 5))
+        self.assertLessEqual(cf, 2400)       # capped at half block
+        self.assertLessEqual(search, 2400)
+
+    def test_zero_crossfade_disables(self):
+        self.assertEqual(
+            sola_params({"crossfade": 0}, SR, 4800), (0, 0, 0, 0))
+
+    def test_garbage_config(self):
+        cf, search, _, _ = sola_params(
+            {"crossfade": "x", "sola_search_window": None}, SR, 4800)
+        self.assertGreater(cf, 0)
+        self.assertGreater(search, 0)
+
+
+class TestSolaCrossfade(unittest.TestCase):
+    """Future-buffer SOLA semantics.
+
+    ``extended`` starts contiguous with the previous emitted block's
+    end; the buffer returned is the segment *beyond* the emitted
+    block (same timeline as the next extended head), never the
+    emitted block's own tail — crossfading against the emitted tail
+    repeats crossfade-length timeline every block (stutter).
+    """
+    B, CF, SEARCH = 4800, 1200, 480
+
+    def _extended(self, start=None, phase=0.0):
+        # Extended segment for the block starting at ``start``
+        # (default: second block, contiguous after _sine(0, B)).
+        if start is None:
+            start = self.B
+        return _sine(start, self.B + self.CF + self.SEARCH, phase=phase)
+
+    def test_exact_length_and_future_buffer(self):
+        # 210 Hz: period does not divide B/CF, so future buffer and
+        # emitted tail are distinguishable.
+        prev_buffer = _sine(self.B, self.CF, freq=210.0)
+        extended = _sine(self.B, self.B + self.CF + self.SEARCH,
+                         freq=210.0)
+        out, buffer = sola_crossfade(
+            prev_buffer, extended, self.B, self.CF, self.SEARCH)
+        self.assertEqual(out.size, self.B)
+        self.assertEqual(buffer.size, self.CF)
+        # Identical timeline: blend is a no-op, buffer is the future
+        # segment after the emitted block, not its tail.
+        np.testing.assert_allclose(
+            out, _sine(self.B, self.B, freq=210.0), atol=1e-6)
+        np.testing.assert_allclose(
+            buffer, _sine(2 * self.B, self.CF, freq=210.0), atol=1e-6)
+        self.assertFalse(np.allclose(buffer, out[-self.CF:]))
+
+    def test_boundary_continuity_vs_raw_concat(self):
+        prev = _sine(0, self.B)
+        prev_buffer = _sine(self.B, self.CF)
+        extended = self._extended(phase=0.9)  # phase discontinuity
+        out, _ = sola_crossfade(
+            prev_buffer, extended, self.B, self.CF, self.SEARCH)
+        sola_jump = abs(float(out[0]) - float(prev[-1]))
+        raw_jump = abs(float(extended[0]) - float(prev[-1]))
+        self.assertLess(sola_jump, raw_jump)
+        self.assertLess(sola_jump, 0.05)  # ~one sample of sine slope
+
+    def test_stream_no_repetition_and_small_jumps(self):
+        # Contiguous sine stream, phase discontinuity injected per
+        # block (as independent pipeline calls produce).  Emitted
+        # concatenation must keep exact duration and dominant
+        # frequency: repeating CF of timeline per block (the old
+        # flaw) would stretch the period and drop zero crossings
+        # from 400 to ~320.
+        phases = [0.0, 0.9, -0.7, 1.3, 0.4, -1.1, 0.2, 0.8, -0.3, 1.0]
+        buffer, blocks = None, []
+        for i, phase in enumerate(phases):
+            extended = self._extended(start=i * self.B, phase=phase)
+            out, buffer = sola_crossfade(
+                buffer, extended, self.B, self.CF, self.SEARCH)
+            self.assertEqual(out.size, self.B)
+            self.assertEqual(buffer.size, self.CF)
+            blocks.append(out)
+        emitted = np.concatenate(blocks)
+        self.assertEqual(emitted.size, len(phases) * self.B)
+        jumps = [abs(float(blocks[i][0]) - float(blocks[i - 1][-1]))
+                 for i in range(1, len(blocks))]
+        self.assertLess(max(jumps), 0.05)
+        zero_crossings = int(np.sum(emitted[:-1] * emitted[1:] < 0))
+        expected = 2 * 200 * emitted.size / SR  # 200 Hz sine
+        self.assertAlmostEqual(zero_crossings, expected, delta=4)
+
+    def test_first_block_nominal_offset_no_blend(self):
+        extended = self._extended(start=0)
+        out, buffer = sola_crossfade(
+            None, extended, self.B, self.CF, self.SEARCH)
+        offset = self.SEARCH // 2
+        np.testing.assert_allclose(
+            out, extended[offset:offset + self.B], atol=1e-6)
+        np.testing.assert_allclose(
+            buffer, extended[offset + self.B:offset + self.B + self.CF],
+            atol=1e-6)
+
+    def test_short_extended_degrades(self):
+        prev_buffer = _sine(self.B, self.CF)
+        short = self._extended()[:self.B + self.CF]  # no search room
+        out, buffer = sola_crossfade(
+            prev_buffer, short, self.B, self.CF, self.SEARCH)
+        self.assertEqual(out.size, self.B)
+        np.testing.assert_allclose(buffer, _sine(2 * self.B, self.CF),
+                                   atol=1e-6)
+        # Shorter than a block: zero-padded block and buffer.
+        tiny = self._extended()[:100]
+        out, buffer = sola_crossfade(None, tiny, self.B, self.CF,
+                                     self.SEARCH)
+        self.assertEqual(out.size, self.B)
+        np.testing.assert_allclose(out[:100], tiny, atol=1e-6)
+        self.assertTrue(np.all(out[100:] == 0))
+        self.assertEqual(buffer.size, self.CF)
+        self.assertTrue(np.all(buffer == 0))
+
+    def test_zero_crossfade_plain_block(self):
+        extended = self._extended(start=0)
+        out, buffer = sola_crossfade(None, extended, self.B, 0, 0)
+        np.testing.assert_allclose(out, extended[:self.B], atol=1e-6)
+        self.assertEqual(buffer.size, 0)
+
+
+class TestResample(unittest.TestCase):
+    def test_length_and_identity(self):
+        x = _sine(0, 4800)
+        self.assertEqual(_resample(x, SR, 16000).size, 1600)
+        self.assertEqual(_resample(x, SR, SR).size, 4800)
+        self.assertEqual(_resample(np.zeros(0, dtype=np.float32),
+                                   SR, 16000).size, 0)
+
+    def test_pitch_shift_keeps_length(self):
+        x = _sine(0, 4800)
+        shifted = PassthroughEngine._pitch_shift(x, 12.0)
+        self.assertEqual(shifted.size, 4800)
+        self.assertTrue(np.all(np.isfinite(shifted)))
+
+
+class TestPlaybackBuffer(unittest.TestCase):
+    def test_within_budget_untouched(self):
+        buf = bytearray(b"\x01\x00" * (SR // 2))  # 500 ms
+        self.assertEqual(trim_playback_buffer(buf, SR), 0)
+        self.assertEqual(len(buf), SR)
+
+    def test_over_budget_trimmed_to_target(self):
+        buf = bytearray(b"\x01\x00" * (SR * 2))  # 2 s, the incident
+        dropped = trim_playback_buffer(buf, SR)
+        self.assertGreater(dropped, 0)
+        self.assertEqual(len(buf), int(SR * 0.3) * 2)  # 300 ms target
+
+    def test_drop_is_sample_aligned(self):
+        buf = bytearray(b"\x01\x00" * SR + b"\x01")  # odd byte count
+        trim_playback_buffer(buf, SR)
+        self.assertEqual(len(buf) % 2, 0)
+
+
+class TestSendQueue(unittest.TestCase):
+    def test_drop_oldest_never_accumulates(self):
+        q: "queue.Queue[bytes]" = queue.Queue(maxsize=8)
+        dropped = sum(put_drop_oldest(q, bytes([i])) for i in range(20))
+        self.assertEqual(dropped, 12)
+        self.assertEqual(q.qsize(), 8)
+        self.assertEqual(q.get_nowait(), bytes([12]))  # oldest kept
+        self.assertEqual(q.get_nowait(), bytes([13]))
+
+
+class TestDefaults(unittest.TestCase):
+    def test_low_latency_defaults(self):
+        self.assertEqual(DEFAULT_PARAMS["sample_length"], 0.1)
+        self.assertEqual(DEFAULT_PARAMS["extra_inference_time"], 0.25)
+
+
+if __name__ == "__main__":
+    unittest.main()
