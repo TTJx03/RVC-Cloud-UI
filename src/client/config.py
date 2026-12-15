@@ -97,6 +97,13 @@ PRESETS: Dict[str, Dict[str, float]] = {
     "平衡": {"sample_length": 0.25, "extra_inference_time": 0.5,
              "fade_in_out": 20.0, "extra_frame": 2.0,
              "crossfade": 0.05, "sola_search_window": 20.0},
+    # Matches the user's local realtime_gui settings (2026-12-15):
+    # sample 0.26 s, extra context 1.4 s, crossfade 0.05 s.  Extra
+    # context is past audio, so clarity rises with almost no added
+    # latency (measured inference 21 ms vs 18 ms on RTX 2080 Ti).
+    "本地同款": {"sample_length": 0.26, "extra_inference_time": 1.4,
+                 "fade_in_out": 50.0, "extra_frame": 2.0,
+                 "crossfade": 0.05, "sola_search_window": 20.0},
     "抗抖动": {"sample_length": 0.5, "extra_inference_time": 0.75,
                "fade_in_out": 40.0, "extra_frame": 4.0,
                "crossfade": 0.1, "sola_search_window": 40.0},
