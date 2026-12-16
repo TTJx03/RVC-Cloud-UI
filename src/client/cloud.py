@@ -1018,7 +1018,7 @@ def filter_requirements(text: str) -> Tuple[List[str], List[str]]:
 # these imports in the venv python and report loudly instead.
 REQUIRED_RVC_MODULES = (
     "faiss", "soundfile", "librosa", "transformers", "parselmouth",
-    "torchaudio", "scipy", "torchfcpe", "ffmpeg",
+    "torchaudio", "scipy", "torchfcpe", "ffmpeg", "av",
 )
 # Verified live on the AutoDL PyTorch 2.1.2+cu118 / Python 3.10 image.
 # The package's own requirments_cu118_py312.txt targets Python 3.12 /
@@ -1040,6 +1040,7 @@ VERIFIED_MINIMAL_DEPS = (
     "soundfile",
     "torchaudio==2.1.2+cu118",
     "ffmpeg-python",  # infer/audio.py imports ffmpeg (slim pkg)
+    "av",  # infer imports av (PyAV)
 )
 # fcpe f0 method needs torchfcpe; installed --no-deps because its
 # metadata pulls a fresh torch (554 MB) over the image's torch.
