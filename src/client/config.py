@@ -84,7 +84,7 @@ PARAM_BY_KEY: Dict[str, dict] = {p["key"]: p for p in PARAM_DEFS}
 # acceptable high-frequency tradeoff for voice) and the client
 # resamples to the output device rate locally.
 WIRE_INPUT_SAMPLE_RATE = 16000
-WIRE_OUTPUT_SAMPLE_RATE = 24000
+WIRE_OUTPUT_SAMPLE_RATE = 32000
 
 F0_METHODS = ["pm", "rmvpe", "fcpe"]
 DEFAULT_F0_METHOD = "rmvpe"

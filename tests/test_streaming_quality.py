@@ -694,13 +694,13 @@ class TestWireSampleRates(unittest.TestCase):
             WIRE_INPUT_SAMPLE_RATE, WIRE_OUTPUT_SAMPLE_RATE,
             build_server_config)
         self.assertEqual(WIRE_INPUT_SAMPLE_RATE, 16000)
-        self.assertEqual(WIRE_OUTPUT_SAMPLE_RATE, 24000)
+        self.assertEqual(WIRE_OUTPUT_SAMPLE_RATE, 32000)
         config = build_server_config(dict(DEFAULT_PARAMS))
-        self.assertEqual(config["output_sample_rate"], 24000)
+        self.assertEqual(config["output_sample_rate"], 32000)
         # Garbage override falls back to the wire default.
         config = build_server_config(
             dict(DEFAULT_PARAMS, output_sample_rate="x"))
-        self.assertEqual(config["output_sample_rate"], 24000)
+        self.assertEqual(config["output_sample_rate"], 32000)
 
     def test_resolve_output_rate_compat(self):
         from server.engine import resolve_output_rate

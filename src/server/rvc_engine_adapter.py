@@ -300,10 +300,10 @@ class DeEsser:
     """Stateful per-stream HF-burst attenuator."""
 
     def __init__(self, cutoff_hz: float = 6000.0,
-                 ratio_threshold: float = 0.35,
-                 max_reduction_db: float = 6.0,
+                 ratio_threshold: float = 0.20,
+                 max_reduction_db: float = 10.0,
                  env_ms: float = 5.0, smooth_ms: float = 8.0,
-                 floor: float = 0.01) -> None:
+                 floor: float = 0.002) -> None:
         self.cutoff_hz = cutoff_hz
         self.ratio_threshold = ratio_threshold
         self.min_gain = 10.0 ** (-max_reduction_db / 20.0)
