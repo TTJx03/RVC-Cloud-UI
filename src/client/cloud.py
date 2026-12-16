@@ -1437,13 +1437,19 @@ def _pip_install_requirements(client, install_dir: str, lines: List[str],
                               filename: str, what: str,
                               log: Callable[[str], None]) -> Tuple[int, str]:
     """Write ``lines`` to a requirements file on the server and pip it."""
+    # pip options (e.g. --no-deps in VERIFIED_FCPE_DEPS) must go on
+    # the command line: inside a requirements file pip rejects them
+    # ("Invalid requirement: --no-deps", live 2026-12-16).
+    opts = [ln for ln in lines if ln.startswith("--")]
+    reqs = [ln for ln in lines if not ln.startswith("--")]
     path = f"{install_dir}/{filename}"
     sftp = client.open_sftp()
     try:
         with sftp.open(path, "w") as fh:
-            fh.write("\n".join(lines) + "\n")
+            fh.write("\n".join(reqs) + "\n")
     finally:
         sftp.close()
+    opt_str = (" " + " ".join(opts)) if opts else ""
     q = shlex.quote(install_dir)
     return _run_streaming(
         client,
@@ -1452,9 +1458,9 @@ def _pip_install_requirements(client, install_dir: str, lines: List[str],
         # wheel cache stays enabled so redeploys reuse downloads.
         f"cd {q} && if [ -x .venv/bin/python ]; then "
         f".venv/bin/python -m pip install --timeout 60 --retries 5 "
-        f"--prefer-binary -r {shlex.quote(path)}; "
+        f"--prefer-binary{opt_str} -r {shlex.quote(path)}; "
         f"else python3 -m pip install --user --timeout 60 --retries 5 "
-        f"--prefer-binary -r {shlex.quote(path)}; fi",
+        f"--prefer-binary{opt_str} -r {shlex.quote(path)}; fi",
         what, log, timeout=3600,
     )
 
