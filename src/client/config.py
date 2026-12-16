@@ -259,6 +259,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cloud_preset": "AutoDL",
     # RVC package download URL (editable; empty = GPU-type default).
     "cloud_package_url": "",
+    # Prebuilt env-pack (.venv tarball) URL, optional/editable.
+    # None = never saved (prefill GPU default: cu118 pack for normal
+    # Nvidia, empty for 50-series); "" = user cleared it (pip path).
+    "cloud_env_pack_url": None,
     "gpu_type": DEFAULT_GPU_TYPE,
     "tunnel_local_port": 8765,
     "autodl_endpoint": "",

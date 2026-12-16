@@ -169,10 +169,12 @@ class TestInstallFlow(unittest.TestCase):
 
     def _run_install(self, probe, requirements, pip_results,
                      import_outputs, venv_exists=False,
-                     fcpe_results=None):
+                     fcpe_results=None, env_pack_url="",
+                     env_results=None):
         client = _FakeClient()
         logs = []
         fcpe_iter = iter(fcpe_results or [])
+        env_iter = iter(env_results or [])
 
         def fake_run(_client, command, timeout=120):
             if command.startswith("test -x ") and ".venv" in command:
@@ -190,6 +192,8 @@ class TestInstallFlow(unittest.TestCase):
         pip_iter = iter(pip_results)
 
         def fake_streaming(_client, _command, what, _log, timeout=3600):
+            if "环境包" in what:  # env-pack download/extract
+                return next(env_iter)
             if "fcpe" in what:  # auxiliary --no-deps install
                 return next(fcpe_iter, (0, "ok"))
             return next(pip_iter)
@@ -200,7 +204,7 @@ class TestInstallFlow(unittest.TestCase):
             ok, status = cloud._install_package_dependencies(
                 client, "/root/autodl-tmp/rvc-cloud",
                 "/root/autodl-tmp/rvc-cloud/rvc-package/RVC",
-                logs.append)
+                logs.append, env_pack_url=env_pack_url)
         return ok, status, client, logs
 
     def test_verified_image_uses_pinned_set(self):
@@ -303,6 +307,59 @@ class TestInstallFlow(unittest.TestCase):
         written = "".join(client.files.values())
         self.assertIn("torchfcpe", written)
         self.assertNotIn("faiss-cpu", written)
+
+    def test_env_pack_verified_skips_pip(self):
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[],  # any pip call would raise StopIteration
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            env_pack_url=cloud.ENV_PACK_URL_NORMAL,
+            env_results=[(0, "downloaded"), (0, "extracted")])
+        self.assertTrue(ok)
+        self.assertEqual(client.files, {})
+        self.assertTrue(any("环境包" in line and "跳过 pip" in line
+                            for line in logs))
+        self.assertTrue(any("环境包阶段结束" in line for line in logs))
+
+    def test_env_pack_download_failure_falls_back_to_pip(self):
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[(0, "ok")],
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            env_pack_url=cloud.ENV_PACK_URL_NORMAL,
+            env_results=[(1, "ERROR: 404")])
+        self.assertTrue(ok)
+        self.assertIn("faiss-cpu==1.9.0", "".join(client.files.values()))
+        self.assertTrue(any("环境包下载失败" in line and "回退 pip" in line
+                            for line in logs))
+
+    def test_env_pack_import_failure_falls_back_to_pip(self):
+        missing = "MISSING faiss: No module named 'faiss'\n"
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[(0, "ok")],
+            import_outputs=[missing, "OK faiss\nOK torchfcpe\n"],
+            env_pack_url=cloud.ENV_PACK_URL_NORMAL,
+            env_results=[(0, "downloaded"), (0, "extracted")])
+        self.assertTrue(ok)
+        self.assertIn("faiss-cpu==1.9.0", "".join(client.files.values()))
+        self.assertTrue(any("环境包导入检查未通过" in line
+                            for line in logs))
+
+    def test_cached_venv_skips_env_pack_too(self):
+        ok, _status, _client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements=None,
+            pip_results=[],
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            venv_exists=True,
+            env_pack_url=cloud.ENV_PACK_URL_NORMAL,
+            env_results=[])  # env download would raise StopIteration
+        self.assertTrue(ok)
+        self.assertTrue(any("缓存环境" in line for line in logs))
 
     def test_no_rvc_root_is_failure(self):
         ok, status = cloud._install_package_dependencies(

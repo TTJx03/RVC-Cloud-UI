@@ -50,14 +50,14 @@ class TestGPURecommendation(unittest.TestCase):
         self.assertEqual(
             normal["url"],
             "https://www.modelscope.cn/models/TTJX03/"
-            "rvc-windows-packages/resolve/master/RVC20260718NvidiaEA.zip")
-        self.assertEqual(normal["filename"], "RVC20260718NvidiaEA.zip")
+            "rvc-windows-packages/resolve/master/RVC20260718NvidiaEA.7z")
+        self.assertEqual(normal["filename"], "RVC20260718NvidiaEA.7z")
         fifty = cloud.package_for_gpu_type("50 系")
         self.assertEqual(
             fifty["url"],
             "https://www.modelscope.cn/models/TTJX03/"
-            "rvc-windows-packages/resolve/master/RVC20260718Nvidia50x0EA.zip")
-        self.assertEqual(fifty["filename"], "RVC20260718Nvidia50x0EA.zip")
+            "rvc-windows-packages/resolve/master/RVC20260718Nvidia50x0EA.7z")
+        self.assertEqual(fifty["filename"], "RVC20260718Nvidia50x0EA.7z")
         # Unknown values fall back to the normal package, never crash.
         self.assertEqual(cloud.package_for_gpu_type("bogus")["url"],
                          normal["url"])

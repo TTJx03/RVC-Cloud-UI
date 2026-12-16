@@ -60,24 +60,64 @@ DEFAULT_GPU_TYPE = GPU_TYPE_NORMAL
 
 MODELSCOPE_PACKAGE_URL_NORMAL = (
     "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
-    "/resolve/master/RVC20260718NvidiaEA.zip"
+    "/resolve/master/RVC20260718NvidiaEA.7z"
 )
 MODELSCOPE_PACKAGE_URL_50 = (
     "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
-    "/resolve/master/RVC20260718Nvidia50x0EA.zip"
+    "/resolve/master/RVC20260718Nvidia50x0EA.7z"
 )
 MODELSCOPE_PACKAGES: Dict[str, Dict[str, str]] = {
     GPU_TYPE_NORMAL: {
         "gpu_type": GPU_TYPE_NORMAL,
         "url": MODELSCOPE_PACKAGE_URL_NORMAL,
-        "filename": "RVC20260718NvidiaEA.zip",
+        "filename": "RVC20260718NvidiaEA.7z",
     },
     GPU_TYPE_50: {
         "gpu_type": GPU_TYPE_50,
         "url": MODELSCOPE_PACKAGE_URL_50,
-        "filename": "RVC20260718Nvidia50x0EA.zip",
+        "filename": "RVC20260718Nvidia50x0EA.7z",
     },
 }
+
+
+# Prebuilt environment pack: tarball of a verified .venv (234 MB for
+# py3.10/cu118) so a fresh deploy skips the pip phase entirely.  Only
+# the normal-Nvidia (cu118) pack exists so far; the 50-series image
+# (cu128/py312) needs its own pack, so its default is empty (= pip).
+ENV_PACK_URL_NORMAL = (
+    "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
+    "/resolve/master/rvc-env-py310-cu118.tar.gz"
+)
+ENV_PACK_FILENAME_NORMAL = "rvc-env-py310-cu118.tar.gz"
+
+
+def env_pack_url_for_gpu_type(gpu_type: object) -> str:
+    """Default env-pack URL for a GPU type ("" = none ready, use pip)."""
+    if normalize_gpu_type(gpu_type) == GPU_TYPE_50:
+        return ""
+    return ENV_PACK_URL_NORMAL
+
+
+def env_pack_from_url(url: object) -> Optional[Dict[str, str]]:
+    """Env-pack dict for a user URL; empty -> None (pip install path).
+
+    Only http(s) .tar.gz/.tgz direct links are accepted, matching the
+    guarded tar extraction in :func:`build_env_pack_extract_command`.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return None
+    from urllib.parse import unquote, urlparse
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise CloudError(f"环境包下载链接不合法 (需 http/https 直链): {text!r}")
+    filename = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+    if not filename or "/" in filename or filename in (".", ".."):
+        raise CloudError(f"无法从环境包链接识别文件名: {text!r}")
+    if not filename.lower().endswith((".tar.gz", ".tgz")):
+        raise CloudError(
+            f"环境包只支持 .tar.gz/.tgz, 链接文件名: {filename!r}")
+    return {"url": text, "filename": filename}
 
 
 def normalize_gpu_type(value: object) -> str:
@@ -192,7 +232,7 @@ def preset_defaults(preset: object,
             "image_hint": definition["image_hint"],
             "cloud_host": "", "cloud_port": "", "cloud_user": "",
             "cloud_password": "", "cloud_install_dir": "",
-            "cloud_package_url": "",
+            "cloud_package_url": "", "cloud_env_pack_url": "",
         }
     return {
         "preset": name, "ssh_hint": definition["ssh_hint"],
@@ -202,6 +242,8 @@ def preset_defaults(preset: object,
         "cloud_password": "",
         "cloud_install_dir": definition["cloud_install_dir"],
         "cloud_package_url": package_for_gpu_type(gpu_type)["url"],
+        # 50-series env pack is not ready yet: empty = pip path.
+        "cloud_env_pack_url": env_pack_url_for_gpu_type(gpu_type),
     }
 
 
@@ -217,6 +259,7 @@ def apply_preset_to_fields(current: Dict[str, str], preset: object,
                            gpu_type: object = DEFAULT_GPU_TYPE,
                            previous_preset: object = None,
                            package_url_edited: bool = False,
+                           env_pack_url_edited: bool = False,
                            ) -> Dict[str, str]:
     """Merge a preset into current cloud fields (pure, unit-tested).
 
@@ -231,6 +274,8 @@ def apply_preset_to_fields(current: Dict[str, str], preset: object,
     - Package URL follows the new preset/GPU default unless the user
       manually edited it (``package_url_edited``), in which case the
       edited URL is preserved across presets.
+    - Env-pack URL likewise; a manually cleared field (edited, empty)
+      stays empty — clearing it is how the user opts out of the pack.
     """
     defaults = preset_defaults(preset, gpu_type)
     merged = dict(defaults)
@@ -261,6 +306,9 @@ def apply_preset_to_fields(current: Dict[str, str], preset: object,
     current_url = str(current.get("cloud_package_url", "") or "")
     if package_url_edited and current_url:
         merged["cloud_package_url"] = current_url
+    if env_pack_url_edited:
+        merged["cloud_env_pack_url"] = str(
+            current.get("cloud_env_pack_url", "") or "")
     return merged
 
 
@@ -1127,7 +1175,7 @@ class _PhaseTimer:
 def build_download_command(install_dir: str, url: str, filename: str) -> str:
     """Resume-capable download of the ModelScope package ON THE SERVER.
 
-    The EA zip is ~10 GB and a single curl connection was the deploy
+    The EA package is several GB and a single curl connection was the deploy
     bottleneck (7+ minutes, 2026-12-16), so prefer ``aria2c`` with
     8 connections when the image happens to ship it (no apt install:
     slow and risky on a rented box).  ``aria2c -c`` also resumes a
@@ -1186,7 +1234,7 @@ def build_extract_command(install_dir: str, archive: str,
                           extract_dir: str) -> str:
     """Extract a .zip or .7z RVC package on the server.
 
-    .zip (current EA packages): ``unzip`` first (C-speed; python
+    .zip (legacy EA packages): ``unzip`` first (C-speed; python
     zipfile extraction of ~6 GB was a visible deploy cost), but only
     after a python3 zipfile *validation* pass over the central
     directory refuses zip-slip members and symlink members (unzip
@@ -1196,7 +1244,7 @@ def build_extract_command(install_dir: str, archive: str,
     with a 1 MiB copy buffer.  Both paths skip the bundled Windows
     runtime/TEMP/__pycache__.  unzip exit 1 (warnings, e.g. stripped
     path specs) is tolerated — the caller verifies the RVC root.
-    .7z (legacy packages): existing ``7z``/``7zz`` -> existing
+    .7z (current EA packages): existing ``7z``/``7zz`` -> existing
     ``py7zr`` -> pip-install ``py7zr`` -> ``apt-get install
     p7zip-full`` as a last resort.  All paths are shell-quoted.
     """
@@ -1279,6 +1327,86 @@ def build_extract_command(install_dir: str, archive: str,
         f"apt-get update && apt-get install -y p7zip-full && "
         f"7z x -y -xr!runtime -xr!TEMP -o{q_extract} {q_archive}; "
         f"else echo '无法解压 .7z: 无 7z/py7zr/apt' >&2; exit 127; fi"
+    )
+
+
+def build_env_pack_extract_command(install_dir: str, archive: str) -> str:
+    """Guarded extraction of a prebuilt-env tarball into ``.venv``.
+
+    The pack must contain exactly a top-level ``.venv/`` tree.  A
+    remote python3 pass validates every member before extracting:
+    no absolute/traversing names, nothing outside ``.venv/``, no
+    device/fifo members, hardlink targets inside ``.venv/``, and
+    symlink targets either inside the tree or absolute system-python
+    paths (a venv's ``bin/python`` legitimately points at the image
+    interpreter, e.g. ``/root/miniconda3/bin/python``).  Extraction
+    lands in ``.env-pack-tmp/`` first; only a tree containing
+    ``.venv/bin/python`` is swapped into place, so a bad pack never
+    destroys an existing venv.
+    """
+    install_dir = _validate_install_dir(install_dir)
+    if not archive.startswith(install_dir + "/packages/"):
+        raise CloudError(f"环境包路径不在安装目录 packages 内: {archive!r}")
+    q_archive, q_install = shlex.quote(archive), shlex.quote(install_dir)
+    script = (
+        "import os,posixpath,shutil,sys,tarfile\n"
+        "archive,dest=sys.argv[1],os.path.abspath(sys.argv[2])\n"
+        "tmp=os.path.join(dest,'.env-pack-tmp')\n"
+        "shutil.rmtree(tmp,ignore_errors=True); os.makedirs(tmp)\n"
+        "allowed_abs=('/usr/','/opt/','/root/miniconda3/',"
+        "'/root/.pyenv/','/home/')\n"
+        "with tarfile.open(archive,'r:*') as tf:\n"
+        "    members=tf.getmembers()\n"
+        "    if not members: raise ValueError('empty env pack')\n"
+        # No member may live under a symlinked dir: extraction would
+        # write through the link, out of the validated tree.
+        "    sym_dirs={posixpath.normpath(m.name) for m in members "
+        "if m.issym()}\n"
+        "    for m in members:\n"
+        "        parts=posixpath.normpath(m.name).split('/')\n"
+        "        for i in range(1,len(parts)):\n"
+        "            if '/'.join(parts[:i]) in sym_dirs:\n"
+        "                raise ValueError('env pack member under symlink: '"
+        "+m.name)\n"
+        "        name=posixpath.normpath(m.name)\n"
+        "        if name.startswith('/') or name=='..' "
+        "or name.startswith('../'):\n"
+        "            raise ValueError('tar traversal: '+m.name)\n"
+        "        if name!='.venv' and not name.startswith('.venv/'):\n"
+        "            raise ValueError('env pack member outside .venv: '"
+        "+m.name)\n"
+        "        if m.isdev() or m.isfifo():\n"
+        "            raise ValueError('env pack device member: '+m.name)\n"
+        "        if m.islnk():\n"
+        "            target=posixpath.normpath(m.linkname)\n"
+        "            if target.startswith('/') or target.startswith('../') "
+        "or not target.startswith('.venv/'):\n"
+        "                raise ValueError('env pack hardlink escape: '"
+        "+m.name)\n"
+        "        if m.issym():\n"
+        "            link=m.linkname\n"
+        "            if os.path.isabs(link):\n"
+        "                if not link.startswith(allowed_abs):\n"
+        "                    raise ValueError('env pack symlink escape: '"
+        "+m.name+' -> '+link)\n"
+        "            else:\n"
+        "                resolved=os.path.normpath(os.path.join("
+        "tmp,os.path.dirname(name),link))\n"
+        "                if os.path.commonpath([tmp,resolved])!=tmp:\n"
+        "                    raise ValueError('env pack symlink escape: '"
+        "+m.name+' -> '+link)\n"
+        "    tf.extractall(tmp,members=members)\n"
+        "if not os.path.lexists(os.path.join(tmp,'.venv','bin','python')):\n"
+        "    raise ValueError('env pack has no .venv/bin/python')\n"
+    )
+    q_script = shlex.quote(script)
+    return (
+        f"mkdir -p {q_install}/packages && "
+        f"if python3 -c {q_script} {q_archive} {q_install}; then "
+        f"rm -rf {q_install}/.venv && "
+        f"mv {q_install}/.env-pack-tmp/.venv {q_install}/.venv && "
+        f"rm -rf {q_install}/.env-pack-tmp; "
+        f"else rc=$?; rm -rf {q_install}/.env-pack-tmp; exit $rc; fi"
     )
 
 
@@ -1487,9 +1615,54 @@ def _install_fcpe_chain(client, install_dir: str,
     return code, tail
 
 
+def _try_env_pack(client, install_dir: str, env_pack: Dict[str, str],
+                  log: Callable[[str], None]) -> bool:
+    """Download+extract a prebuilt .venv pack; True = deps verified.
+
+    Any failure (download, guarded extraction, import check) logs
+    loudly and returns False so the caller falls back to pip —
+    a bad/stale pack must never silently become a passthrough engine.
+    """
+    filename = env_pack["filename"]
+    archive = f"{install_dir}/packages/{filename}"
+    with _PhaseTimer(log, "环境包"):
+        log(f"下载预置环境包 {filename} (装好的 .venv, 跳过 pip)…")
+        code, tail = _run_streaming(
+            client,
+            build_download_command(install_dir, env_pack["url"], filename),
+            "下载环境包", log, timeout=3600)
+        if code != 0:
+            log(f"警告: 环境包下载失败 (退出码 {code}), 回退 pip 安装依赖。"
+                f"\n{tail[-800:]}")
+            return False
+        log(f"解压环境包 {filename} -> {install_dir}/.venv …")
+        code, tail = _run_streaming(
+            client, build_env_pack_extract_command(install_dir, archive),
+            "解压环境包", log, timeout=1800)
+        if code != 0:
+            log(f"警告: 环境包解压失败 (退出码 {code}), 回退 pip 安装依赖。"
+                f"\n{tail[-800:]}")
+            return False
+        missing = _verify_rvc_imports(client, install_dir, log)
+        if not missing:
+            log("环境包依赖导入检查通过, 跳过 pip 安装")
+            return True
+        if only_fcpe_missing(missing):
+            log("环境包核心模块齐全, 仅缺 fcpe 链 "
+                f"({', '.join(missing)}), 只补装 fcpe 依赖…")
+            _install_fcpe_chain(client, install_dir, log)
+            missing = _verify_rvc_imports(client, install_dir, log)
+            if not missing:
+                log("环境包 + fcpe 补装后导入检查通过, 跳过整套 pip")
+                return True
+        log(f"警告: 环境包导入检查未通过 (缺 {', '.join(missing)}), "
+            "环境包可能与镜像不匹配, 回退 pip 安装依赖。")
+        return False
+
+
 def _install_package_dependencies(
     client, install_dir: str, rvc_root: Optional[str],
-    log: Callable[[str], None],
+    log: Callable[[str], None], env_pack_url: str = "",
 ) -> Tuple[bool, str]:
     """Install RVC deps into the venv and verify the imports.
 
@@ -1535,6 +1708,19 @@ def _install_package_dependencies(
         log("已有 venv 但核心模块缺失 "
             f"({', '.join(core_missing_modules(cached_missing))}), "
             "走完整依赖安装…")
+
+    # Prebuilt environment pack: download a verified .venv instead
+    # of pip-installing (the slow phase on a fresh instance).  Only
+    # reached when no import-verified venv already exists; any pack
+    # failure falls through to the pip path below.
+    try:
+        env_pack = env_pack_from_url(env_pack_url)
+    except CloudError as exc:
+        log(f"警告: {exc}, 忽略环境包, 走 pip 安装依赖。")
+        env_pack = None
+    if env_pack is not None and _try_env_pack(
+            client, install_dir, env_pack, log):
+        return classify_deps_status([], 0, "")
 
     # Probe the image to pick the install set.
     _c, probe_out, _e = _run(
@@ -1635,6 +1821,7 @@ def deploy_and_start(
     server_port: int = DEFAULT_SERVER_PORT,
     gpu_type: str = DEFAULT_GPU_TYPE,
     package_url: str = "",
+    env_pack_url: str = "",
     download_package: bool = True,
     auto_detect_gpu: bool = True,
     log: Callable[[str], None] = lambda _msg: None,
@@ -1657,6 +1844,9 @@ def deploy_and_start(
     gpu_type = normalize_gpu_type(gpu_type)
     # User-edited package URL wins; empty falls back to GPU default.
     package = package_from_url(package_url, gpu_type)
+    # Validate env-pack URL up front (bad link = fix the field, not a
+    # half-finished deploy); empty means pip install path.
+    env_pack = env_pack_from_url(env_pack_url)
     client = ssh_connect(**connect_kwargs)
     try:
         log(f"已连接, 准备部署到 {install_dir}")
@@ -1729,6 +1919,7 @@ def deploy_and_start(
                     "gpu_type": gpu_type,
                     "package_url": package["url"],
                     "package_file": package["filename"],
+                    "env_pack_url": env_pack["url"] if env_pack else "",
                     "rvc_root": rvc_root,
                     "gpu_name": gpu_name,
                 }, ensure_ascii=False, indent=2))
@@ -1770,7 +1961,8 @@ def deploy_and_start(
                 "安装依赖", timeout=900,
             )
             deps_ok, deps_status = _install_package_dependencies(
-                client, install_dir, rvc_root, log)
+                client, install_dir, rvc_root, log,
+                env_pack_url=env_pack_url)
         log(f"依赖状态: {deps_status}")
         if not deps_ok:
             # Service still starts (so 环境修复 can fix it in place),
@@ -1805,6 +1997,7 @@ def deploy_and_start(
             "recommended_gpu_type": recommended,
             "package_url": package["url"],
             "package_file": package["filename"],
+            "env_pack_url": env_pack["url"] if env_pack else "",
             "rvc_root": rvc_root or "",
             "deps_status": deps_status,
             "deps_ok": deps_ok,
@@ -1838,6 +2031,7 @@ def service_action(
 
 def repair_environment(
     install_dir: str,
+    env_pack_url: str = "",
     log: Callable[[str], None] = lambda _msg: None,
     **connect_kwargs,
 ) -> str:
@@ -1881,7 +2075,8 @@ def repair_environment(
             )
             log(out.strip())
             deps_ok, deps_status = _install_package_dependencies(
-                client, install_dir, rvc_root, log)
+                client, install_dir, rvc_root, log,
+                env_pack_url=env_pack_url)
         log(f"依赖状态: {deps_status}")
         restart_out = _restart(client, install_dir)
         if not deps_ok:
