@@ -508,7 +508,12 @@ class UnderrunWatchdog:
     - underruns+drops increase >= 30 within a 5 s window, or
     - playback buffer empty continuously >= 1.5 s after audio has
       flowed, or
-    - no AUDIO_OUT for >= 3 s while mic blocks are being sent.
+    - no AUDIO_OUT for >= 3 s while mic blocks are being sent, or
+    - ping RTT > 300 ms while streaming (2026-12-16: gaming made
+      tunnel RTT spike 37 -> 650/1057 ms, draining the buffer;
+      inference stayed ~21 ms, so it is network/tunnel jitter,
+      not the server).  RTT spike is adapt-only: step the jitter
+      target up early, before the buffer empties.
 
     Recovery grading (2026-12-15 game/alt-tab report): a burst
     while the buffer is NOT empty is "adapt" only -- raise the
@@ -528,6 +533,7 @@ class UnderrunWatchdog:
 
     BURST_WINDOW_SEC = 5.0
     BURST_THRESHOLD = 30
+    RTT_SPIKE_MS = 300.0
     EMPTY_SEC = 1.5
     STALL_SEC = 3.0
     COOLDOWN_SEC = 10.0
@@ -546,12 +552,13 @@ class UnderrunWatchdog:
         self._last_trigger_at = None    # any action (cooldown)
         self._last_recovery_at = None   # soft/hard only (escalation)
         self._last_action = None        # last soft/hard action
+        self.last_trigger_reason = None  # "burst"/"rtt"/"empty"/"stall"
         self.recovery_count = 0
         self.adapt_count = 0
 
     def tick(self, now: float, underruns_total: int, dropped_total: int,
              buffer_ms: float, last_audio_out_age_s,
-             streaming: bool, last_mic_send_age_s=None):
+             streaming: bool, last_mic_send_age_s=None, rtt_ms=None):
         if not streaming:
             # Idle: forget transient state so a later start is not
             # judged against stale counters/windows.
@@ -582,19 +589,30 @@ class UnderrunWatchdog:
                  and last_audio_out_age_s >= self.STALL_SEC
                  and last_mic_send_age_s is not None
                  and last_mic_send_age_s <= 1.0)
-        if not (burst or empty or stall):
+        rtt_spike = rtt_ms is not None and rtt_ms > self.RTT_SPIKE_MS
+        if not (burst or empty or stall or rtt_spike):
             return None
         if (self._last_trigger_at is not None
                 and now - self._last_trigger_at < self.COOLDOWN_SEC):
             return None
-        # Burst with audio still buffered: adapt only.  The stream
-        # is alive; clearing it would manufacture a cutout.
-        if burst and not empty and not stall and buffer_ms > 0:
+        # Burst / RTT spike with audio still buffered: adapt only.
+        # The stream is alive; clearing it would manufacture a
+        # cutout.  An RTT spike with an already-empty buffer falls
+        # through to empty/stall handling below instead of masking
+        # a wedged stream with a buffer-target bump.
+        if (burst or rtt_spike) and not empty and not stall \
+                and buffer_ms > 0:
             self._last_trigger_at = now
             self.adapt_count += 1
+            self.last_trigger_reason = "burst" if burst else "rtt"
             self._samples = []
             self._empty_since = None
             return "adapt"
+        if rtt_spike and not (burst or empty or stall):
+            # RTT spike but buffer already empty and empty/stall
+            # timers have not matured yet: wait for them rather
+            # than soft-resyncing on RTT alone.
+            return None
         if (self._last_recovery_at is not None
                 and now - self._last_recovery_at
                 <= self.ESCALATE_WINDOW_SEC
@@ -605,6 +623,7 @@ class UnderrunWatchdog:
         self._last_trigger_at = now
         self._last_recovery_at = now
         self._last_action = action
+        self.last_trigger_reason = "stall" if stall else "empty"
         self.recovery_count += 1
         # Counters reset by the recovery; start judging afresh.
         self._samples = []
@@ -1018,8 +1037,10 @@ class RVCLinkApp(tk.Tk):
                     f"输出设备 {len(self.output_devices)} 个")
             if any("wasapi" in d.get("hostapi", "").lower()
                    for d in self.input_devices + self.output_devices):
-                note += ("; 优先选 (Windows WASAPI) 版本的设备, "
-                         "避免 MME 以降低延迟和切屏断音")
+                note += ("; 优先选 (Windows WASAPI) 版本的设备且"
+                         "不开独占 (实测切屏最稳), MME 版可作备选; "
+                         "WASAPI 独占切屏时可能断音, DirectSound "
+                         "版丢块/欠载明显更多")
             self.device_note.set(note)
             if not silent:
                 self.set_status("设备已刷新")
@@ -1939,7 +1960,9 @@ class RVCLinkApp(tk.Tk):
                 action = self._watchdog.tick(
                     now, self.underruns, self.dropped_blocks,
                     buffer_ms, out_age, True,
-                    last_mic_send_age_s=mic_age)
+                    last_mic_send_age_s=mic_age,
+                    rtt_ms=(self.client.last_rtt_ms
+                            if self.client is not None else None))
                 if action:
                     self._recover_audio(action)
         except Exception as exc:  # watchdog must never crash the app
@@ -1969,8 +1992,11 @@ class RVCLinkApp(tk.Tk):
                 target = self._jitter.step_up(time.monotonic())
                 self._reset_drop_counters()
                 self._update_latency_panel()
+                cause = ("网络往返抖动"
+                         if self._watchdog.last_trigger_reason == "rtt"
+                         else "丢块/欠载增多")
                 self.set_status(
-                    f"检测到丢块/欠载增多, 已自动增大播放缓冲至 "
+                    f"检测到{cause}, 已自动增大播放缓冲至 "
                     f"{target} ms (不清缓冲, 不中断声音), "
                     "丢块/欠载计数已复位")
                 return

@@ -189,7 +189,42 @@ def ssh_connect(
         raise
     except Exception as exc:  # paramiko raises many concrete types
         raise CloudError(f"SSH 连接失败 ({user}@{host}:{port}): {exc}") from exc
+    _tune_transport(client)
     return client
+
+
+def _tune_transport(client) -> None:
+    """Best-effort low-latency tuning of an established SSH transport.
+
+    Real-device evidence (2026-12-16): during gaming the tunnel RTT
+    spiked 37 ms -> 650/1057 ms and the playback buffer drained,
+    cutting speech, while server inference stayed ~21 ms.  Nagle
+    batching on the tunnel socket adds avoidable delay to small
+    audio frames, and a silent transport can stall unnoticed, so:
+    TCP_NODELAY on the underlying socket + 15 s SSH keepalive.
+    Cipher preference is deliberately NOT forced: paramiko's
+    SSHClient offers no pre-connect hook for security options
+    (they must be set before Transport.start_client), and
+    hand-rolling transport+auth to set them risks breaking host
+    key / agent / key-file auth for a marginal gain.  All guarded:
+    tuning must never break a working connection.
+    """
+    try:
+        transport = client.get_transport()
+    except Exception:
+        return
+    if transport is None:
+        return
+    try:
+        transport.set_keepalive(15)
+    except Exception:
+        pass
+    sock = getattr(transport, "sock", None)
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
 
 
 # AutoDL images put Python in /root/miniconda3/bin, which is NOT on PATH
@@ -1456,14 +1491,35 @@ class SSHTunnel:
             threading.Thread(target=self._forward, args=(local_sock,),
                              daemon=True).start()
 
+    # SSH channel flow-control window.  Paramiko's default
+    # (2 MB) can throttle the forwarded audio stream when the
+    # game hogs CPU and window updates are delayed; 4 MB gives
+    # the tunnel headroom without unbounded buffering.
+    CHANNEL_WINDOW_SIZE = 4 * 1024 * 1024
+
     def _forward(self, local_sock: socket.socket) -> None:
+        # Small audio frames must not wait on Nagle batching.
+        try:
+            local_sock.setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
         try:
             transport = self._client.get_transport()
-            channel = transport.open_channel(
-                "direct-tcpip",
-                ("127.0.0.1", self.remote_port),
-                local_sock.getpeername(),
-            )
+            try:
+                channel = transport.open_channel(
+                    "direct-tcpip",
+                    ("127.0.0.1", self.remote_port),
+                    local_sock.getpeername(),
+                    window_size=self.CHANNEL_WINDOW_SIZE,
+                )
+            except TypeError:
+                # Older paramiko without window_size kwarg.
+                channel = transport.open_channel(
+                    "direct-tcpip",
+                    ("127.0.0.1", self.remote_port),
+                    local_sock.getpeername(),
+                )
         except Exception:
             local_sock.close()
             return

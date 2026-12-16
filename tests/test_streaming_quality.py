@@ -438,9 +438,10 @@ class TestUnderrunWatchdog(unittest.TestCase):
         return UnderrunWatchdog()
 
     def _tick(self, wd, now, underruns=0, dropped=0, buffer_ms=300,
-              out_age=0.1, streaming=True, mic_age=0.1):
+              out_age=0.1, streaming=True, mic_age=0.1, rtt_ms=None):
         return wd.tick(now, underruns, dropped, buffer_ms, out_age,
-                       streaming, last_mic_send_age_s=mic_age)
+                       streaming, last_mic_send_age_s=mic_age,
+                       rtt_ms=rtt_ms)
 
     def test_healthy_and_idle_never_trigger(self):
         wd = self._wd()
@@ -552,6 +553,45 @@ class TestUnderrunWatchdog(unittest.TestCase):
                 self._tick(wd, t + 1.0, underruns=30), "adapt")
         self.assertEqual(wd.recovery_count, 0)
         self.assertEqual(wd.adapt_count, 3)
+
+    def test_rtt_spike_adapts_without_clearing(self):
+        # 2026-12-16 gaming: tunnel RTT 37 -> 650/1057 ms drained
+        # the buffer.  Spike with audio buffered: adapt early.
+        wd = self._wd()
+        self.assertIsNone(self._tick(wd, 0.0, rtt_ms=37))
+        self.assertIsNone(self._tick(wd, 1.0, rtt_ms=300))
+        self.assertEqual(self._tick(wd, 2.0, rtt_ms=650), "adapt")
+        self.assertEqual(wd.last_trigger_reason, "rtt")
+        self.assertEqual(wd.adapt_count, 1)
+        self.assertEqual(wd.recovery_count, 0)
+        # Same spike inside the 10 s cooldown: no re-trigger.
+        self.assertIsNone(self._tick(wd, 5.0, rtt_ms=1057))
+        # After cooldown a fresh spike adapts again, never hard.
+        self.assertEqual(self._tick(wd, 13.0, rtt_ms=800), "adapt")
+        self.assertEqual(wd.recovery_count, 0)
+
+    def test_rtt_spike_empty_buffer_waits_for_empty_timer(self):
+        # RTT alone must not soft-resync; empty/stall timers govern.
+        wd = self._wd()
+        self.assertIsNone(
+            self._tick(wd, 0.0, buffer_ms=0, rtt_ms=900))
+        self.assertIsNone(
+            self._tick(wd, 1.0, buffer_ms=0, rtt_ms=900))
+        self.assertEqual(
+            self._tick(wd, 1.5, buffer_ms=0, rtt_ms=900), "soft")
+        self.assertEqual(wd.last_trigger_reason, "empty")
+        # Idle: RTT spike never triggers.
+        wd2 = self._wd()
+        self.assertIsNone(self._tick(wd2, 0.0, rtt_ms=2000,
+                                     streaming=False))
+
+    def test_device_hint_recommends_wasapi_non_exclusive(self):
+        src = (Path(__file__).resolve().parent.parent
+               / "src" / "client" / "app.py").read_text(
+                   encoding="utf-8")
+        self.assertNotIn("避免 MME", src)
+        self.assertIn("不开独占", src)
+        self.assertIn("MME 版可作备选", src)
 
     def test_reset_clears_cooldown_and_escalation(self):
         wd = self._wd()
