@@ -12,7 +12,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from client import cloud as cloud_mod
-from client.app import pcm16_peak_dbfs, write_wav_pcm16
+from client.app import (open_record_stream, pcm16_peak_dbfs,
+                        record_stream_candidates,
+                        streaming_input_blocksize, write_wav_pcm16)
 from client.config import build_server_config, load_config, save_config
 from server.rvc_engine_adapter import (
     RVCPackageEngine, apply_articulation_pad, articulation_resident_samples,
@@ -219,6 +221,71 @@ class TestRecordHelpers(unittest.TestCase):
                 self.assertEqual(wav.getnchannels(), 1)
                 self.assertEqual(wav.getframerate(), 16000)
                 self.assertEqual(wav.readframes(8000), pcm)
+
+
+class TestRecordFallback(unittest.TestCase):
+    MIC = {"index": 97, "name": "Mix 03 (ASIOVADPRO Driver)",
+           "hostapi": "Windows WASAPI", "default_samplerate": 44100,
+           "label": "[97] Mix 03 (ASIOVADPRO Driver) (Windows WASAPI)"}
+    DEVICES = [MIC,
+               {"index": 4, "name": "Mix 03 (ASIOVADPRO Driver)",
+                "hostapi": "MME", "default_samplerate": 44100,
+                "label": "[4] Mix 03 (ASIOVADPRO Driver) (MME)"},
+               {"index": 1, "name": "Default Mic", "hostapi": "MME",
+                "default_samplerate": 48000, "label": "[1] Default Mic (MME)"}]
+
+    def test_candidate_chain_order_and_blocksize(self):
+        cands = record_stream_candidates(self.MIC, self.DEVICES, 0.26,
+                                         default_index=1)
+        self.assertEqual([(c["index"], c["samplerate"]) for c in cands],
+                         [(97, 44100), (97, 48000), (4, 44100), (1, 48000)])
+        # Same large block as streaming, never 1024.
+        self.assertEqual(cands[0]["blocksize"],
+                         streaming_input_blocksize(44100, 0.26))
+        self.assertGreater(cands[0]["blocksize"], 1024)
+
+    def test_dedup_when_default_is_selected(self):
+        cands = record_stream_candidates(self.MIC, self.DEVICES, 0.26,
+                                         default_index=97)
+        self.assertEqual([c["index"] for c in cands], [97, 97, 4])
+
+    def test_open_falls_back_and_logs_errors(self):
+        calls = []
+
+        class FakeStream:
+            def __init__(self, **kw):
+                calls.append(kw)
+                if kw["device"] == 97:
+                    raise RuntimeError("PaErrorCode -9999 WdmSyncIoctl")
+            def start(self):
+                pass
+            def close(self):
+                pass
+
+        fake_sd = types.SimpleNamespace(RawInputStream=FakeStream)
+        cands = record_stream_candidates(self.MIC, self.DEVICES, 0.26,
+                                         default_index=1)
+        stream, used, errors = open_record_stream(fake_sd, cands,
+                                                  lambda *a: None)
+        self.assertEqual(used["index"], 4)  # same-name MME
+        self.assertEqual(len(errors), 2)
+        self.assertIn("-9999", errors[0])
+        # Params mirror streaming input stream.
+        self.assertEqual(calls[-1]["channels"], 1)
+        self.assertEqual(calls[-1]["dtype"], "int16")
+        self.assertEqual(calls[-1]["blocksize"],
+                         streaming_input_blocksize(44100, 0.26))
+        self.assertIsNone(calls[-1]["extra_settings"])
+
+    def test_open_all_fail_raises_with_all_errors(self):
+        class FakeStream:
+            def __init__(self, **kw):
+                raise RuntimeError("nope")
+        fake_sd = types.SimpleNamespace(RawInputStream=FakeStream)
+        cands = record_stream_candidates(self.MIC, self.DEVICES, 0.26)
+        with self.assertRaises(RuntimeError) as ctx:
+            open_record_stream(fake_sd, cands, lambda *a: None)
+        self.assertIn("所有录制设备尝试均失败", str(ctx.exception))
 
 
 if __name__ == "__main__":

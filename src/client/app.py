@@ -356,6 +356,105 @@ def write_wav_pcm16(path, pcm: bytes, sample_rate: int) -> Path:
     return path
 
 
+def streaming_input_blocksize(rate: int, sample_length: float) -> int:
+    """Mic blocksize used by the streaming （变声） input stream.
+
+    Recording must open with the same parameters: the ASIOVADPRO
+    WASAPI device streams fine with this large block but rejects a
+    small 1024-frame block with PaErrorCode -9999 (WdmSyncIoctl
+    DeviceIoControl, 2026-12-16).
+    """
+    block = int(rate * float(sample_length))
+    return max(512, min(block, int(rate)))
+
+
+def record_stream_candidates(mic: dict, devices: list,
+                             sample_length: float,
+                             default_index=None) -> list:
+    """Ordered record-stream attempts (pure, unit-tested).
+
+    1. selected device at its default sample rate (same params as
+       streaming), 2. selected device at 48000 Hz, 3. same-name MME
+       device, 4. system default input.  Duplicates removed.
+    """
+    candidates = []
+
+    def _add(dev, rate, note):
+        if dev is None or not rate:
+            return
+        key = (dev.get("index"), int(rate))
+        if any((c["index"], c["samplerate"]) == key for c in candidates):
+            return
+        candidates.append({
+            "index": dev.get("index"),
+            "label": dev.get("label") or dev.get("name") or "默认输入",
+            "name": dev.get("name", ""),
+            "hostapi": dev.get("hostapi", ""),
+            "samplerate": int(rate),
+            "blocksize": streaming_input_blocksize(int(rate),
+                                                   sample_length),
+            "note": note,
+        })
+
+    _add(mic, mic.get("default_samplerate") or SAMPLE_RATE, "选中设备")
+    _add(mic, SAMPLE_RATE, "选中设备 48000Hz")
+    for dev in devices or []:
+        if (dev.get("name") == mic.get("name")
+                and "MME" in str(dev.get("hostapi", "")).upper()
+                and dev.get("index") != mic.get("index")):
+            _add(dev, dev.get("default_samplerate") or SAMPLE_RATE,
+                 "同名 MME 设备")
+            break
+    if default_index is not None:
+        default_dev = next(
+            (d for d in devices or []
+             if d.get("index") == default_index), None)
+        if default_dev is None:
+            default_dev = {"index": default_index, "name": "系统默认输入",
+                           "label": "系统默认输入", "hostapi": "",
+                           "default_samplerate": SAMPLE_RATE}
+        _add(default_dev,
+             default_dev.get("default_samplerate") or SAMPLE_RATE,
+             "系统默认输入")
+    return candidates
+
+
+def open_record_stream(sd_module, candidates: list, callback,
+                       wasapi_exclusive: bool = False):
+    """Try each candidate; return (stream, candidate, errors).
+
+    Stream params mirror the streaming input stream (mono int16,
+    streaming blocksize, no latency override, WASAPI-exclusive
+    extra_settings only for WASAPI devices).  Raises the last error
+    if every candidate fails.
+    """
+    errors = []
+    for cand in candidates:
+        extra = None
+        if (wasapi_exclusive
+                and "WASAPI" in str(cand.get("hostapi", "")).upper()
+                and hasattr(sd_module, "WasapiSettings")):
+            extra = sd_module.WasapiSettings(exclusive=True)
+        stream = None
+        try:
+            stream = sd_module.RawInputStream(
+                samplerate=cand["samplerate"],
+                blocksize=cand["blocksize"], device=cand["index"],
+                channels=1, dtype="int16", callback=callback,
+                extra_settings=extra)
+            stream.start()
+            return stream, cand, errors
+        except Exception as exc:  # noqa: BLE001 - try next candidate
+            errors.append(f"{cand['note']} {cand['label']} "
+                          f"{cand['samplerate']}Hz: {exc}")
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+    raise RuntimeError("所有录制设备尝试均失败:\n" + "\n".join(errors))
+
+
 class RollingCounter:
     """Timestamped event counter over a rolling window (60 s).
 
@@ -1237,13 +1336,20 @@ class RVCLinkApp(tk.Tk):
             messagebox.showerror(
                 "录制干声", "未发现麦克风输入设备, 请检查后点「刷新设备」。")
             return
-        rate = int(mic["default_samplerate"] or SAMPLE_RATE)
-        extra = None
-        if (self.wasapi_exclusive.get()
-                and "WASAPI" in str(mic.get("hostapi", "")).upper()
-                and hasattr(sd, "WasapiSettings")):
-            extra = sd.WasapiSettings(exclusive=True)
+        # Same stream params as _start_audio input (large streaming
+        # blocksize); a 1024 block is rejected by ASIOVADPRO WASAPI
+        # with PaErrorCode -9999.  Fallback chain if opening fails.
+        try:
+            default_index = sd.default.device[0]
+        except Exception:
+            default_index = None
+        candidates = record_stream_candidates(
+            mic, self.input_devices,
+            float(self.param_vars["sample_length"].get()),
+            default_index=default_index)
+        rate = candidates[0]["samplerate"]
         total_frames = int(rate * ARTICULATION_RECORD_SECONDS)
+        used = {}  # candidate actually opened (fallback may differ)
         chunks: list = []
         recorded = [0]
         cancel = threading.Event()
@@ -1278,17 +1384,19 @@ class RVCLinkApp(tk.Tk):
                 return
             chunks.append(bytes(data))
             recorded[0] += frames
-            if recorded[0] >= total_frames:
+            if recorded[0] >= used.get("total_frames", total_frames):
                 done.set()
 
         def _record_thread():
             stream = None
             try:
-                stream = sd.RawInputStream(
-                    samplerate=rate, blocksize=1024, device=mic["index"],
-                    channels=1, dtype="int16", callback=_callback,
-                    extra_settings=extra)
-                stream.start()
+                stream, cand, errors = open_record_stream(
+                    sd, candidates, _callback,
+                    wasapi_exclusive=bool(self.wasapi_exclusive.get()))
+                used.update(cand)
+                used["total_frames"] = int(
+                    cand["samplerate"] * ARTICULATION_RECORD_SECONDS)
+                used["errors"] = errors
                 deadline = time.monotonic() + ARTICULATION_RECORD_SECONDS + 2
                 while not done.is_set() and not cancel.is_set() \
                         and time.monotonic() < deadline:
@@ -1307,12 +1415,15 @@ class RVCLinkApp(tk.Tk):
         def _tick():
             if not dialog.winfo_exists():
                 return
-            elapsed = min(recorded[0] / rate,
+            cur_rate = used.get("samplerate", rate)
+            cur_total = used.get("total_frames", total_frames)
+            elapsed = min(recorded[0] / cur_rate,
                           ARTICULATION_RECORD_SECONDS)
             progress_text.set(
                 f"已录制 {elapsed:.1f} 秒   "
                 f"剩余 {max(0, int(round(ARTICULATION_RECORD_SECONDS - elapsed)))} 秒")
-            bar.configure(value=min(recorded[0], total_frames))
+            bar.configure(maximum=cur_total,
+                          value=min(recorded[0], cur_total))
             if not done.is_set() and not cancel.is_set() \
                     and "error" not in error_box:
                 dialog.after(100, _tick)
@@ -1332,7 +1443,15 @@ class RVCLinkApp(tk.Tk):
                 messagebox.showerror(
                     "录制干声失败", f"麦克风录制失败: {error_box['error']}")
                 return
-            pcm = b"".join(chunks)[:total_frames * 2]
+            cur_rate = used.get("samplerate", rate)
+            cur_total = used.get("total_frames", total_frames)
+            if used:
+                note = (f"干声录制设备: {used['note']} {used['label']} "
+                        f"{cur_rate}Hz")
+                if used.get("errors"):
+                    note += f" (回退, 前序失败: {used['errors'][0]})"
+                self.set_status(note)
+            pcm = b"".join(chunks)[:cur_total * 2]
             peak_db = pcm16_peak_dbfs(pcm)
             if peak_db < ARTICULATION_QUIET_PEAK_DBFS:
                 if not messagebox.askyesno(
@@ -1346,7 +1465,7 @@ class RVCLinkApp(tk.Tk):
             local_path = default_config_path().parent / \
                 "articulation_pad.wav"
             try:
-                write_wav_pcm16(local_path, pcm, rate)
+                write_wav_pcm16(local_path, pcm, cur_rate)
             except OSError as exc:
                 messagebox.showerror("录制干声失败", f"保存干声失败: {exc}")
                 return
@@ -2084,8 +2203,8 @@ class RVCLinkApp(tk.Tk):
             return "未发现音频输出设备, 请检查设备连接后点「刷新设备」。"
         in_rate = mic["default_samplerate"] or SAMPLE_RATE
         self._out_rate = out["default_samplerate"] or SAMPLE_RATE
-        block = int(in_rate * float(self.param_vars["sample_length"].get()))
-        block = max(512, min(block, in_rate))
+        block = streaming_input_blocksize(
+            in_rate, float(self.param_vars["sample_length"].get()))
         # WASAPI exclusive settings are only valid for WASAPI hostapi
         # devices; passing them to MME/DirectSound raises PaErrorCode
         # -9984 (incompatible host API stream info).  Apply per device.
