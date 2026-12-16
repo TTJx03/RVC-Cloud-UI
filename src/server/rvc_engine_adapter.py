@@ -283,6 +283,89 @@ class NoiseGate:
         return (out * env).astype(np.float32)
 
 
+# ---------------------------------------------------------------------------
+# De-esser (pure helper, unit-tested)
+# ---------------------------------------------------------------------------
+# Real-device recording 2026-12-16: occasional harsh "滋" bursts on
+# sibilants (滋/切) — >8 kHz energy 7-10% of total vs 0.1-0.3%
+# normally, no clicks in silence.  RVC output exaggerates sibilant
+# HF; a gentle dynamic de-esser tames only HF bursts: split off the
+# ~6 kHz+ component (moving-average lowpass complement), follow its
+# envelope relative to broadband, and pull the HF component down by
+# up to ~6 dB when the ratio exceeds what normal speech produces.
+# Pure numpy FIR (moving averages with carried tails) — vectorised,
+# trivial CPU, no scipy dependency in the audio path.
+
+class DeEsser:
+    """Stateful per-stream HF-burst attenuator."""
+
+    def __init__(self, cutoff_hz: float = 6000.0,
+                 ratio_threshold: float = 0.35,
+                 max_reduction_db: float = 6.0,
+                 env_ms: float = 5.0, smooth_ms: float = 8.0,
+                 floor: float = 0.01) -> None:
+        self.cutoff_hz = cutoff_hz
+        self.ratio_threshold = ratio_threshold
+        self.min_gain = 10.0 ** (-max_reduction_db / 20.0)
+        self.env_ms = env_ms
+        self.smooth_ms = smooth_ms
+        self.floor = floor
+        self.last_gain = 1.0
+        self._rate = 0
+        self._tails: dict = {}
+
+    def reset(self) -> None:
+        self.last_gain = 1.0
+        self._rate = 0
+        self._tails = {}
+
+    def _moving_average(self, x: np.ndarray, length: int,
+                        key: str) -> np.ndarray:
+        """Causal moving average carrying state across blocks."""
+        if length <= 1:
+            return x.astype(np.float64, copy=False)
+        tail = self._tails.get(key)
+        if tail is None or tail.size != length - 1:
+            tail = np.zeros(length - 1, dtype=np.float64)
+        joined = np.concatenate([tail, x.astype(np.float64)])
+        csum = np.concatenate([[0.0], np.cumsum(joined)])
+        out = (csum[length:] - csum[:-length]) / length
+        self._tails[key] = joined[-(length - 1):] if length > 1 else tail
+        return out
+
+    def process(self, out: np.ndarray, sample_rate: int) -> np.ndarray:
+        x = np.asarray(out, dtype=np.float64).reshape(-1)
+        if x.size == 0 or sample_rate <= 0:
+            return out
+        if sample_rate != self._rate:
+            self.reset()
+            self._rate = int(sample_rate)
+        # Below ~12 kHz there is no 6 kHz+ band worth taming.
+        if sample_rate < 16000:
+            self.last_gain = 1.0
+            return out
+        low_len = max(2, int(round(sample_rate / self.cutoff_hz)))
+        # Two cascaded moving averages: a single MA leaks too much
+        # 8 kHz into the "low" part for the gain to bite.
+        low = self._moving_average(
+            self._moving_average(x, low_len, "low1"), low_len, "low2")
+        hf = x - low
+        env_len = max(1, int(round(sample_rate * self.env_ms / 1000.0)))
+        hf_env = self._moving_average(np.abs(hf), env_len, "hf_env")
+        broad_env = self._moving_average(np.abs(x), env_len, "broad_env")
+        ratio = hf_env / np.maximum(broad_env, 1e-9)
+        gain = np.ones_like(x)
+        active = (ratio > self.ratio_threshold) & (broad_env > self.floor)
+        gain[active] = np.maximum(
+            self.min_gain, self.ratio_threshold / ratio[active])
+        smooth_len = max(1, int(round(
+            sample_rate * self.smooth_ms / 1000.0)))
+        gain = self._moving_average(gain, smooth_len, "gain")
+        gain = np.clip(gain, self.min_gain, 1.0)
+        self.last_gain = float(gain.min())
+        return (x - hf * (1.0 - gain)).astype(np.float32)
+
+
 class RVCPackageEngine:
     """RVC-package-backed engine with passthrough fallback + status."""
 
@@ -308,6 +391,7 @@ class RVCPackageEngine:
         self._sola_buffer: Optional[np.ndarray] = None
         self._sola_key: Optional[tuple] = None
         self._gate = NoiseGate()
+        self._deesser = DeEsser()
         self.model_path: Optional[str] = None
         self.index_path: Optional[str] = None
         self._model_loaded = False
@@ -416,6 +500,7 @@ class RVCPackageEngine:
             self._sola_buffer = None
             self._sola_key = None
             self._gate.reset()
+            self._deesser.reset()
             self._fallback.set_model(model_path, index_path)
             self._ensure_loaded()
             if self._pipeline_cls is None or not model_path:
@@ -443,6 +528,7 @@ class RVCPackageEngine:
                 self._sola_buffer = None
                 self._sola_key = None
                 self._gate.reset()
+                self._deesser.reset()
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
             except Exception as exc:  # noqa: BLE001
@@ -530,6 +616,7 @@ class RVCPackageEngine:
                 threshold_db = float(config.get("response_threshold", -40.0))
             except (TypeError, ValueError):
                 threshold_db = -40.0
+            out_samples = self._deesser.process(out_samples, out_rate)
             out_samples = self._gate.apply(
                 out_samples, level_db, threshold_db, out_rate)
             pcm_out = (np.clip(out_samples, -1.0, 1.0)
@@ -542,6 +629,7 @@ class RVCPackageEngine:
                 "engine_status": self.status(),
                 "input_rms_db": round(float(level_db), 2),
                 "gate_gain": round(float(self._gate.gain), 3),
+                "deesser_gain": round(float(self._deesser.last_gain), 3),
                 "extensions_seen": sorted(
                     (config.get("extensions") or {}).keys()),
             }
@@ -612,6 +700,8 @@ class RVCPackageEngine:
             self._sola_key = sola_key
             self._sola_buffer = None
             self._buffer_16k = np.zeros(0, dtype=np.float32)
+            if getattr(self, '_deesser', None) is not None:
+                self._deesser.reset()
         future_frames = cf_frames + search_frames
         total = (context_frames + block_frames + future_frames) * 160
         combined = np.concatenate([self._buffer_16k, samples16])

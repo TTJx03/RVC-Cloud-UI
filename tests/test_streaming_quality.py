@@ -214,7 +214,7 @@ if __name__ == "__main__":
 
 from client.app import decay_tail_pcm, fade_in_pcm, hostapi_rank, sort_devices
 from client.config import DEFAULT_PARAMS as _DP
-from server.rvc_engine_adapter import NoiseGate, input_rms_db
+from server.rvc_engine_adapter import DeEsser, NoiseGate, input_rms_db
 
 
 class TestNoiseGate(unittest.TestCase):
@@ -265,6 +265,47 @@ class TestNoiseGate(unittest.TestCase):
 
     def test_default_threshold_is_minus_40(self):
         self.assertEqual(_DP["response_threshold"], -40.0)
+
+
+class TestDeEsser(unittest.TestCase):
+    """Sibilant HF bursts tamed, normal speech untouched (2026-12-16)."""
+
+    SR24 = 24000
+
+    def _hf_energy(self, x):
+        spectrum = np.fft.rfft(x * np.hanning(len(x)))
+        freqs = np.fft.rfftfreq(len(x), 1 / self.SR24)
+        return float(np.sum(np.abs(spectrum[freqs > 6000]) ** 2))
+
+    def test_sibilant_burst_hf_reduced(self):
+        t = np.arange(self.SR24 // 2) / self.SR24
+        x = 0.5 * np.sin(2 * np.pi * 200 * t)
+        x[self.SR24 // 4:] += 0.5 * np.sin(
+            2 * np.pi * 8000 * t[self.SR24 // 4:])
+        out = DeEsser().process(x.astype(np.float32), self.SR24)
+        seg = slice(self.SR24 // 4 + 2400, None)  # settled burst
+        self.assertLess(self._hf_energy(out[seg]),
+                        0.7 * self._hf_energy(x[seg]))
+
+    def test_pure_low_tone_unchanged(self):
+        t = np.arange(self.SR24 // 2) / self.SR24
+        x = (0.5 * np.sin(2 * np.pi * 200 * t)).astype(np.float32)
+        out = DeEsser().process(x, self.SR24)
+        rms = lambda a: float(np.sqrt(np.mean(np.square(a))))
+        self.assertAlmostEqual(rms(out) / rms(x), 1.0, delta=0.01)
+
+    def test_silence_stays_silence_and_blocks_carry_state(self):
+        deesser = DeEsser()
+        out = deesser.process(np.zeros(6240, dtype=np.float32), self.SR24)
+        self.assertTrue(np.all(out == 0.0))
+        t = np.arange(6240 * 3) / self.SR24
+        x = (0.5 * np.sin(2 * np.pi * 8000 * t)).astype(np.float32)
+        blocks = [deesser.process(x[i:i + 6240], self.SR24)
+                  for i in range(0, len(x), 6240)]
+        self.assertEqual([len(b) for b in blocks], [6240] * 3)
+        self.assertLess(deesser.last_gain, 0.6)  # burst engaged
+        deesser.reset()
+        self.assertEqual(deesser.last_gain, 1.0)
 
 
 class TestUnderrunConcealment(unittest.TestCase):
