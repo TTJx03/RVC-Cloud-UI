@@ -121,11 +121,34 @@ class TestCommandBuilders(unittest.TestCase):
         package = cloud.package_for_gpu_type("普通 Nvidia")
         cmd = cloud.build_download_command(
             self.INSTALL, package["url"], package["filename"])
+        # aria2c multi-connection first (single curl was the 7+ min
+        # bottleneck on the ~10 GB EA zip), curl/wget resume fallback.
+        self.assertLess(cmd.index("command -v aria2c"),
+                        cmd.index("command -v curl"))
+        self.assertIn("aria2c -x 8 -s 8 -k 10M -c", cmd)
+        self.assertIn("--file-allocation=none", cmd)
         self.assertIn("curl -L --fail", cmd)
         self.assertIn("-C -", cmd)          # curl resume
         self.assertIn("wget -c", cmd)       # wget resume fallback
         self.assertIn(package["url"], cmd)
         self.assertIn(f"{self.INSTALL}/packages/{package['filename']}", cmd)
+        # No apt install attempt for aria2c (slow/risky on rented box).
+        self.assertNotIn("apt", cmd)
+
+    def test_download_curl_fallback_only_without_aria2_control(self):
+        # A segmented aria2 partial may contain holes; curl appending
+        # to it would corrupt the archive, so the curl fallback is
+        # guarded on the .aria2 control file being absent.
+        cmd = cloud.build_download_command(
+            self.INSTALL, "https://example.com/a.zip", "a.zip")
+        self.assertIn("[ ! -f /root/autodl-tmp/rvc-cloud/packages/"
+                      "a.zip.aria2 ]", cmd)
+        self.assertIn("exit $rc", cmd)
+
+    def test_format_elapsed(self):
+        self.assertEqual(cloud.format_elapsed(5), "5秒")
+        self.assertEqual(cloud.format_elapsed(425), "7分05秒")
+        self.assertEqual(cloud.format_elapsed(3725), "1小时02分05秒")
 
     def test_download_command_rejects_bad_filename(self):
         with self.assertRaises(cloud.CloudError):

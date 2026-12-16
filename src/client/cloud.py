@@ -1062,14 +1062,59 @@ def build_import_check_command(install_dir: str) -> str:
     )
 
 
+def format_elapsed(seconds: float) -> str:
+    """Human elapsed time for deploy phase logs (e.g. ``7分05秒``)."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}秒"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}分{secs:02d}秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}小时{minutes:02d}分{secs:02d}秒"
+
+
+class _PhaseTimer:
+    """Log how long one deploy phase took (download/extract/deps).
+
+    The progress panel already shows total elapsed; per-phase lines
+    show where the minutes actually went.  Logs on exit even when
+    the phase raised, so a failed download still reports its cost.
+    """
+
+    def __init__(self, log: Callable[[str], None], label: str):
+        self._log = log
+        self._label = label
+        self._started = 0.0
+
+    def __enter__(self) -> "_PhaseTimer":
+        self._started = time.monotonic()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self._log(f"{self._label}阶段结束, 用时 "
+                  f"{format_elapsed(time.monotonic() - self._started)}")
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Remote command builders (pure, unit-tested for quoting/guards)
 # ---------------------------------------------------------------------------
 def build_download_command(install_dir: str, url: str, filename: str) -> str:
     """Resume-capable download of the ModelScope package ON THE SERVER.
 
-    Prefers ``curl -C -`` (resume), falls back to ``wget -c``.  The
-    archive lands in ``<install_dir>/packages/<filename>``.
+    The EA zip is ~10 GB and a single curl connection was the deploy
+    bottleneck (7+ minutes, 2026-12-16), so prefer ``aria2c`` with
+    8 connections when the image happens to ship it (no apt install:
+    slow and risky on a rented box).  ``aria2c -c`` also resumes a
+    sequentially-downloaded prefix left by curl/wget.  If aria2c
+    fails *before* creating its ``.aria2`` control file, fall back
+    to ``curl -C -``; if the control file exists the partial file
+    may contain holes from segmented download, so curl must NOT
+    append to it — the exit code propagates and the caller keeps
+    the progress for the next deploy click.  Without aria2c:
+    ``curl -C -`` (default meter shows speed/ETA), then ``wget -c``.
+    The archive lands in ``<install_dir>/packages/<filename>``.
     """
     install_dir = _validate_install_dir(install_dir)
     if "/" in filename or filename in ("", ".", ".."):
@@ -1078,14 +1123,28 @@ def build_download_command(install_dir: str, url: str, filename: str) -> str:
     archive = f"{packages_dir}/{filename}"
     q_dir, q_archive, q_url = (shlex.quote(packages_dir),
                                shlex.quote(archive), shlex.quote(url))
+    q_control = shlex.quote(archive + ".aria2")
+    curl_cmd = (f"curl -L --fail --retry 5 --retry-delay 5 -C - "
+                f"-o {q_archive} {q_url}")
+    aria2_cmd = (
+        f"aria2c -x 8 -s 8 -k 10M -c -m 5 --retry-wait=5 "
+        f"--connect-timeout=30 --timeout=60 --file-allocation=none "
+        f"--auto-file-renaming=false --allow-overwrite=true "
+        f"--summary-interval=5 -d {q_dir} "
+        f"-o {shlex.quote(filename)} {q_url}")
     return (
         f"mkdir -p {q_dir} && cd {q_dir} && "
-        f"if command -v curl >/dev/null 2>&1; then "
-        f"curl -L --fail --retry 5 --retry-delay 5 -C - "
-        f"--progress-bar -o {q_archive} {q_url}; "
+        f"if command -v aria2c >/dev/null 2>&1; then "
+        f"{aria2_cmd}; rc=$?; "
+        f"if [ $rc -ne 0 ] && [ ! -f {q_control} ] && "
+        f"command -v curl >/dev/null 2>&1; then "
+        f"echo 'aria2c 下载失败, 改用 curl 断点续传…'; {curl_cmd}; "
+        f"else exit $rc; fi; "
+        f"elif command -v curl >/dev/null 2>&1; then {curl_cmd}; "
         f"elif command -v wget >/dev/null 2>&1; then "
         f"wget -c --tries=5 -O {q_archive} {q_url}; "
-        f"else echo '服务器上没有 curl/wget, 无法下载魔塔包' >&2; exit 127; fi"
+        f"else echo '服务器上没有 aria2c/curl/wget, 无法下载魔塔包' "
+        f">&2; exit 127; fi"
     )
 
 
@@ -1103,10 +1162,16 @@ def build_extract_command(install_dir: str, archive: str,
                           extract_dir: str) -> str:
     """Extract a .zip or .7z RVC package on the server.
 
-    .zip (current EA packages): python3 zipfile first (always present
-    with the recommended image, no extra install), ``unzip`` fallback.
-    The zipfile script skips the bundled Windows runtime/TEMP and
-    refuses members that would escape the extract dir (zip-slip).
+    .zip (current EA packages): ``unzip`` first (C-speed; python
+    zipfile extraction of ~6 GB was a visible deploy cost), but only
+    after a python3 zipfile *validation* pass over the central
+    directory refuses zip-slip members and symlink members (unzip
+    would recreate symlinks, and a later member could then write
+    through one out of the extract dir; zipfile.extractall never
+    creates symlinks).  Without unzip, python3 zipfile extracts
+    with a 1 MiB copy buffer.  Both paths skip the bundled Windows
+    runtime/TEMP/__pycache__.  unzip exit 1 (warnings, e.g. stripped
+    path specs) is tolerated — the caller verifies the RVC root.
     .7z (legacy packages): existing ``7z``/``7zz`` -> existing
     ``py7zr`` -> pip-install ``py7zr`` -> ``apt-get install
     p7zip-full`` as a last resort.  All paths are shell-quoted.
@@ -1118,30 +1183,50 @@ def build_extract_command(install_dir: str, archive: str,
     q_archive, q_extract = shlex.quote(archive), shlex.quote(extract_dir)
     lowered = archive.lower()
     if lowered.endswith(".zip"):
-        zip_extract = (
-            "python3 -c 'import os,sys,zipfile; "
-            "dest=os.path.abspath(sys.argv[2]); "
-            "z=zipfile.ZipFile(sys.argv[1]); "
-            "names=[n for n in z.namelist() "
-            "if \"/runtime/\" not in n and \"/TEMP/\" not in n "
-            "and \"__pycache__\" not in n "
-            "and not n.startswith(\"runtime/\") "
-            "and not n.startswith(\"TEMP/\")]; "
-            "[(_ for _ in ()).throw(ValueError(\"zip-slip: \" + n)) "
-            "for n in names "
-            "if os.path.commonpath([dest, os.path.abspath("
-            "os.path.join(dest, n))]) != dest]; "
-            "z.extractall(dest, members=names)' "
-            f"{q_archive} {q_extract}"
+        # Shared member filter + safety checks, run remotely.  The
+        # validate-only mode is the guard in front of unzip; the
+        # extract mode is the no-unzip fallback.
+        zip_script = (
+            "import os,shutil,stat,sys,zipfile\n"
+            "archive,dest,mode=sys.argv[1],os.path.abspath(sys.argv[2]),sys.argv[3]\n"
+            "z=zipfile.ZipFile(archive)\n"
+            "names=[]\n"
+            "for info in z.infolist():\n"
+            "    n=info.filename\n"
+            "    if ('/runtime/' in n or '/TEMP/' in n"
+            " or '__pycache__' in n"
+            " or n.startswith('runtime/') or n.startswith('TEMP/')):\n"
+            "        continue\n"
+            "    if os.path.commonpath([dest,os.path.abspath("
+            "os.path.join(dest,n))])!=dest:\n"
+            "        raise ValueError('zip-slip: '+n)\n"
+            "    if stat.S_ISLNK(info.external_attr>>16):\n"
+            "        raise ValueError('zip symlink member: '+n)\n"
+            "    names.append(n)\n"
+            "if mode=='extract':\n"
+            "    for n in names:\n"
+            "        target=os.path.join(dest,n)\n"
+            "        if n.endswith('/'):\n"
+            "            os.makedirs(target,exist_ok=True); continue\n"
+            "        os.makedirs(os.path.dirname(target),exist_ok=True)\n"
+            "        with z.open(n) as src, open(target,'wb') as dst:\n"
+            "            shutil.copyfileobj(src,dst,1024*1024)\n"
         )
+        q_script = shlex.quote(zip_script)
+        validate = (f"python3 -c {q_script} {q_archive} {q_extract} validate")
+        extract_py = (f"python3 -c {q_script} {q_archive} {q_extract} extract")
         return (
             f"mkdir -p {q_extract} && "
+            f"if command -v unzip >/dev/null 2>&1; then "
             f"if python3 -c 'import zipfile' >/dev/null 2>&1; then "
-            f"{zip_extract}; "
-            f"elif command -v unzip >/dev/null 2>&1; then "
+            f"{validate} || exit 3; fi; "
             f"unzip -o -q {q_archive} -d {q_extract} "
-            f"-x '*/runtime/*' '*/TEMP/*' 'runtime/*' 'TEMP/*'; "
-            f"else echo '无法解压 .zip: 无 python3 zipfile/unzip' >&2; "
+            f"-x '*/runtime/*' '*/TEMP/*' '*/__pycache__/*' "
+            f"'runtime/*' 'TEMP/*' '__pycache__/*'; "
+            f"rc=$?; [ $rc -le 1 ]; "
+            f"elif python3 -c 'import zipfile' >/dev/null 2>&1; then "
+            f"{extract_py}; "
+            f"else echo '无法解压 .zip: 无 unzip/python3 zipfile' >&2; "
             f"exit 127; fi"
         )
     if not lowered.endswith(".7z"):
@@ -1256,12 +1341,25 @@ def _download_and_extract_package(
 
     for attempt in (1, 2):
         log(f"在服务器上下载魔塔包 {filename} (断点续传, 包较大请耐心等待)…")
-        code, tail = _run_streaming(
-            client,
-            build_download_command(install_dir, package["url"], filename),
-            "下载魔塔包", log, timeout=7200,
-        )
+        with _PhaseTimer(log, "下载"):
+            code, tail = _run_streaming(
+                client,
+                build_download_command(install_dir, package["url"], filename),
+                "下载魔塔包", log, timeout=7200,
+            )
         if code != 0:
+            # aria2 segmented partial: the file may contain holes, so
+            # neither extraction nor curl-append is safe.  Keep the
+            # progress; the next deploy click resumes via the .aria2
+            # control file instead of deleting gigabytes.
+            _c, ctrl_out, _e = _run(
+                client,
+                f"test -f {shlex.quote(archive + '.aria2')} && echo yes",
+                timeout=30)
+            if ctrl_out.strip() == "yes":
+                raise CloudError(
+                    f"下载魔塔包中断 (退出码 {code}), 已下载进度已保留, "
+                    f"重新点「一键部署」即可断点续传。\n{tail[-1000:]}")
             # curl -C - on an already-complete file fails with a range
             # error; if the archive exists, let extraction judge it.
             _c, size_out, _e = _run(
@@ -1271,10 +1369,11 @@ def _download_and_extract_package(
                 raise CloudError(f"下载魔塔包失败 (退出码 {code}):\n{tail[-1500:]}")
             log("下载命令返回非零但压缩包已存在, 尝试直接解压…")
         log(f"解压 {filename} -> {extract_dir} …")
-        code, tail = _run_streaming(
-            client, build_extract_command(install_dir, archive, extract_dir),
-            "解压魔塔包", log, timeout=3600,
-        )
+        with _PhaseTimer(log, "解压"):
+            code, tail = _run_streaming(
+                client, build_extract_command(install_dir, archive, extract_dir),
+                "解压魔塔包", log, timeout=3600,
+            )
         root = _remote_find_rvc_root(client, extract_dir) if code == 0 else None
         if root:
             log(f"已定位 RVC 根目录: {root}")
@@ -1282,7 +1381,8 @@ def _download_and_extract_package(
         if attempt == 1:
             log("解压后未找到 RVC 根目录 (压缩包可能不完整), "
                 "删除后重新下载一次…")
-            _run(client, f"rm -f {shlex.quote(archive)}", timeout=60)
+            _run(client, f"rm -f {shlex.quote(archive)} "
+                         f"{shlex.quote(archive + '.aria2')}", timeout=60)
             continue
         raise CloudError(
             "解压完成但未找到 RVC 根目录 (缺少 infer+configs 或 "
@@ -1567,14 +1667,15 @@ def deploy_and_start(
         log("已生成新的服务令牌 (token.txt, 权限 600; 令牌不写入日志)")
 
         log("安装服务端依赖 (venv + numpy, 首次可能需要几分钟)…")
-        _run_checked(
-            client,
-            f"cd {q} && INSTALL_DIR={q} PORT={int(server_port)} "
-            "bash src/server/deploy.sh install",
-            "安装依赖", timeout=900,
-        )
-        deps_ok, deps_status = _install_package_dependencies(
-            client, install_dir, rvc_root, log)
+        with _PhaseTimer(log, "依赖安装"):
+            _run_checked(
+                client,
+                f"cd {q} && INSTALL_DIR={q} PORT={int(server_port)} "
+                "bash src/server/deploy.sh install",
+                "安装依赖", timeout=900,
+            )
+            deps_ok, deps_status = _install_package_dependencies(
+                client, install_dir, rvc_root, log)
         log(f"依赖状态: {deps_status}")
         if not deps_ok:
             # Service still starts (so 环境修复 can fix it in place),
@@ -1677,14 +1778,15 @@ def repair_environment(
                 log(f"重新定位 RVC 根目录: {rvc_root}")
         log("清理旧 venv 并重新安装依赖 (保留已下载的 RVC 包)…")
         _run_checked(client, f"rm -rf {q}/.venv && mkdir -p {q}/models", "清理环境")
-        out = _run_checked(
-            client,
-            f"cd {q} && INSTALL_DIR={q} bash src/server/deploy.sh install",
-            "重装依赖", timeout=900,
-        )
-        log(out.strip())
-        deps_ok, deps_status = _install_package_dependencies(
-            client, install_dir, rvc_root, log)
+        with _PhaseTimer(log, "依赖安装"):
+            out = _run_checked(
+                client,
+                f"cd {q} && INSTALL_DIR={q} bash src/server/deploy.sh install",
+                "重装依赖", timeout=900,
+            )
+            log(out.strip())
+            deps_ok, deps_status = _install_package_dependencies(
+                client, install_dir, rvc_root, log)
         log(f"依赖状态: {deps_status}")
         restart_out = _restart(client, install_dir)
         if not deps_ok:

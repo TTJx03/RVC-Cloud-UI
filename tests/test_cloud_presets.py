@@ -269,13 +269,20 @@ class TestRootDetectionEA(unittest.TestCase):
 class TestExtractChoice(unittest.TestCase):
     INSTALL = "/workspace/rvc-cloud"
 
-    def test_zip_uses_zipfile_then_unzip(self):
+    def test_zip_uses_unzip_after_zipfile_validation(self):
         archive = f"{self.INSTALL}/packages/RVC20260718NvidiaEA.zip"
         extract = f"{self.INSTALL}/rvc-package/RVC20260718NvidiaEA"
         cmd = cloud.build_extract_command(self.INSTALL, archive, extract)
-        self.assertIn("zipfile", cmd)
-        self.assertLess(cmd.index("zipfile"), cmd.index("command -v unzip"))
+        # unzip (C-speed) preferred, guarded by a zipfile validation
+        # pass (zip-slip + symlink members) before it runs; python
+        # extraction remains the no-unzip fallback.
+        self.assertLess(cmd.index("command -v unzip"),
+                        cmd.index("unzip -o -q"))
+        self.assertLess(cmd.index("validate"), cmd.index("unzip -o -q"))
         self.assertIn("zip-slip", cmd)
+        self.assertIn("zip symlink member", cmd)
+        self.assertIn("extract", cmd)
+        self.assertIn("[ $rc -le 1 ]", cmd)  # unzip warnings tolerated
         self.assertNotIn("py7zr", cmd)
 
     def test_7z_keeps_legacy_chain(self):
