@@ -182,6 +182,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         self.upload: Optional[_Upload] = None
         self.audio_frames = 0
         self.last_inference_ms = 0.0
+        self.last_output_sample_rate = DEFAULT_SAMPLE_RATE
         self.peer = f"{self.client_address[0]}:{self.client_address[1]}"
 
     # -- helpers -----------------------------------------------------------
@@ -219,6 +220,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
 
     def send_stats(self, extra: Optional[dict] = None) -> None:
         meta = {
+            "sample_rate": self.last_output_sample_rate,
             "inference_ms": self.last_inference_ms,
             "audio_frames": self.audio_frames,
             "current_model": self.current_model,
@@ -301,6 +303,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
                 "capabilities": [
                     "config", "models", "upload", "model_delete",
                     "audio_stream", "ping", "extensions",
+                    "output_sample_rate",
                 ],
             },
         )
@@ -479,11 +482,19 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             return True
         self.audio_frames += 1
         self.last_inference_ms = float(stats.get("inference_ms", 0.0))
+        # Actual downlink rate (config output_sample_rate if the
+        # client requested one, else the input rate for old clients).
+        try:
+            out_rate = int(stats.get("sample_rate") or sample_rate)
+        except (TypeError, ValueError):
+            out_rate = sample_rate
+        self.last_output_sample_rate = out_rate
         self.send(
             proto.AUDIO_OUT,
             {
                 "seq": meta.get("seq"),
-                "sample_rate": sample_rate,
+                "sample_rate": out_rate,
+                "input_sample_rate": sample_rate,
                 "channels": 1,
                 "inference_ms": self.last_inference_ms,
                 "server_ts": time.time(),

@@ -49,7 +49,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from client import cloud as cloud_mod
     from client.config import (
-        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES, apply_preset,
+        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES,
+        WIRE_INPUT_SAMPLE_RATE, WIRE_OUTPUT_SAMPLE_RATE, apply_preset,
         build_server_config, clamp_params, default_config_path,
         load_config, normalize_gpu_type, preset_for_latency, save_config,
     )
@@ -58,7 +59,8 @@ if __package__ in (None, ""):
 else:
     from . import cloud as cloud_mod
     from .config import (
-        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES, apply_preset,
+        F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES,
+        WIRE_INPUT_SAMPLE_RATE, WIRE_OUTPUT_SAMPLE_RATE, apply_preset,
         build_server_config, clamp_params, default_config_path,
         load_config, normalize_gpu_type, preset_for_latency, save_config,
     )
@@ -91,7 +93,13 @@ MUTED = "#b8a9c9"
 PINK = "#ff5c9e"
 PINK_DARK = "#d63d7e"
 BORDER = "#3d2f52"
-SAMPLE_RATE = 48000
+SAMPLE_RATE = 48000  # device-rate fallback only; wire rates below
+# Mic audio crosses the SSH tunnel at 16 kHz (HuBERT input rate) and
+# converted audio returns at 24 kHz: 32+48 KB/s instead of 96+96,
+# easing paramiko encryption/GIL contention that spiked RTT to
+# 650-2236 ms under game load (2026-12-16).  See config.py.
+WIRE_IN_RATE = WIRE_INPUT_SAMPLE_RATE
+WIRE_OUT_RATE = WIRE_OUTPUT_SAMPLE_RATE
 
 
 
@@ -239,6 +247,20 @@ def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
             np.arange(len(samples)), samples,
         )
     return (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def audio_out_rate(meta: dict, fallback: int = SAMPLE_RATE) -> int:
+    """Sample rate of an AUDIO_OUT payload from its meta.
+
+    New servers return 24 kHz and say so in ``sample_rate``; old
+    servers return at the input rate and also report it.  Missing /
+    garbage values fall back to 48 kHz (pre-wire-reduction behavior).
+    """
+    try:
+        rate = int((meta or {}).get("sample_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0
+    return rate if 8000 <= rate <= 192000 else fallback
 
 
 # Playback jitter-buffer targets.  The old 2 s cap let latency balloon
@@ -1842,10 +1864,10 @@ class RVCLinkApp(tk.Tk):
                 raw_pcm, in_rate = self._send_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            pcm = resample_int16(raw_pcm, in_rate, SAMPLE_RATE)
+            pcm = resample_int16(raw_pcm, in_rate, WIRE_IN_RATE)
             self._audio_seq += 1
             try:
-                self.client.send_audio(pcm, self._audio_seq, SAMPLE_RATE)
+                self.client.send_audio(pcm, self._audio_seq, WIRE_IN_RATE)
                 self._last_mic_send_at = time.monotonic()
             except Exception:
                 break
@@ -1862,7 +1884,7 @@ class RVCLinkApp(tk.Tk):
         if np is not None and volume != 1.0 and pcm:
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
             pcm = (np.clip(samples * volume, -32768, 32767)).astype("<i2").tobytes()
-        pcm = resample_int16(pcm, SAMPLE_RATE, self._out_rate)
+        pcm = resample_int16(pcm, audio_out_rate(meta), self._out_rate)
         if self._out_rate > 0:
             # Arrival burst size drives the trim ceiling headroom.
             self._jitter.set_block_ms(

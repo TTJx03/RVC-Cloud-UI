@@ -27,6 +27,9 @@ arguments and must provide::
 
     process_audio(pcm: bytes, config: dict, sample_rate: int)
         -> bytes | (bytes, dict)     # int16 mono PCM in, int16 mono out
+    # ``config["output_sample_rate"]`` (optional) requests the
+    # downlink rate; report the actual rate as stats["sample_rate"].
+    # Absent key = return at the input rate (old-client behavior).
 
 and may optionally provide::
 
@@ -67,6 +70,42 @@ log = logging.getLogger("rvc_server.engine")
 ENGINE_ENV_VAR = "RVC_ENGINE_MODULE"
 
 
+def resolve_output_rate(config: dict, input_rate: int) -> int:
+    """Downlink sample rate requested via CONFIG ``output_sample_rate``.
+
+    Backward compatible: old clients omit the key and get audio back
+    at the input rate, exactly as before.  New clients request
+    24000 (half the tunnel bytes of 48 kHz; 12 kHz Nyquist).
+    Garbage / out-of-range values fall back to the input rate.
+    """
+    try:
+        rate = int((config or {}).get("output_sample_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0
+    if 8000 <= rate <= 48000:
+        return rate
+    return int(input_rate) if input_rate else 48000
+
+
+def resample_float(samples: np.ndarray, src_sr: int,
+                   dst_sr: int) -> np.ndarray:
+    """Resample mono float audio, preserving duration (soxr/linear)."""
+    if src_sr == dst_sr or samples.size == 0:
+        return samples.astype(np.float32, copy=False)
+    if soxr is not None:
+        try:
+            out = soxr.resample(
+                np.ascontiguousarray(samples, dtype=np.float32),
+                int(src_sr), int(dst_sr))
+            return np.asarray(out, dtype=np.float32).reshape(-1)
+        except Exception:  # noqa: BLE001 - never break the stream
+            log.exception("soxr resample failed; linear fallback")
+    n_out = max(1, int(round(samples.size * dst_sr / src_sr)))
+    x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
 def _f(config: dict, key: str, default: float) -> float:
     try:
         return float(config.get(key, default))
@@ -97,8 +136,10 @@ class PassthroughEngine:
         if len(pcm) % 2:
             pcm = pcm[:-1]
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        out_rate = resolve_output_rate(config, sample_rate)
         if samples.size == 0:
-            return b"", {"inference_ms": 0.0, "engine": self.name}
+            return b"", {"inference_ms": 0.0, "engine": self.name,
+                         "sample_rate": out_rate}
 
         # 响应阈值: gate blocks quieter than the threshold (dBFS).
         threshold_db = _f(config, "response_threshold", -40.0)
@@ -120,8 +161,12 @@ class PassthroughEngine:
             if gain != 1.0:
                 out = np.tanh(out * gain)
 
+        # Duration-preserving rate conversion to the requested
+        # downlink rate (no-op for old clients: out == input rate).
+        out = resample_float(out, int(sample_rate), out_rate)
         pcm_out = (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         stats = {
+            "sample_rate": out_rate,
             "inference_ms": round((time.perf_counter() - started) * 1000.0, 3),
             "engine": self.name,
             "input_rms_db": round(float(rms_db), 2),

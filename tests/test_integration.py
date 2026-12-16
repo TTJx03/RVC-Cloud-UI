@@ -102,14 +102,18 @@ class TestServerIntegration(unittest.TestCase):
             missing = client.set_model("no-such-model")
             self.assertFalse(missing["ok"])
 
-            # AUDIO passthrough: loud sine in, same-length audio out.
+            # AUDIO passthrough: 0.1 s at 48 kHz in, 0.1 s at the
+            # requested 24 kHz wire rate out (config above carries
+            # output_sample_rate=24000 via build_server_config).
             t = np.arange(4800) / 48000.0
             sine = (0.5 * np.sin(2 * np.pi * 220 * t) * 32767).astype("<i2")
             client.send_audio(sine.tobytes(), seq=42, sample_rate=48000)
             self.assertTrue(audio_event.wait(timeout=5), "no AUDIO_OUT")
             meta, pcm = audio_out[0]
             self.assertEqual(meta["seq"], 42)
-            self.assertEqual(len(pcm), len(sine.tobytes()))
+            self.assertEqual(meta["sample_rate"], 24000)
+            self.assertEqual(meta["input_sample_rate"], 48000)
+            self.assertEqual(len(pcm), 2400 * 2)
             out = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
             self.assertGreater(float(np.sqrt(np.mean(out ** 2))), 1000.0)
             self.assertIn("inference_ms", meta)

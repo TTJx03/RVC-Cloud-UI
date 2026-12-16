@@ -341,3 +341,14 @@ MODEL_DELETE）。测试不联网、不连 SSH、不下载魔塔包。
 SSH 隧道低延迟调优：本地转发 socket 与 SSH 传输 socket 都设
 TCP_NODELAY（小音频帧不等 Nagle 批量发送），转发 channel 的
 SSH 流控窗口放大到 4 MB，传输层 15 秒 keepalive 防静默停滞。
+
+传输采样率降载：麦克风音频以 **16 kHz** 上行（HuBERT 本来就吃
+16 kHz，服务端不再需要 48->16 kHz 重采样），转换后音频以
+**24 kHz** 下行（客户端 CONFIG 带 `output_sample_rate=24000`，
+AUDIO_OUT 的 `sample_rate` 字段标明实际速率，客户端本地重采样到
+输出设备速率）。隧道流量从 96+96 KB/s 降到 32+48 KB/s，缓解
+paramiko 加密/GIL 在游戏/浏览器抢 CPU 时的往返尖峰（实测曾
+650~2236 ms 抽空缓冲，云端推理仍约 21 ms）。代价：24 kHz 的
+奈奎斯特频率 12 kHz，女声 12 kHz 以上极高频会被截掉，语音
+清晰度基本不受影响。旧客户端不带 `output_sample_rate` 时服务端
+按原行为以输入速率返回，向后兼容；采样长度等参数的秒数语义不变。

@@ -51,9 +51,9 @@ except ImportError:  # pragma: no cover - depends on cloud image
     soxr = None  # type: ignore[assignment]
 
 try:
-    from server.engine import PassthroughEngine
+    from server.engine import PassthroughEngine, resolve_output_rate
 except ImportError:  # running inside the server package directory
-    from engine import PassthroughEngine  # type: ignore[no-redef]
+    from engine import PassthroughEngine, resolve_output_rate  # type: ignore[no-redef]
 
 log = logging.getLogger("rvc_server.rvc_adapter")
 
@@ -437,8 +437,8 @@ class RVCPackageEngine:
             # on first audio in live testing) so the first real chunk
             # is fast; failure here is reported, not fatal.
             try:
-                dummy = np.zeros(48000 // 4, dtype="<i2").tobytes()
-                out = self._infer_chunk(dummy, {}, 48000)
+                dummy = np.zeros(16000 // 4, dtype="<i2").tobytes()
+                out = self._infer_chunk(dummy, {}, 16000, 16000)
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
                 self._sola_buffer = None
                 self._sola_key = None
@@ -515,9 +515,11 @@ class RVCPackageEngine:
             stats["engine"] = self.name
             stats["engine_status"] = self.status()
             return out, stats
+        out_rate = resolve_output_rate(config, sample_rate)
         started = time.perf_counter()
         try:
-            out_samples = self._infer_chunk(pcm, config, sample_rate)
+            out_samples = self._infer_chunk(
+                pcm, config, sample_rate, out_rate)
             if out_samples.size == 0 or not np.all(np.isfinite(out_samples)):
                 raise RuntimeError("RVC 推理返回空/非有限音频")
             self._inference_verified = True
@@ -529,10 +531,11 @@ class RVCPackageEngine:
             except (TypeError, ValueError):
                 threshold_db = -40.0
             out_samples = self._gate.apply(
-                out_samples, level_db, threshold_db, int(sample_rate))
+                out_samples, level_db, threshold_db, out_rate)
             pcm_out = (np.clip(out_samples, -1.0, 1.0)
                        * 32767.0).astype("<i2").tobytes()
             return pcm_out, {
+                "sample_rate": out_rate,
                 "inference_ms": round(
                     (time.perf_counter() - started) * 1000.0, 3),
                 "engine": self.name,
@@ -553,7 +556,7 @@ class RVCPackageEngine:
             return out, stats
 
     def _infer_chunk(self, pcm: bytes, config: dict,
-                     sample_rate: int) -> np.ndarray:
+                     sample_rate: int, out_rate: int) -> np.ndarray:
         """One streaming block through infer.rtrvc.RVC.infer.
 
         Framing mirrors the package's realtime_gui: the 16 kHz input
@@ -592,15 +595,19 @@ class RVCPackageEngine:
         elif samples16.size < block_16k:
             samples16 = np.pad(samples16,
                                (0, block_16k - samples16.size))
+        # Emitted block length at the downlink rate; block duration
+        # in seconds is unchanged (sample_length semantics).
+        block_len_out = max(
+            1, int(round(samples.size * out_rate / int(sample_rate))))
         cf, search, cf_frames, search_frames = sola_params(
-            config, int(sample_rate), samples.size)
+            config, out_rate, block_len_out)
         extra_sec = float(config.get("extra_inference_time", 0.25) or 0)
         context_frames = int(round(extra_sec * 100))
         context_frames = max(0, min(context_frames, 200))
         # SOLA/rolling state is only valid for one framing; reset on
         # change (model switches reset in set_model).
         sola_key = (cf, search, context_frames, int(sample_rate),
-                    samples.size)
+                    samples.size, out_rate, block_len_out)
         if sola_key != self._sola_key:
             self._sola_key = sola_key
             self._sola_buffer = None
@@ -643,16 +650,16 @@ class RVCPackageEngine:
             out = result.detach().float().cpu().numpy().reshape(-1)
         else:
             out = np.asarray(result, dtype=np.float32).reshape(-1)
-        tgt_sr = int(getattr(pipeline, "tgt_sr", sample_rate))
-        out = _resample(out, tgt_sr, int(sample_rate))
+        tgt_sr = int(getattr(pipeline, "tgt_sr", out_rate))
+        out = _resample(out, tgt_sr, out_rate)
         # Trim the extended output, then SOLA down to one block.
         # (Short output degrades inside sola_crossfade; padding here
         # would inject silence into the emitted block.)
-        extended_len = samples.size + cf + search
+        extended_len = block_len_out + cf + search
         if out.size > extended_len:
             out = out[:extended_len]
         out, self._sola_buffer = sola_crossfade(
-            self._sola_buffer, out, samples.size, cf, search)
+            self._sola_buffer, out, block_len_out, cf, search)
         loudness = float(config.get("loudness_factor", 1.0) or 1.0)
         return (out * loudness).astype(np.float32)
 

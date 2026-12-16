@@ -636,3 +636,125 @@ class TestJitterStepUp(unittest.TestCase):
         # Clean minute steps back down as before.
         jitter.poll(62.0)
         self.assertEqual(jitter.target_ms, 400)
+
+
+class TestWireSampleRates(unittest.TestCase):
+    """16 kHz up / 24 kHz down wire rates (tunnel-jitter hardening).
+
+    RTT spiked to 650-2236 ms through the paramiko SSH tunnel while
+    inference stayed ~21 ms; halving-plus the audio bytes each way
+    (96+96 -> 32+48 KB/s) eases encryption/GIL contention.  Old
+    clients (no output_sample_rate in CONFIG) must keep getting
+    audio back at the input rate.
+    """
+
+    def test_config_requests_24k_downlink(self):
+        from client.config import (
+            WIRE_INPUT_SAMPLE_RATE, WIRE_OUTPUT_SAMPLE_RATE,
+            build_server_config)
+        self.assertEqual(WIRE_INPUT_SAMPLE_RATE, 16000)
+        self.assertEqual(WIRE_OUTPUT_SAMPLE_RATE, 24000)
+        config = build_server_config(dict(DEFAULT_PARAMS))
+        self.assertEqual(config["output_sample_rate"], 24000)
+        # Garbage override falls back to the wire default.
+        config = build_server_config(
+            dict(DEFAULT_PARAMS, output_sample_rate="x"))
+        self.assertEqual(config["output_sample_rate"], 24000)
+
+    def test_resolve_output_rate_compat(self):
+        from server.engine import resolve_output_rate
+        self.assertEqual(resolve_output_rate({}, 48000), 48000)
+        self.assertEqual(resolve_output_rate({}, 16000), 16000)
+        self.assertEqual(
+            resolve_output_rate({"output_sample_rate": 24000}, 16000),
+            24000)
+        self.assertEqual(
+            resolve_output_rate({"output_sample_rate": "x"}, 16000),
+            16000)
+        self.assertEqual(
+            resolve_output_rate({"output_sample_rate": 999999}, 16000),
+            16000)
+
+    def test_passthrough_16k_in_24k_out(self):
+        engine = PassthroughEngine()
+        pcm = (0.5 * np.sin(2 * np.pi * 220
+                            * np.arange(4160) / 16000.0)
+               * 32767).astype("<i2").tobytes()  # 0.26 s at 16 kHz
+        out, stats = engine.process_audio(
+            pcm, {"response_threshold": -60.0,
+                  "output_sample_rate": 24000}, 16000)
+        self.assertEqual(len(out) // 2, 6240)  # 0.26 s at 24 kHz
+        self.assertEqual(stats["sample_rate"], 24000)
+        # Old client: no key -> back at input rate, same length.
+        out, stats = engine.process_audio(
+            pcm, {"response_threshold": -60.0}, 16000)
+        self.assertEqual(len(out) // 2, 4160)
+        self.assertEqual(stats["sample_rate"], 16000)
+
+    def test_adapter_framing_16k_in_24k_out(self):
+        import sys as _sys
+        import types
+        from server.rvc_engine_adapter import RVCPackageEngine
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self.arr = arr
+
+            def to(self, _device):
+                return self
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.from_numpy = lambda arr: _FakeTensor(arr)
+        saved = _sys.modules.get("torch")
+        _sys.modules["torch"] = fake_torch
+        try:
+            engine = RVCPackageEngine.__new__(RVCPackageEngine)
+            engine._buffer_16k = np.zeros(0, dtype=np.float32)
+            engine._sola_buffer = None
+            engine._sola_key = None
+            engine.index_path = None
+
+            class _Pipeline:
+                tgt_sr = 40000
+                device = "cpu"
+                f0_up_key = 0
+                formant_shift = 0.0
+                index_rate = 0.0
+
+                def infer(self, _wav, _block, _skip, return_length,
+                          _method):
+                    # return_length is in 10 ms frames at tgt_sr.
+                    n = return_length * 400
+                    t = np.arange(n) / 40000.0
+                    return (0.5 * np.sin(2 * np.pi * 220 * t)
+                            ).astype(np.float32)
+
+            engine._pipeline = _Pipeline()
+            pcm = (0.5 * np.sin(2 * np.pi * 220
+                                * np.arange(4160) / 16000.0)
+                   * 32767).astype("<i2").tobytes()
+            config = {"crossfade": 0.05, "sola_search_window": 20,
+                      "extra_inference_time": 1.4, "loudness_factor": 1.0}
+            for _ in range(3):  # SOLA state across blocks
+                out = engine._infer_chunk(pcm, config, 16000, 24000)
+                self.assertEqual(out.size, 6240)  # 0.26 s at 24 kHz
+        finally:
+            if saved is None:
+                _sys.modules.pop("torch", None)
+            else:
+                _sys.modules["torch"] = saved
+
+    def test_client_audio_out_rate_and_resample(self):
+        from client.app import audio_out_rate, resample_int16
+        self.assertEqual(audio_out_rate({"sample_rate": 24000}), 24000)
+        self.assertEqual(audio_out_rate({"sample_rate": 48000}), 48000)
+        self.assertEqual(audio_out_rate({}), 48000)
+        self.assertEqual(audio_out_rate({"sample_rate": "x"}), 48000)
+        # 0.26 s at 24 kHz -> 0.26 s at 48 kHz device rate.
+        pcm24 = np.zeros(6240, dtype="<i2").tobytes()
+        self.assertEqual(len(resample_int16(pcm24, 24000, 48000)) // 2,
+                         12480)
+        # Mic 0.26 s at 48 kHz -> 16 kHz wire block.
+        pcm48 = np.zeros(12480, dtype="<i2").tobytes()
+        self.assertEqual(len(resample_int16(pcm48, 48000, 16000)) // 2,
+                         4160)

@@ -75,6 +75,17 @@ PARAM_DEFS: List[dict] = [
 
 PARAM_BY_KEY: Dict[str, dict] = {p["key"]: p for p in PARAM_DEFS}
 
+# Wire sample rates (2026-12-16 tunnel-jitter hardening): RTT spikes
+# to 650-2236 ms drained the playback buffer while inference stayed
+# ~21 ms.  48 kHz int16 mono is 96 KB/s each way through the paramiko
+# SSH tunnel (Python encryption under game/Chrome CPU contention).
+# HuBERT consumes 16 kHz anyway, so the mic is sent at 16 kHz
+# (32 KB/s); the server returns 24 kHz (48 KB/s, 12 kHz Nyquist --
+# acceptable high-frequency tradeoff for voice) and the client
+# resamples to the output device rate locally.
+WIRE_INPUT_SAMPLE_RATE = 16000
+WIRE_OUTPUT_SAMPLE_RATE = 24000
+
 F0_METHODS = ["pm", "rmvpe", "fcpe"]
 DEFAULT_F0_METHOD = "rmvpe"
 
@@ -171,6 +182,17 @@ def build_server_config(params: Dict[str, Any],
     this dict is where a future extension would put its settings.
     """
     config = clamp_params(params)
+    # Request reduced-rate downlink; old servers ignore unknown keys
+    # and keep returning audio at the input rate (client reads the
+    # AUDIO_OUT meta sample_rate either way).
+    try:
+        out_rate = int(params.get("output_sample_rate",
+                                  WIRE_OUTPUT_SAMPLE_RATE))
+    except (TypeError, ValueError):
+        out_rate = WIRE_OUTPUT_SAMPLE_RATE
+    config["output_sample_rate"] = (
+        out_rate if 8000 <= out_rate <= 48000
+        else WIRE_OUTPUT_SAMPLE_RATE)
     config["extensions"] = dict(extensions or {})
     return config
 
