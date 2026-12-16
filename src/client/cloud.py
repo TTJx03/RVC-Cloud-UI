@@ -670,7 +670,15 @@ def _upload_tree(sftp, local_dir: Path, remote_dir: str, log: Callable[[str], No
         rel = path.relative_to(local_dir).as_posix()
         remote = f"{remote_dir}/{rel}"
         _sftp_makedirs(sftp, remote.rsplit("/", 1)[0])
-        sftp.put(str(path), remote)
+        if path.suffix in (".sh", ".py"):
+            # Windows checkouts/builds may carry CRLF; bash rejects
+            # `set -o pipefail\r` (live failure 2026-12-16).  Upload
+            # text sources with LF endings always.
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+            with sftp.open(remote, "wb") as fh:
+                fh.write(data)
+        else:
+            sftp.put(str(path), remote)
         count += 1
         log(f"上传 {rel}")
     return count
