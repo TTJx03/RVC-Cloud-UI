@@ -85,14 +85,20 @@ def register_extension(name: str, settings: dict) -> None:
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
-BG = "#17121d"
-PANEL = "#211a2b"
-PANEL_ALT = "#2a2138"
-FG = "#f3eef7"
-MUTED = "#b8a9c9"
+BG = "#0f0f1a"
+PANEL = "#1e1e2f"
+PANEL_ALT = "#26263a"
+FG = "#f5f5fa"
+MUTED = "#9a9ab0"
 PINK = "#ff5c9e"
 PINK_DARK = "#d63d7e"
-BORDER = "#3d2f52"
+PINK_HOVER = "#ff7ab0"
+BORDER = "#33334d"
+AMBER = "#ffb84d"
+RED = "#ff5c5c"
+GREEN = "#4ade80"
+FONT = ("Microsoft YaHei UI", 10)
+FONT_BOLD = ("Microsoft YaHei UI", 10, "bold")
 SAMPLE_RATE = 48000  # device-rate fallback only; wire rates below
 # Mic audio crosses the SSH tunnel at 16 kHz (HuBERT input rate) and
 # converted audio returns at 24 kHz: 32+48 KB/s instead of 96+96,
@@ -840,6 +846,7 @@ class RVCLinkApp(tk.Tk):
         self.last_inference_ms: float | None = None
         self._passthrough_warned = False
         self._articulation_recording = False
+        self._latency_value_labels: dict = {}
 
         self._init_vars()
         self._init_styles()
@@ -958,7 +965,7 @@ class RVCLinkApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure(".", background=BG, foreground=FG, font=("TkDefaultFont", 10))
+        style.configure(".", background=BG, foreground=FG, font=FONT)
         style.configure("TFrame", background=BG)
         style.configure("Panel.TFrame", background=PANEL)
         style.configure("TLabel", background=BG, foreground=FG)
@@ -966,24 +973,32 @@ class RVCLinkApp(tk.Tk):
         style.configure("Muted.TLabel", background=BG, foreground=MUTED)
         style.configure("PanelMuted.TLabel", background=PANEL, foreground=MUTED)
         style.configure("Title.TLabel", background=BG, foreground=PINK,
-                        font=("TkDefaultFont", 16, "bold"))
+                        font=("Microsoft YaHei UI", 18, "bold"))
         style.configure("Section.TLabel", background=PANEL, foreground=PINK,
-                        font=("TkDefaultFont", 11, "bold"))
+                        font=("Microsoft YaHei UI", 11, "bold"))
         style.configure("TButton", background=PANEL_ALT, foreground=FG,
                         bordercolor=BORDER, padding=(10, 5))
-        style.map("TButton", background=[("active", BORDER)])
+        style.map("TButton", background=[("active", "#343450"), ("disabled", PANEL)],
+                  foreground=[("disabled", "#66667a")])
         style.configure("Accent.TButton", background=PINK, foreground="#ffffff",
-                        font=("TkDefaultFont", 11, "bold"), padding=(14, 8))
-        style.map("Accent.TButton", background=[("active", PINK_DARK)])
-        style.configure("Nav.TButton", background=PANEL, foreground=FG,
-                        padding=(12, 12), font=("TkDefaultFont", 12))
+                        font=("Microsoft YaHei UI", 11, "bold"), padding=(14, 8))
+        style.map("Accent.TButton", background=[("active", PINK_HOVER), ("pressed", PINK_DARK), ("disabled", "#5a3a4a")],
+                  foreground=[("disabled", "#9a8a94")])
+        style.configure("Nav.TButton", background=BG, foreground=MUTED, borderwidth=0,
+                        padding=(12, 12), font=("Microsoft YaHei UI", 12))
         style.configure("NavActive.TButton", background=PINK, foreground="#ffffff",
-                        padding=(12, 12), font=("TkDefaultFont", 12, "bold"))
+                        padding=(12, 12), font=("Microsoft YaHei UI", 12, "bold"))
         style.configure("TEntry", fieldbackground=PANEL_ALT, foreground=FG,
-                        insertcolor=FG, bordercolor=BORDER)
+                        insertcolor=PINK, bordercolor=BORDER, padding=(8, 5))
+        style.map("TEntry", bordercolor=[("focus", PINK)], lightcolor=[("focus", PINK)])
         style.configure("TCombobox", fieldbackground=PANEL_ALT, foreground=FG,
-                        arrowcolor=PINK)
-        style.configure("TCheckbutton", background=PANEL, foreground=FG)
+                        arrowcolor=PINK, bordercolor=BORDER, padding=(8, 5))
+        style.map("TCombobox", bordercolor=[("focus", PINK)],
+                  fieldbackground=[("readonly", PANEL_ALT)])
+        style.configure("TCheckbutton", background=PANEL, foreground=FG, font=FONT)
+        style.map("TCheckbutton", background=[("active", PANEL)])
+        style.configure("TRadiobutton", background=PANEL, foreground=FG, font=FONT)
+        style.map("TRadiobutton", background=[("active", PANEL)])
         style.configure("TNotebook", background=BG, bordercolor=BORDER)
         style.configure("TNotebook.Tab", background=PANEL, foreground=FG,
                         padding=(14, 6))
@@ -998,40 +1013,75 @@ class RVCLinkApp(tk.Tk):
 
     # --------------------------------------------------------------- layout
     def _build_layout(self) -> None:
-        nav = tk.Frame(self, bg=PANEL, width=150)
-        nav.pack(side="left", fill="y")
+        # Grid root: nav | main on row 0 (expands), status bar row 1
+        # fixed height.  Status text can never squeeze the main area
+        # (the old pack order let a long status line compress pages).
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=0, minsize=30)
+        self.grid_columnconfigure(0, weight=0, minsize=168)
+        self.grid_columnconfigure(1, weight=1)
+        nav = tk.Frame(self, bg="#141422", width=168)
+        nav.grid(row=0, column=0, sticky="nsew")
         nav.pack_propagate(False)
-        ttk.Label(nav, text="RVCLink", style="Title.TLabel").pack(pady=(18, 2))
-        ttk.Label(nav, text="云端实时变声", style="PanelMuted.TLabel").pack(pady=(0, 18))
+        ttk.Label(nav, text="RVC Cloud", style="Title.TLabel",
+                  background="#141422").pack(pady=(22, 2), padx=14, anchor="w")
+        ttk.Label(nav, text="云端实时变声", style="PanelMuted.TLabel",
+                  background="#141422").pack(pady=(0, 22), padx=14, anchor="w")
         self.nav_buttons = {}
-        for key, label in (("voice", "🎙 变声"), ("params", "🎚 参数"), ("cloud", "☁ 云端")):
+        for key, label in (("voice", "🎙  变声"), ("params", "🎚  参数"), ("cloud", "☁  云端")):
             btn = ttk.Button(nav, text=label, style="Nav.TButton",
                              command=lambda k=key: self.show_page(k))
-            btn.pack(fill="x", padx=10, pady=4)
+            btn.pack(fill="x", padx=12, pady=4)
             self.nav_buttons[key] = btn
-        ttk.Label(nav, text="重构版 · 干净室实现\n令牌/密码仅存会话内存",
-                  style="PanelMuted.TLabel", justify="left").pack(
-                      side="bottom", padx=10, pady=14, anchor="w")
+        ttk.Label(nav, text="令牌/密码仅存会话内存",
+                  style="PanelMuted.TLabel", background="#141422",
+                  justify="left").pack(side="bottom", padx=14, pady=14, anchor="w")
 
         main = tk.Frame(self, bg=BG)
-        main.pack(side="left", fill="both", expand=True)
+        main.grid(row=0, column=1, sticky="nsew")
         self.pages = {}
+        self._page_inners = {}
         for key in ("voice", "params", "cloud"):
             page = tk.Frame(main, bg=BG)
             page.place(relx=0, rely=0, relwidth=1, relheight=1)
+            canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
+            scroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            inner = tk.Frame(canvas, bg=BG)
+            win = canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e, c=canvas: c.configure(
+                scrollregion=c.bbox("all")))
+            canvas.bind("<Configure>", lambda e, c=canvas, w=win: c.itemconfigure(w, width=e.width))
+            canvas.bind("<Enter>", lambda _e, c=canvas: c.bind_all(
+                "<MouseWheel>", lambda ev, cc=c: cc.yview_scroll(
+                    int(-ev.delta / 120) if ev.delta else 0, "units")))
+            canvas.bind("<Leave>", lambda _e, c=canvas: c.unbind_all("<MouseWheel>"))
             self.pages[key] = page
-        self._build_voice_page(self.pages["voice"])
-        self._build_params_page(self.pages["params"])
-        self._build_cloud_page(self.pages["cloud"])
+            self._page_inners[key] = inner
+        self._build_voice_page(self._page_inners["voice"])
+        self._build_params_page(self._page_inners["params"])
+        self._build_cloud_page(self._page_inners["cloud"])
 
-        status = tk.Frame(self, bg=PANEL)
-        status.pack(side="bottom", fill="x")
-        ttk.Label(status, textvariable=self.status_text,
-                  style="PanelMuted.TLabel").pack(side="left", padx=10, pady=4)
+        status = tk.Frame(self, bg="#141422", height=30,
+                          highlightbackground=BORDER, highlightthickness=1)
+        status.grid(row=1, column=0, columnspan=2, sticky="ew")
+        status.pack_propagate(False)
+        status.grid_propagate(False)
+        self._status_label = ttk.Label(
+            status, textvariable=self.status_text, style="PanelMuted.TLabel",
+            background="#141422", anchor="w")
+        self._status_label.pack(side="left", fill="x", expand=True, padx=12)
         self.show_page("voice")
 
     def show_page(self, key: str) -> None:
         self.pages[key].tkraise()
+        try:
+            self.attributes("-alpha", 0.92)
+            self.after(60, lambda: self.attributes("-alpha", 1.0))
+        except Exception:
+            pass
         for name, btn in self.nav_buttons.items():
             btn.configure(style="NavActive.TButton" if name == key else "Nav.TButton")
         self.current_page = key
@@ -1040,7 +1090,7 @@ class RVCLinkApp(tk.Tk):
     def _section(self, parent, title: str) -> tk.Frame:
         frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER,
                          highlightthickness=1)
-        frame.pack(fill="x", padx=12, pady=6)
+        frame.pack(fill="x", padx=16, pady=8)
         ttk.Label(frame, text=title, style="Section.TLabel").pack(
             anchor="w", padx=10, pady=(8, 4))
         return frame
@@ -1242,12 +1292,16 @@ class RVCLinkApp(tk.Tk):
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
                            ("inference", "云端推理"), ("buffer", "播放缓冲"),
                            ("drops", "丢块/欠载")):
-            cell = tk.Frame(row, bg=PANEL)
-            cell.pack(side="left", expand=True, fill="x")
-            ttk.Label(cell, text=label, style="PanelMuted.TLabel").pack()
-            ttk.Label(cell, textvariable=self.latency_vars[key],
-                      style="Panel.TLabel",
-                      font=("TkDefaultFont", 12, "bold")).pack()
+            cell = tk.Frame(row, bg=PANEL_ALT, highlightbackground=BORDER,
+                            highlightthickness=1)
+            cell.pack(side="left", expand=True, fill="x", padx=4, pady=2)
+            ttk.Label(cell, text=label, style="PanelMuted.TLabel",
+                      background=PANEL_ALT).pack(pady=(6, 0))
+            value = ttk.Label(cell, textvariable=self.latency_vars[key],
+                              style="Panel.TLabel", background=PANEL_ALT,
+                              font=("Microsoft YaHei UI", 13, "bold"))
+            value.pack(pady=(0, 6))
+            self._latency_value_labels[key] = value
 
         self.start_button = ttk.Button(page, text="▶ 开始变声", style="Accent.TButton",
                                        command=self.toggle_streaming)
@@ -2147,6 +2201,18 @@ class RVCLinkApp(tk.Tk):
             self.latency_vars["e2e"].set(f"≈{e2e:.0f} ms")
         else:
             self.latency_vars["e2e"].set("—")
+        labels = getattr(self, "_latency_value_labels", {})
+        if "rtt" in labels:
+            labels["rtt"].configure(foreground=(
+                RED if (rtt or 0) > 300 else AMBER if (rtt or 0) > 150 else FG))
+        if "drops" in labels:
+            recent = (self._recent_drops.count(now)
+                      + self._recent_underruns.count(now))
+            labels["drops"].configure(foreground=(
+                RED if recent > 10 else AMBER if recent > 0 else FG))
+        if "e2e" in labels and rtt is not None and inference is not None:
+            labels["e2e"].configure(foreground=(
+                AMBER if sample_ms + rtt + inference + buffer_ms > 1000 else FG))
 
     # ------------------------------------------------------------- streaming
     def toggle_streaming(self) -> None:
@@ -2808,7 +2874,7 @@ class RVCLinkApp(tk.Tk):
         self.deploy_progress_bar = ttk.Progressbar(
             panel, mode="indeterminate")
         self.deploy_progress_bar.pack(fill="x", padx=10, pady=(0, 4))
-        self.deploy_log = tk.Text(panel, bg=PANEL, fg=FG, height=8,
+        self.deploy_log = tk.Text(panel, bg="#12121f", fg=FG, height=8, font=("Consolas", 9),
                                   wrap="word", state="disabled")
         self.deploy_log.pack(fill="x", padx=10, pady=(0, 8))
         grid = tk.Frame(actions, bg=PANEL)
@@ -2890,7 +2956,7 @@ class RVCLinkApp(tk.Tk):
         label.pack(anchor="w", padx=10, pady=(2, 8))
 
         log_section = self._section(page, "云端日志")
-        self.cloud_log = tk.Text(log_section, bg=PANEL_ALT, fg=FG, height=7,
+        self.cloud_log = tk.Text(log_section, bg="#12121f", fg=FG, height=7, font=("Consolas", 9),
                                  wrap="word", state="disabled")
         self.cloud_log.pack(fill="x", padx=10, pady=(2, 8))
 
@@ -3425,6 +3491,111 @@ def smoke_test() -> int:
     return 0
 
 
+def _assets_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", ".")) / "assets"
+    return Path(__file__).resolve().parents[2] / "assets"
+
+
+_extracted_assets_dir: Path | None = None
+
+
+def _splash_assets_dir() -> Path:
+    """Directory holding startup_frames/ + startup_poster.png.
+
+    Prefers an on-disk assets/ directory when present; otherwise
+    extracts the base64-embedded zip in client.startup_assets
+    (DATA) to a temp dir, once per process.
+    """
+    global _extracted_assets_dir
+    on_disk = _assets_dir()
+    if (on_disk / "startup_frames").is_dir() or (
+            on_disk / "startup_poster.png").exists():
+        return on_disk
+    if _extracted_assets_dir is not None:
+        return _extracted_assets_dir
+    import base64
+    import io
+    import tempfile
+    import zipfile
+
+    if __package__ in (None, ""):
+        from client import startup_assets
+    else:
+        from . import startup_assets
+    target = Path(tempfile.mkdtemp(prefix="rvclink-startup-"))
+    with zipfile.ZipFile(io.BytesIO(
+            base64.b64decode(startup_assets.DATA))) as archive:
+        for name in archive.namelist():
+            parts = Path(name).parts
+            if name.startswith("/") or ".." in parts:
+                continue
+            if name == "startup_poster.png" or (
+                    len(parts) == 2 and parts[0] == "startup_frames"
+                    and parts[1].endswith(".jpg")):
+                archive.extract(name, target)
+    _extracted_assets_dir = target
+    return target
+
+
+def show_startup_splash(app: "RVCLinkApp") -> None:
+    """Borderless fullscreen startup animation, every launch.
+
+    Frames pre-extracted from RVC_Cloud_startup_1080p_30fps.mp4
+    (10 fps), embedded base64 in client.startup_assets and
+    extracted to a temp dir at runtime (on-disk assets/ wins
+    when present); poster fallback.  Any failure skips straight
+    to the main window.  No click-close.
+    """
+    try:
+        from PIL import Image, ImageTk
+        assets_dir = _splash_assets_dir()
+        frames_dir = assets_dir / "startup_frames"
+        frame_files = sorted(frames_dir.glob("frame_*.jpg"))
+        poster = assets_dir / "startup_poster.png"
+        if not frame_files and not poster.exists():
+            return
+        win = tk.Toplevel(app)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="black")
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{sw}x{sh}+0+0")
+        label = tk.Label(win, bg="black", bd=0)
+        label.pack(fill="both", expand=True)
+        app.withdraw()
+        images = []
+        sources = frame_files or [poster]
+        for path in sources:
+            img = Image.open(path).convert("RGB")
+            scale = max(sw / img.width, sh / img.height)
+            img = img.resize((int(img.width * scale), int(img.height * scale)))
+            left = (img.width - sw) // 2
+            top = (img.height - sh) // 2
+            img = img.crop((left, top, left + sw, top + sh))
+            images.append(ImageTk.PhotoImage(img, master=win))
+        state = {"i": 0}
+        interval = 100 if frame_files else 3000
+
+        def step():
+            if state["i"] >= len(images):
+                win.destroy()
+                app.deiconify()
+                app.lift()
+                return
+            label.configure(image=images[state["i"]])
+            state["i"] += 1
+            win.after(interval, step)
+
+        win.after(10, step)
+    except Exception:
+        try:
+            app.deiconify()
+        except Exception:
+            pass
+
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="RVCLink client (clean-room rebuild)")
     parser.add_argument("--smoke-test", action="store_true",
@@ -3433,6 +3604,7 @@ def main(argv=None) -> int:
     if args.smoke_test:
         return smoke_test()
     app = RVCLinkApp()
+    show_startup_splash(app)
     app.mainloop()
     return 0
 

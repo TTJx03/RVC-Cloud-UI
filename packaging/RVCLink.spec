@@ -32,6 +32,8 @@ _icon_candidates = [
 ]
 ICON = next((p for p in _icon_candidates if os.path.isfile(p)), None)
 
+# No assets/ datas: splash frames/poster are embedded base64 in
+# client/startup_assets*.py (split) and extracted to a temp dir at runtime.
 datas = [
     (os.path.join(SRC_DIR, "server"), "server"),
     (os.path.join(SRC_DIR, "common"), "common"),
@@ -50,11 +52,23 @@ a = Analysis(
         "client.config",
         "client.protocol_client",
         "client.ssh_parse",
+        "client.startup_assets",
+        "client.startup_assets_0",
+        "client.startup_assets_1",
+        "client.startup_assets_2",
+        "client.startup_assets_3",
+        "client.startup_assets_4",
+        "client.startup_assets_5",
+        "client.startup_assets_6",
+        "client.startup_assets_7",
         "common.protocol",
         "sounddevice",
         "paramiko",
         "soxr",
         "numpy",
+        "PIL",
+        "PIL.Image",
+        "PIL.ImageTk",
     ],
     hookspath=[],
     hooksconfig={},
