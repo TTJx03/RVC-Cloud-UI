@@ -763,10 +763,28 @@ class RVCLinkApp(tk.Tk):
         # User-edited URL wins over GPU-type prefill.
         self._package_url_edited = bool(saved_url and saved_url != default_url)
         self._applying_cloud_preset = False
+        # Last applied preset, so a switch can tell whether the work
+        # directory still holds that preset's default (follow the new
+        # default) or was manually edited (preserve it).
+        self._last_cloud_preset = self.cloud_preset.get()
         _preset = cloud_mod.preset_defaults(
             self.cloud_preset.get(), self.gpu_type.get())
         self.cloud_preset_hint = tk.StringVar(
             value=_preset["ssh_hint"] + "\n" + _preset["image_hint"])
+        # One-click deploy progress panel state (cloud page).  Kept in
+        # vars/widgets that persist across page switches, so leaving
+        # and returning to the cloud page never loses the progress.
+        self._deploy_running = False
+        self._deploy_started_at: float | None = None
+        self._deploy_step = ""
+        self._deploy_tick_id = None
+        self.deploy_status_text = tk.StringVar(value="尚未部署")
+        self.deploy_elapsed_text = tk.StringVar(value="")
+        self.cloud_preset_buttons: list = []
+        self.cloud_deploy_button = None
+        self.deploy_progress_panel = None
+        self.deploy_progress_bar = None
+        self.deploy_log = None
         self.gpu_package_info = tk.StringVar(value="")
         self._update_gpu_package_info()
         self.gpu_type.trace_add(
@@ -1693,6 +1711,7 @@ class RVCLinkApp(tk.Tk):
         self._package_url_edited = bool(
             saved_url and saved_url != cloud_mod.package_for_gpu_type(
                 self.gpu_type.get())["url"])
+        self._last_cloud_preset = self.cloud_preset.get()
         self._update_gpu_package_info()
         self.autodl_endpoint.set(str(cfg.get("autodl_endpoint", "")))
         params = clamp_params(cfg.get("params", {}))
@@ -2220,9 +2239,12 @@ class RVCLinkApp(tk.Tk):
 
     def _on_gpu_type_changed(self) -> None:
         # GPU selection prefills the package URL, unless the user
-        # edited it (user edit wins) or 自定义配置 cleared it.
+        # edited it (user edit wins) or 自定义配置 left it blank for
+        # manual entry.
         if (not getattr(self, "_package_url_edited", False)
-                and hasattr(self, "cloud_package_url")):
+                and hasattr(self, "cloud_package_url")
+                and not (self.cloud_preset.get() == cloud_mod.PRESET_CUSTOM
+                         and not self.cloud_package_url.get().strip())):
             self._applying_cloud_preset = True
             try:
                 self.cloud_package_url.set(
@@ -2238,38 +2260,65 @@ class RVCLinkApp(tk.Tk):
         self._update_gpu_package_info()
 
     def _apply_cloud_preset(self, preset: str) -> None:
-        """Apply a provider preset: prefill hints/defaults only.
+        """Apply a provider preset: hints/defaults only, never clears.
 
-        AutoDL/优云智算 prefill SSH/image hints, username, remote
-        work directory and the GPU-type package URL (host/port/
-        password cleared for the user's own instance); 自定义配置
-        clears every field.  All fields remain editable afterwards.
+        User-entered SSH host/port/username/password/login command/
+        private key survive every preset switch (including 自定义配置);
+        work directory and package URL only follow the new default
+        when they still hold a preset/GPU default, not a manual edit.
+        See cloud.apply_preset_to_fields.  Blocked while deploying so
+        the running deployment's state cannot be confused.
         """
-        defaults = cloud_mod.preset_defaults(preset, self.gpu_type.get())
+        if getattr(self, "_deploy_running", False):
+            # Radio buttons are disabled during deploy; this guards
+            # programmatic calls.  Restore the running preset.
+            self.cloud_preset.set(self._last_cloud_preset)
+            self.set_status("正在一键部署, 部署期间不能切换预设")
+            return
+        current = {
+            "cloud_host": self.cloud_host.get(),
+            "cloud_port": self.cloud_port.get(),
+            "cloud_user": self.cloud_user.get(),
+            "cloud_password": self.cloud_password.get(),
+            "cloud_key_path": self.cloud_key_path.get(),
+            "ssh_command": self.ssh_command.get(),
+            "cloud_install_dir": self.cloud_install_dir.get(),
+            "cloud_package_url": self.cloud_package_url.get(),
+        }
+        # A manually edited URL is one that differs from both GPU
+        # defaults; a blank custom URL is not an edit to preserve.
+        gpu_urls = {
+            cloud_mod.package_for_gpu_type(g)["url"] for g in GPU_TYPES}
+        url_edited = bool(
+            self._package_url_edited
+            and current["cloud_package_url"].strip()
+            and current["cloud_package_url"].strip() not in gpu_urls)
+        merged = cloud_mod.apply_preset_to_fields(
+            current, preset, self.gpu_type.get(),
+            previous_preset=self._last_cloud_preset,
+            package_url_edited=url_edited)
         self._applying_cloud_preset = True
         try:
-            self.cloud_preset.set(defaults["preset"])
-            self.cloud_host.set(defaults["cloud_host"])
-            self.cloud_port.set(defaults["cloud_port"])
-            self.cloud_user.set(defaults["cloud_user"])
-            self.cloud_password.set(defaults["cloud_password"])
-            self.cloud_key_path.set("")
-            self.ssh_command.set("")
-            self.cloud_install_dir.set(defaults["cloud_install_dir"])
-            self.cloud_package_url.set(defaults["cloud_package_url"])
+            self.cloud_preset.set(merged["preset"])
+            self.cloud_host.set(merged["cloud_host"])
+            self.cloud_port.set(merged["cloud_port"])
+            self.cloud_user.set(merged["cloud_user"])
+            self.cloud_password.set(merged["cloud_password"])
+            self.cloud_key_path.set(merged["cloud_key_path"])
+            self.ssh_command.set(merged["ssh_command"])
+            self.cloud_install_dir.set(merged["cloud_install_dir"])
+            self.cloud_package_url.set(merged["cloud_package_url"])
             self.cloud_preset_hint.set(
-                defaults["ssh_hint"] + "\n" + defaults["image_hint"])
+                merged["ssh_hint"] + "\n" + merged["image_hint"])
         finally:
             self._applying_cloud_preset = False
-        # Custom clears the URL for manual entry; GPU changes must
-        # not silently refill it.  Other presets track GPU prefill.
-        self._package_url_edited = (
-            defaults["preset"] == cloud_mod.PRESET_CUSTOM)
+        self._last_cloud_preset = merged["preset"]
+        self._package_url_edited = url_edited
         self._update_gpu_package_info()
         self.cloud_log_line(
-            f"已切换云端预设: {defaults['preset']} "
-            "(仅预填提示/默认值, 所有字段仍可手动修改)")
-        self.set_status(f"云端预设: {defaults['preset']}")
+            f"已切换云端预设: {merged['preset']} "
+            "(已填 SSH 信息保留, 仅更新提示/默认目录/默认包链接)")
+        self.set_status(f"云端预设: {merged['preset']} (已填 SSH 信息保留)")
 
     def _build_cloud_page(self, page) -> None:
         ssh = self._section(page, "云服务器 (SSH)")
@@ -2279,12 +2328,14 @@ class RVCLinkApp(tk.Tk):
         row.pack(fill="x", padx=10, pady=2)
         ttk.Label(row, text="服务商预设", style="Panel.TLabel", width=14).pack(
             side="left")
+        self.cloud_preset_buttons = []
         for preset in cloud_mod.CLOUD_PRESETS:
-            ttk.Radiobutton(
+            btn = ttk.Radiobutton(
                 row, text=preset, value=preset,
                 variable=self.cloud_preset,
-                command=lambda p=preset: self._apply_cloud_preset(p),
-            ).pack(side="left", padx=6)
+                command=lambda p=preset: self._apply_cloud_preset(p))
+            btn.pack(side="left", padx=6)
+            self.cloud_preset_buttons.append(btn)
         ttk.Label(ssh, textvariable=self.cloud_preset_hint,
                   style="PanelMuted.TLabel", wraplength=900,
                   justify="left").pack(anchor="w", padx=10, pady=(2, 4))
@@ -2320,7 +2371,8 @@ class RVCLinkApp(tk.Tk):
         ttk.Button(row, text="测试连接并探测目录",
                    command=self.cloud_probe_dir).pack(side="left", padx=6)
         self._field(ssh, "RVC 包下载链接", self.cloud_package_url)
-        ttk.Label(ssh, text="预设只预填提示和默认值, 上面所有字段都可手动修改; "
+        ttk.Label(ssh, text="预设只预填提示和默认值, 切换预设不会清空已填的 "
+                            "SSH 地址/端口/用户名/密码/登录指令; "
                             "包下载链接默认按显卡类型填魔塔直链, 手动改后以手动为准。"
                             "密码仅保存在本次会话内存中, 不写入配置文件; "
                             "未知主机密钥会弹窗确认指纹后才信任。",
@@ -2350,6 +2402,30 @@ class RVCLinkApp(tk.Tk):
                       anchor="w", padx=10, pady=(0, 8))
 
         actions = self._section(page, "部署与服务")
+        # Deploy progress panel: prominent, in-page (not just the
+        # status corner).  Shows current step, elapsed time, a
+        # progress bar and the scrolling deploy log; end state stays
+        # visible after success/failure.  Widgets persist across page
+        # switches, so progress is never lost by changing tabs.
+        panel = tk.Frame(actions, bg=PANEL_ALT, highlightbackground=PINK,
+                         highlightthickness=1)
+        panel.pack(fill="x", padx=10, pady=(4, 6))
+        self.deploy_progress_panel = panel
+        head = tk.Frame(panel, bg=PANEL_ALT)
+        head.pack(fill="x", padx=10, pady=(6, 2))
+        ttk.Label(head, text="一键部署进度", style="Section.TLabel").pack(
+            side="left")
+        ttk.Label(head, textvariable=self.deploy_elapsed_text,
+                  style="PanelMuted.TLabel").pack(side="right")
+        ttk.Label(panel, textvariable=self.deploy_status_text,
+                  style="Panel.TLabel", wraplength=900,
+                  justify="left").pack(anchor="w", padx=10, pady=(0, 4))
+        self.deploy_progress_bar = ttk.Progressbar(
+            panel, mode="indeterminate")
+        self.deploy_progress_bar.pack(fill="x", padx=10, pady=(0, 4))
+        self.deploy_log = tk.Text(panel, bg=PANEL, fg=FG, height=8,
+                                  wrap="word", state="disabled")
+        self.deploy_log.pack(fill="x", padx=10, pady=(0, 8))
         grid = tk.Frame(actions, bg=PANEL)
         grid.pack(fill="x", padx=10, pady=(2, 8))
         buttons = [
@@ -2371,6 +2447,8 @@ class RVCLinkApp(tk.Tk):
             btn.grid(row=idx // 5, column=idx % 5, padx=3, pady=3, sticky="ew")
             if text == "建立隧道":
                 self.tunnel_button = btn
+            if text == "一键部署并启动云端":
+                self.cloud_deploy_button = btn
         for col in range(5):
             grid.columnconfigure(col, weight=1)
 
@@ -2431,15 +2509,106 @@ class RVCLinkApp(tk.Tk):
         self.cloud_log.pack(fill="x", padx=10, pady=(2, 8))
 
     def _append_cloud_log(self, text: str) -> None:
-        if not hasattr(self, "cloud_log"):
-            return
-        self.cloud_log.configure(state="normal")
-        self.cloud_log.insert("end", f"{time.strftime('%H:%M:%S')} {text}\n")
-        self.cloud_log.see("end")
-        self.cloud_log.configure(state="disabled")
+        line = f"{time.strftime('%H:%M:%S')} {text}\n"
+        if hasattr(self, "cloud_log"):
+            self.cloud_log.configure(state="normal")
+            self.cloud_log.insert("end", line)
+            self.cloud_log.see("end")
+            self.cloud_log.configure(state="disabled")
+        # Mirror into the deploy progress panel while deploying, and
+        # treat the latest log line as the current step.
+        if getattr(self, "_deploy_running", False):
+            self._deploy_step = str(text)
+            self.deploy_status_text.set(f"正在一键部署… {text}")
+            if self.deploy_log is not None:
+                self.deploy_log.configure(state="normal")
+                self.deploy_log.insert("end", line)
+                self.deploy_log.see("end")
+                self.deploy_log.configure(state="disabled")
+            self._refresh_deploy_status_corner()
 
     def cloud_log_line(self, text: str) -> None:
         self.ui_queue.put(("log", text))
+
+    # ------------------------------------------------ deploy progress
+    def _deploy_elapsed(self) -> str:
+        if not self._deploy_started_at:
+            return ""
+        secs = max(0, int(time.monotonic() - self._deploy_started_at))
+        return f"已用 {secs // 60:02d}:{secs % 60:02d}"
+
+    def _refresh_deploy_status_corner(self) -> None:
+        if not self._deploy_running:
+            return
+        step = self._deploy_step or "准备中"
+        self.set_status(
+            f"正在一键部署… {self._deploy_elapsed()} | {step}"[:160])
+
+    def _deploy_tick(self) -> None:
+        self._deploy_tick_id = None
+        if not self._deploy_running:
+            return
+        self.deploy_elapsed_text.set(self._deploy_elapsed())
+        self._refresh_deploy_status_corner()
+        self._deploy_tick_id = self.after(500, self._deploy_tick)
+
+    def _set_deploy_controls_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for btn in getattr(self, "cloud_preset_buttons", []):
+            btn.configure(state=state)
+        if self.cloud_deploy_button is not None:
+            self.cloud_deploy_button.configure(state=state)
+
+    def _deploy_progress_start(self) -> None:
+        self._deploy_running = True
+        self._deploy_started_at = time.monotonic()
+        self._deploy_step = "连接 SSH 并准备部署"
+        self.deploy_status_text.set("正在一键部署… 连接 SSH 并准备部署")
+        self.deploy_elapsed_text.set(self._deploy_elapsed())
+        if self.deploy_log is not None:
+            self.deploy_log.configure(state="normal")
+            self.deploy_log.delete("1.0", "end")
+            self.deploy_log.insert(
+                "end", f"{time.strftime('%H:%M:%S')} 开始一键部署\n")
+            self.deploy_log.see("end")
+            self.deploy_log.configure(state="disabled")
+        if self.deploy_progress_bar is not None:
+            self.deploy_progress_bar.start(80)
+        self._set_deploy_controls_enabled(False)
+        self._refresh_deploy_status_corner()
+        if self._deploy_tick_id is None:
+            self._deploy_tick_id = self.after(500, self._deploy_tick)
+
+    def _deploy_progress_step(self, text: str) -> None:
+        """Update panel step without ending the deployment."""
+        self._deploy_step = text
+        self.deploy_status_text.set(f"正在一键部署… {text}")
+        self._append_cloud_log(text)
+
+    def _deploy_progress_finish(self, ok: bool, text: str) -> None:
+        elapsed = self._deploy_elapsed()
+        self._deploy_running = False
+        self._deploy_step = text
+        if self._deploy_tick_id is not None:
+            try:
+                self.after_cancel(self._deploy_tick_id)
+            except tk.TclError:
+                pass
+            self._deploy_tick_id = None
+        if self.deploy_progress_bar is not None:
+            self.deploy_progress_bar.stop()
+        mark = "✅ 部署成功" if ok else "❌ 部署失败"
+        self.deploy_status_text.set(f"{mark}: {text}")
+        self.deploy_elapsed_text.set(
+            f"{elapsed} (总耗时)" if elapsed else "")
+        if self.deploy_log is not None:
+            self.deploy_log.configure(state="normal")
+            self.deploy_log.insert(
+                "end", f"{time.strftime('%H:%M:%S')} {mark}: {text}\n")
+            self.deploy_log.see("end")
+            self.deploy_log.configure(state="disabled")
+        self._set_deploy_controls_enabled(True)
+        self.set_status(f"{mark}: {text}"[:160])
 
     def _browse_key(self) -> None:
         path = filedialog.askopenfilename(title="选择 SSH 私钥文件")
@@ -2522,6 +2691,9 @@ class RVCLinkApp(tk.Tk):
             on_done=done, on_error=failed)
 
     def cloud_deploy(self) -> None:
+        if self._deploy_running:
+            self.set_status("正在一键部署, 请等待部署完成")
+            return
         kwargs = self._require_ssh_info()
         if kwargs is None:
             return
@@ -2563,8 +2735,9 @@ class RVCLinkApp(tk.Tk):
                 self.cloud_log_line(f"RVC 根目录: {result['rvc_root']}")
             if result.get("deps_status"):
                 self.cloud_log_line(f"依赖状态: {result['deps_status']}")
-            self.cloud_log_line("令牌与端口已填入变声页 (仅本次会话), "
-                                "正在自动建立 SSH 隧道…")
+            self._deploy_progress_step(
+                "云端服务已启动, 令牌与端口已填入变声页, "
+                "正在自动建立 SSH 隧道…")
             if self.client is not None:
                 # Service restarted with a fresh token; drop the stale
                 # connection so the next action reconnects cleanly.
@@ -2579,10 +2752,15 @@ class RVCLinkApp(tk.Tk):
                 "请点云端页「环境修复」或重新一键部署, "
                 "修好前不要开始变声。")
             if not deps_ok:
-                self.set_status("警告: 部署完成但 RVC 依赖未就绪, "
-                                "当前只能直通假变声")
+                self._deploy_progress_step(
+                    "警告: 部署完成但 RVC 依赖未就绪, 当前只能直通假变声, "
+                    "正在自动建立 SSH 隧道…")
 
             def tunnel_ready():
+                self._deploy_progress_finish(
+                    True,
+                    "云端服务已部署并启动, SSH 隧道已自动建立"
+                    + ("" if deps_ok else " (警告: RVC 依赖未就绪)"))
                 if deps_ok:
                     messagebox.showinfo(
                         "部署完成",
@@ -2596,6 +2774,8 @@ class RVCLinkApp(tk.Tk):
                         "令牌与端口已填入变声页。" + deps_warning)
 
             def tunnel_failed(exc):
+                self._deploy_progress_finish(
+                    True, f"云端已部署并启动, 但 SSH 隧道建立失败: {exc}")
                 messagebox.showwarning(
                     "部署成功, 隧道建立失败",
                     "云端服务已部署并启动, 令牌与端口已填入变声页, "
@@ -2603,10 +2783,27 @@ class RVCLinkApp(tk.Tk):
                     "请检查云端页 SSH 信息后, 点变声页「一键建立隧道」"
                     "或云端页「建立隧道」重试。" + deps_warning)
 
-            self._start_tunnel_async(on_ready=tunnel_ready,
-                                     on_failed=tunnel_failed)
+            if not self.cloud_host.get().strip() \
+                    and not self.ssh_command.get().strip():
+                # SSH info was cleared mid-deploy: _start_tunnel_async
+                # would fire neither callback and strand the panel.
+                tunnel_failed(cloud_mod.CloudError(
+                    "SSH 地址为空, 无法自动建立隧道"))
+            else:
+                self._start_tunnel_async(on_ready=tunnel_ready,
+                                         on_failed=tunnel_failed)
 
-        self.run_async("一键部署并启动云端", work, on_done=done)
+        def failed(exc):
+            self._deploy_progress_finish(False, str(exc))
+            messagebox.showerror(
+                "一键部署失败",
+                f"部署失败:\\n{exc}\\n\\n"
+                "云端页「一键部署进度」面板保留了完整日志, "
+                "可据此排查后重试。")
+
+        self._deploy_progress_start()
+        self.run_async("一键部署并启动云端", work, on_done=done,
+                       on_error=failed)
 
     def cloud_service(self, action: str) -> None:
         kwargs = self._require_ssh_info()
@@ -2733,22 +2930,72 @@ def smoke_test() -> int:
     app.gpu_type.set("普通 Nvidia")
     app.update_idletasks()
     assert app._gather_config()["gpu_type"] == "普通 Nvidia"
-    # Provider presets: fixed order, prefill vs custom-clear, and
-    # user-edited package URL wins over GPU prefill.
+    # Provider presets: fixed order; switching presets preserves
+    # user-entered SSH info (build-21 cleared it), work dir follows
+    # the preset default only while still a default, and a manually
+    # edited package URL wins over GPU/preset prefill.
     assert cloud_mod.CLOUD_PRESETS == ["AutoDL", "优云智算", "自定义配置"]
+    app.cloud_host.set("connect.example.com")
+    app.cloud_port.set("16190")
+    app.cloud_user.set("alice")
+    app.cloud_password.set("session-secret")
+    app.cloud_key_path.set("/tmp/id_ed25519")
+    app.ssh_command.set("ssh -p 16190 alice@connect.example.com")
+    app.cloud_install_dir.set("/root/autodl-tmp/rvc-cloud")
+    app._last_cloud_preset = "AutoDL"
+    app.cloud_preset.set("AutoDL")
     app._apply_cloud_preset("优云智算")
     assert app.cloud_install_dir.get() == "/root/rvc-cloud"
     assert app.cloud_package_url.get().endswith("RVC20260718NvidiaEA.zip")
+    assert app.cloud_host.get() == "connect.example.com"
+    assert app.cloud_port.get() == "16190"
+    assert app.cloud_user.get() == "alice"
+    assert app.cloud_password.get() == "session-secret"
     app.cloud_package_url.set("https://example.com/custom.zip")
     app.gpu_type.set("50 系")
     app.update_idletasks()
     assert app.cloud_package_url.get() == "https://example.com/custom.zip"
     app._apply_cloud_preset("自定义配置")
-    assert app.cloud_host.get() == "" and app.cloud_install_dir.get() == ""
-    assert app.cloud_package_url.get() == ""
+    # Custom preserves entered SSH info and the edited URL; the work
+    # dir still held the 优云智算 default, so it follows custom ("").
+    assert app.cloud_host.get() == "connect.example.com"
+    assert app.cloud_password.get() == "session-secret"
+    assert app.cloud_key_path.get() == "/tmp/id_ed25519"
+    assert app.ssh_command.get().startswith("ssh -p 16190")
+    assert app.cloud_install_dir.get() == ""
+    assert app.cloud_package_url.get() == "https://example.com/custom.zip"
+    app.cloud_install_dir.set("/data/my-rvc")
     app._apply_cloud_preset("AutoDL")
-    assert app.cloud_install_dir.get() == "/root/autodl-tmp/rvc-cloud"
+    assert app.cloud_install_dir.get() == "/data/my-rvc"  # manual edit kept
+    assert app.cloud_host.get() == "connect.example.com"
     assert app._gather_config()["cloud_preset"] == "AutoDL"
+    # Deploy progress panel: visible state, controls disabled while
+    # running, preset switch blocked, state survives page switches.
+    app.show_page("cloud")
+    app._deploy_progress_start()
+    assert app._deploy_running
+    assert "正在一键部署" in app.deploy_status_text.get()
+    assert "正在一键部署" in app.status_text.get()
+    assert all(str(b.cget("state")) == "disabled"
+               for b in app.cloud_preset_buttons)
+    assert str(app.cloud_deploy_button.cget("state")) == "disabled"
+    app._apply_cloud_preset("优云智算")
+    assert app.cloud_preset.get() == "AutoDL"
+    app._append_cloud_log("在服务器上下载魔塔包 RVC20260718NvidiaEA.zip …")
+    assert "下载魔塔包" in app.deploy_status_text.get()
+    assert "下载魔塔包" in app.deploy_log.get("1.0", "end")
+    app.show_page("voice")
+    app.update_idletasks()
+    app.show_page("cloud")
+    app.update_idletasks()
+    assert app._deploy_running
+    assert "下载魔塔包" in app.deploy_status_text.get()
+    app._deploy_progress_finish(True, "云端服务已部署并启动")
+    assert not app._deploy_running
+    assert "部署成功" in app.deploy_status_text.get()
+    assert all(str(b.cget("state")) == "normal"
+               for b in app.cloud_preset_buttons)
+    assert str(app.cloud_deploy_button.cget("state")) == "normal"
     params = app.current_params()
     assert params["f0_method"] in F0_METHODS
     app.destroy()

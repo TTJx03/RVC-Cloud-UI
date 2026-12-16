@@ -45,7 +45,9 @@ class TestCloudPresets(unittest.TestCase):
         self.assertIn("核对", d["ssh_hint"])
         self.assertIn("PyTorch 2.1.2", d["image_hint"])
 
-    def test_custom_clears_all_fields(self):
+    def test_custom_defaults_are_blank(self):
+        # Defaults only: applying them must not clear entered fields
+        # (see TestApplyPresetToFields).
         d = cloud.preset_defaults("自定义配置", "普通 Nvidia")
         for key in ("cloud_host", "cloud_port", "cloud_user",
                     "cloud_password", "cloud_install_dir",
@@ -77,6 +79,78 @@ class TestCloudPresets(unittest.TestCase):
                              "/workspace/rvc-cloud")
             default = load_config(Path(tmp) / "missing.json")
             self.assertEqual(default["cloud_preset"], "AutoDL")
+
+
+class TestApplyPresetToFields(unittest.TestCase):
+    """Preset switches preserve user-entered connection fields."""
+
+    ENTERED = {
+        "cloud_host": "connect.example.com",
+        "cloud_port": "16190",
+        "cloud_user": "alice",
+        "cloud_password": "session-secret",
+        "cloud_key_path": "/home/alice/.ssh/id_ed25519",
+        "ssh_command": "ssh -p 16190 alice@connect.example.com",
+        "cloud_install_dir": "/root/autodl-tmp/rvc-cloud",
+        "cloud_package_url": cloud.MODELSCOPE_PACKAGE_URL_NORMAL,
+    }
+
+    def test_connection_fields_preserved_for_every_preset(self):
+        for preset in cloud.CLOUD_PRESETS:
+            merged = cloud.apply_preset_to_fields(
+                dict(self.ENTERED), preset, "普通 Nvidia",
+                previous_preset="AutoDL")
+            for key in cloud.PRESET_PRESERVED_FIELDS:
+                self.assertEqual(merged[key], self.ENTERED[key],
+                                 f"{preset} cleared {key}")
+            self.assertEqual(merged["preset"], preset)
+
+    def test_empty_username_prefilled_but_entered_kept(self):
+        current = dict(self.ENTERED, cloud_user="")
+        merged = cloud.apply_preset_to_fields(
+            current, "优云智算", previous_preset="AutoDL")
+        self.assertEqual(merged["cloud_user"], "root")
+        merged = cloud.apply_preset_to_fields(
+            dict(self.ENTERED), "优云智算", previous_preset="AutoDL")
+        self.assertEqual(merged["cloud_user"], "alice")
+
+    def test_work_dir_follows_default_only_when_still_default(self):
+        # Still the AutoDL default -> follows 优云智算 default.
+        merged = cloud.apply_preset_to_fields(
+            dict(self.ENTERED), "优云智算", previous_preset="AutoDL")
+        self.assertEqual(merged["cloud_install_dir"], "/root/rvc-cloud")
+        # Manually edited -> preserved across presets incl. custom.
+        current = dict(self.ENTERED,
+                       cloud_install_dir="/data/my-rvc")
+        for preset in cloud.CLOUD_PRESETS:
+            merged = cloud.apply_preset_to_fields(
+                current, preset, previous_preset="AutoDL")
+            self.assertEqual(merged["cloud_install_dir"], "/data/my-rvc",
+                             preset)
+        # Empty -> new preset default.
+        merged = cloud.apply_preset_to_fields(
+            dict(self.ENTERED, cloud_install_dir=""), "AutoDL",
+            previous_preset="自定义配置")
+        self.assertEqual(merged["cloud_install_dir"],
+                         "/root/autodl-tmp/rvc-cloud")
+
+    def test_package_url_default_vs_manual_edit(self):
+        # Not edited -> follows preset/GPU default.
+        merged = cloud.apply_preset_to_fields(
+            dict(self.ENTERED), "优云智算", "50 系",
+            previous_preset="AutoDL", package_url_edited=False)
+        self.assertTrue(merged["cloud_package_url"].endswith(
+            "/RVC20260718Nvidia50x0EA.zip"))
+        # Manually edited -> preserved even switching to custom.
+        current = dict(
+            self.ENTERED,
+            cloud_package_url="https://example.com/custom.zip")
+        for preset in cloud.CLOUD_PRESETS:
+            merged = cloud.apply_preset_to_fields(
+                current, preset, previous_preset="AutoDL",
+                package_url_edited=True)
+            self.assertEqual(merged["cloud_package_url"],
+                             "https://example.com/custom.zip", preset)
 
 
 class TestPackageFromUrl(unittest.TestCase):

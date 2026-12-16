@@ -159,7 +159,8 @@ _CLOUD_PRESET_DEFS: Dict[str, Dict[str, str]] = {
     },
     PRESET_CUSTOM: {
         "ssh_hint": (
-            "自定义配置: 全部手动填写。填好 SSH 地址/端口/用户名/密码后, "
+            "自定义配置: 字段全部手动填写 (已填的 SSH 信息会保留, "
+            "切换预设不会清空)。填好 SSH 地址/端口/用户名/密码后, "
             "可点「测试连接并探测目录」自动探测远程可写目录。"),
         "image_hint": RECOMMENDED_IMAGE_HINT,
         "cloud_user": "",
@@ -176,13 +177,12 @@ def normalize_cloud_preset(value: object) -> str:
 
 def preset_defaults(preset: object,
                     gpu_type: object = DEFAULT_GPU_TYPE) -> Dict[str, str]:
-    """Field values to apply when a preset is selected (pure).
+    """Default hint/prefill values for a preset (pure).
 
-    AutoDL/优云智算 prefill SSH/image hints, username, remote work
-    directory and the GPU-type ModelScope package URL; host/port/
-    password stay empty for the user's own instance.  自定义配置
-    clears every field for fully manual entry.  All returned fields
-    remain editable in the GUI.
+    These are defaults only: the GUI merges them into the current
+    fields with :func:`apply_preset_to_fields`, which preserves
+    anything the user already entered (build-21 cleared SSH info
+    on preset switch and users lost their connection fields).
     """
     name = normalize_cloud_preset(preset)
     definition = _CLOUD_PRESET_DEFS[name]
@@ -203,6 +203,65 @@ def preset_defaults(preset: object,
         "cloud_install_dir": definition["cloud_install_dir"],
         "cloud_package_url": package_for_gpu_type(gpu_type)["url"],
     }
+
+
+# Connection fields a preset switch must never clear: they belong to
+# the user's instance, not to the provider preset.
+PRESET_PRESERVED_FIELDS = (
+    "cloud_host", "cloud_port", "cloud_user", "cloud_password",
+    "cloud_key_path", "ssh_command",
+)
+
+
+def apply_preset_to_fields(current: Dict[str, str], preset: object,
+                           gpu_type: object = DEFAULT_GPU_TYPE,
+                           previous_preset: object = None,
+                           package_url_edited: bool = False,
+                           ) -> Dict[str, str]:
+    """Merge a preset into current cloud fields (pure, unit-tested).
+
+    Presets only change the hint text and prefill defaults:
+
+    - SSH host/port/username/password/login command/private key the
+      user entered are preserved verbatim for every preset, including
+      自定义配置.  An empty username is prefilled from the preset.
+    - Remote work directory follows the new preset default only when
+      it is empty or still equals the previous preset's default; a
+      manually edited directory is preserved.
+    - Package URL follows the new preset/GPU default unless the user
+      manually edited it (``package_url_edited``), in which case the
+      edited URL is preserved across presets.
+    """
+    defaults = preset_defaults(preset, gpu_type)
+    merged = dict(defaults)
+    for key in PRESET_PRESERVED_FIELDS:
+        value = str(current.get(key, "") or "")
+        if value:
+            merged[key] = value
+        elif key not in merged:
+            merged[key] = ""
+    # Username: preserved when entered, else preset prefill (root).
+    if not str(current.get("cloud_user", "") or ""):
+        merged["cloud_user"] = defaults["cloud_user"]
+
+    current_dir = str(current.get("cloud_install_dir", "") or "")
+    previous_defaults = {
+        preset_defaults(name, gpu_type)["cloud_install_dir"]
+        for name in CLOUD_PRESETS
+    }
+    if previous_preset is not None:
+        previous_dir = preset_defaults(
+            previous_preset, gpu_type)["cloud_install_dir"]
+        dir_is_default = current_dir in ("", previous_dir)
+    else:
+        dir_is_default = current_dir in previous_defaults
+    merged["cloud_install_dir"] = (
+        defaults["cloud_install_dir"] if dir_is_default else current_dir)
+
+    current_url = str(current.get("cloud_package_url", "") or "")
+    if package_url_edited and current_url:
+        merged["cloud_package_url"] = current_url
+    return merged
 
 
 # RTX 5050/5060/5070/5080/5090 (incl. Ti / D variants) -> 50 系 package.
