@@ -90,6 +90,65 @@ ENV_PACK_URL_NORMAL = (
 )
 ENV_PACK_FILENAME_NORMAL = "rvc-env-py310-cu118.tar.gz"
 
+# Defaults shipped by earlier builds.  A saved config holding one of
+# these is NOT a user edit: the EA packages were re-uploaded as .7z
+# and the old .zip links now 404 (live 2026-12-16), so they migrate
+# to the current GPU-type default on load / preset switch.
+LEGACY_PACKAGE_URLS = frozenset({
+    "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
+    "/resolve/master/RVC20260718NvidiaEA.zip",
+    "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
+    "/resolve/master/RVC20260718Nvidia50x0EA.zip",
+})
+# Env pack shipped with its current URL from the start; no legacy
+# defaults yet.  Kept symmetric so future renames migrate the same way.
+LEGACY_ENV_PACK_URLS = frozenset()
+_KNOWN_PACKAGE_DEFAULTS = LEGACY_PACKAGE_URLS | frozenset(
+    pkg["url"] for pkg in MODELSCOPE_PACKAGES.values())
+_KNOWN_ENV_PACK_DEFAULTS = LEGACY_ENV_PACK_URLS | {ENV_PACK_URL_NORMAL}
+
+
+def migrate_package_url(saved: object,
+                        gpu_type: object = DEFAULT_GPU_TYPE) -> str:
+    """Resolve a saved package URL against current defaults.
+
+    Empty or any known default (legacy .zip or current .7z, either
+    GPU type) -> current default for ``gpu_type``.  A genuinely
+    custom saved link is respected verbatim (internal only; the
+    link fields are no longer shown in the UI).
+    """
+    text = str(saved or "").strip()
+    if not text or text in _KNOWN_PACKAGE_DEFAULTS:
+        return package_for_gpu_type(gpu_type)["url"]
+    return text
+
+
+def package_url_is_custom(saved: object) -> bool:
+    text = str(saved or "").strip()
+    return bool(text) and text not in _KNOWN_PACKAGE_DEFAULTS
+
+
+def migrate_env_pack_url(saved: object,
+                         gpu_type: object = DEFAULT_GPU_TYPE) -> str:
+    """Resolve a saved env-pack URL (None = never saved).
+
+    None or any known default -> current default for ``gpu_type``
+    (50-series: "").  A saved "" is a deliberate opt-out (pip path)
+    and a custom link is respected; both survive migration.
+    """
+    if saved is None:
+        return env_pack_url_for_gpu_type(gpu_type)
+    text = str(saved or "").strip()
+    if text in _KNOWN_ENV_PACK_DEFAULTS:
+        return env_pack_url_for_gpu_type(gpu_type)
+    return text
+
+
+def env_pack_url_is_custom(saved: object) -> bool:
+    if saved is None:
+        return False
+    return str(saved or "").strip() not in _KNOWN_ENV_PACK_DEFAULTS
+
 
 def env_pack_url_for_gpu_type(gpu_type: object) -> str:
     """Default env-pack URL for a GPU type ("" = none ready, use pip)."""
@@ -164,9 +223,9 @@ def package_from_url(url: object, gpu_type: object = DEFAULT_GPU_TYPE) -> Dict[s
 # Cloud provider presets (云端页预设栏; pure, unit-tested)
 # ---------------------------------------------------------------------------
 # Presets ONLY prefill hints/defaults.  Core deploy logic is generic:
-# it reads host/port/user/password/work-dir/package-URL from the GUI
-# fields whatever preset (if any) prefilled them, and every field
-# stays editable after a preset is applied.
+# it reads host/port/user/password/work-dir from the GUI fields and
+# the internal package/env-pack URLs (not shown in the UI) whatever
+# preset (if any) prefilled them.
 PRESET_AUTODL = "AutoDL"
 PRESET_YOUYUN = "优云智算"
 PRESET_CUSTOM = "自定义配置"
@@ -232,7 +291,10 @@ def preset_defaults(preset: object,
             "image_hint": definition["image_hint"],
             "cloud_host": "", "cloud_port": "", "cloud_user": "",
             "cloud_password": "", "cloud_install_dir": "",
-            "cloud_package_url": "", "cloud_env_pack_url": "",
+            # Link fields are internal (not shown in UI): custom
+            # preset still deploys with GPU-type defaults.
+            "cloud_package_url": package_for_gpu_type(gpu_type)["url"],
+            "cloud_env_pack_url": env_pack_url_for_gpu_type(gpu_type),
         }
     return {
         "preset": name, "ssh_hint": definition["ssh_hint"],
@@ -271,11 +333,12 @@ def apply_preset_to_fields(current: Dict[str, str], preset: object,
     - Remote work directory follows the new preset default only when
       it is empty or still equals the previous preset's default; a
       manually edited directory is preserved.
-    - Package URL follows the new preset/GPU default unless the user
-      manually edited it (``package_url_edited``), in which case the
-      edited URL is preserved across presets.
-    - Env-pack URL likewise; a manually cleared field (edited, empty)
-      stays empty — clearing it is how the user opts out of the pack.
+    - Package URL follows the new preset/GPU default unless it is a
+      genuinely custom link; known defaults (incl. legacy .zip
+      links from older builds) always migrate to the current .7z
+      default, even if a stale edited flag says otherwise.
+    - Env-pack URL likewise; a manually cleared value (edited,
+      empty) stays empty — the pip opt-out.
     """
     defaults = preset_defaults(preset, gpu_type)
     merged = dict(defaults)
@@ -304,11 +367,11 @@ def apply_preset_to_fields(current: Dict[str, str], preset: object,
         defaults["cloud_install_dir"] if dir_is_default else current_dir)
 
     current_url = str(current.get("cloud_package_url", "") or "")
-    if package_url_edited and current_url:
+    if package_url_edited and package_url_is_custom(current_url):
         merged["cloud_package_url"] = current_url
-    if env_pack_url_edited:
-        merged["cloud_env_pack_url"] = str(
-            current.get("cloud_env_pack_url", "") or "")
+    current_env = current.get("cloud_env_pack_url", "")
+    if env_pack_url_edited and env_pack_url_is_custom(current_env):
+        merged["cloud_env_pack_url"] = str(current_env or "")
     return merged
 
 

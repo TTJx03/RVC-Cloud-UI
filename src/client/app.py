@@ -749,31 +749,29 @@ class RVCLinkApp(tk.Tk):
             value=str(cfg.get("cloud_install_dir", cloud_mod.DEFAULT_INSTALL_DIR)))
         self.gpu_type = tk.StringVar(
             value=normalize_gpu_type(cfg.get("gpu_type")))
-        # Provider preset + editable package URL.  Presets only
-        # prefill hints/defaults (see cloud.preset_defaults); every
-        # field stays editable and deploy reads the fields, never
-        # the preset.  Startup restores saved fields as-is and only
-        # refreshes the hint text (no field is overwritten).
+        # Provider preset.  Presets only prefill hints/defaults
+        # (see cloud.preset_defaults); package/env-pack links are
+        # internal (not shown in the UI) and follow the GPU type.
+        # Saved legacy default links (EA .zip, now 404) migrate to
+        # the current .7z defaults; custom saved links are kept.
         self.cloud_preset = tk.StringVar(
             value=cloud_mod.normalize_cloud_preset(cfg.get("cloud_preset")))
-        saved_url = str(cfg.get("cloud_package_url", "") or "").strip()
-        default_url = cloud_mod.package_for_gpu_type(
-            self.gpu_type.get())["url"]
-        self.cloud_package_url = tk.StringVar(value=saved_url or default_url)
-        # User-edited URL wins over GPU-type prefill.
-        self._package_url_edited = bool(saved_url and saved_url != default_url)
+        saved_url = cfg.get("cloud_package_url", "")
+        self.cloud_package_url = tk.StringVar(
+            value=cloud_mod.migrate_package_url(
+                saved_url, self.gpu_type.get()))
+        # Only a genuinely custom saved link wins over GPU defaults.
+        self._package_url_edited = cloud_mod.package_url_is_custom(
+            saved_url)
         # Env pack (optional prebuilt .venv): None in config = never
         # saved -> GPU default (normal: cu118 pack; 50-series: empty,
         # no pack yet, pip path).  Saved "" = user cleared it.
         _saved_env = cfg.get("cloud_env_pack_url")
-        _default_env = cloud_mod.env_pack_url_for_gpu_type(
-            self.gpu_type.get())
         self.cloud_env_pack_url = tk.StringVar(
-            value=_default_env if _saved_env is None
-            else str(_saved_env or ""))
-        self._env_pack_url_edited = bool(
-            _saved_env is not None
-            and str(_saved_env or "") != _default_env)
+            value=cloud_mod.migrate_env_pack_url(
+                _saved_env, self.gpu_type.get()))
+        self._env_pack_url_edited = cloud_mod.env_pack_url_is_custom(
+            _saved_env)
         self._applying_cloud_preset = False
         # Last applied preset, so a switch can tell whether the work
         # directory still holds that preset's default (follow the new
@@ -1713,27 +1711,22 @@ class RVCLinkApp(tk.Tk):
             self.cloud_preset.set(cloud_mod.normalize_cloud_preset(
                 cfg.get("cloud_preset")))
             self.gpu_type.set(normalize_gpu_type(cfg.get("gpu_type")))
-            saved_url = str(cfg.get("cloud_package_url", "") or "").strip()
-            self.cloud_package_url.set(
-                saved_url or cloud_mod.package_for_gpu_type(
-                    self.gpu_type.get())["url"])
+            saved_url = cfg.get("cloud_package_url", "")
+            self.cloud_package_url.set(cloud_mod.migrate_package_url(
+                saved_url, self.gpu_type.get()))
             _saved_env = cfg.get("cloud_env_pack_url")
-            self.cloud_env_pack_url.set(
-                cloud_mod.env_pack_url_for_gpu_type(self.gpu_type.get())
-                if _saved_env is None else str(_saved_env or ""))
+            self.cloud_env_pack_url.set(cloud_mod.migrate_env_pack_url(
+                _saved_env, self.gpu_type.get()))
             _preset = cloud_mod.preset_defaults(
                 self.cloud_preset.get(), self.gpu_type.get())
             self.cloud_preset_hint.set(
                 _preset["ssh_hint"] + "\n" + _preset["image_hint"])
         finally:
             self._applying_cloud_preset = False
-        self._package_url_edited = bool(
-            saved_url and saved_url != cloud_mod.package_for_gpu_type(
-                self.gpu_type.get())["url"])
-        self._env_pack_url_edited = bool(
-            _saved_env is not None
-            and str(_saved_env or "") != cloud_mod.env_pack_url_for_gpu_type(
-                self.gpu_type.get()))
+        self._package_url_edited = cloud_mod.package_url_is_custom(
+            saved_url)
+        self._env_pack_url_edited = cloud_mod.env_pack_url_is_custom(
+            _saved_env)
         self._last_cloud_preset = self.cloud_preset.get()
         self._update_gpu_package_info()
         self.autodl_endpoint.set(str(cfg.get("autodl_endpoint", "")))
@@ -2254,33 +2247,24 @@ class RVCLinkApp(tk.Tk):
         try:
             package = cloud_mod.package_from_url(url, self.gpu_type.get())
         except cloud_mod.CloudError as exc:
-            self.gpu_package_info.set(f"RVC 包下载链接有误: {exc}")
+            self.gpu_package_info.set(f"RVC 包链接配置有误: {exc}")
             return
         self.gpu_package_info.set(
             f"一键部署将在服务器上下载 RVC 包 {package['filename']}"
             " 并解压到远程工作目录 (断点续传, 自动识别 RVC 根目录)。")
 
     def _on_gpu_type_changed(self) -> None:
-        # GPU selection prefills the package URL, unless the user
-        # edited it (user edit wins) or 自定义配置 left it blank for
-        # manual entry.  Env-pack URL follows the same rule (normal:
-        # cu118 pack prefilled; 50-series: empty, no pack yet).
-        custom_blank = (
-            self.cloud_preset.get() == cloud_mod.PRESET_CUSTOM
-            and not self.cloud_package_url.get().strip())
+        # Internal package/env-pack links follow the GPU type
+        # (incl. 自定义配置), unless a custom saved link is in use.
         self._applying_cloud_preset = True
         try:
             if (not getattr(self, "_package_url_edited", False)
-                    and hasattr(self, "cloud_package_url")
-                    and not custom_blank):
+                    and hasattr(self, "cloud_package_url")):
                 self.cloud_package_url.set(
                     cloud_mod.package_for_gpu_type(
                         self.gpu_type.get())["url"])
             if (not getattr(self, "_env_pack_url_edited", False)
-                    and hasattr(self, "cloud_env_pack_url")
-                    and not (self.cloud_preset.get()
-                             == cloud_mod.PRESET_CUSTOM
-                             and not self.cloud_env_pack_url.get().strip())):
+                    and hasattr(self, "cloud_env_pack_url")):
                 self.cloud_env_pack_url.set(
                     cloud_mod.env_pack_url_for_gpu_type(
                         self.gpu_type.get()))
@@ -2324,21 +2308,16 @@ class RVCLinkApp(tk.Tk):
             "cloud_package_url": self.cloud_package_url.get(),
             "cloud_env_pack_url": self.cloud_env_pack_url.get(),
         }
-        # A manually edited URL is one that differs from both GPU
-        # defaults; a blank custom URL is not an edit to preserve.
-        gpu_urls = {
-            cloud_mod.package_for_gpu_type(g)["url"] for g in GPU_TYPES}
+        # Only genuinely custom links are preserved; known defaults
+        # (incl. legacy .zip) migrate to the current .7z default.
         url_edited = bool(
             self._package_url_edited
-            and current["cloud_package_url"].strip()
-            and current["cloud_package_url"].strip() not in gpu_urls)
-        env_defaults = {
-            cloud_mod.env_pack_url_for_gpu_type(g) for g in GPU_TYPES}
+            and cloud_mod.package_url_is_custom(
+                current["cloud_package_url"]))
         env_edited = bool(
             self._env_pack_url_edited
-            and (not current["cloud_env_pack_url"].strip()
-                 or current["cloud_env_pack_url"].strip()
-                 not in env_defaults))
+            and cloud_mod.env_pack_url_is_custom(
+                current["cloud_env_pack_url"]))
         merged = cloud_mod.apply_preset_to_fields(
             current, preset, self.gpu_type.get(),
             previous_preset=self._last_cloud_preset,
@@ -2366,7 +2345,7 @@ class RVCLinkApp(tk.Tk):
         self._update_gpu_package_info()
         self.cloud_log_line(
             f"已切换云端预设: {merged['preset']} "
-            "(已填 SSH 信息保留, 仅更新提示/默认目录/默认包链接)")
+            "(已填 SSH 信息保留, 仅更新提示/默认目录)")
         self.set_status(f"云端预设: {merged['preset']} (已填 SSH 信息保留)")
 
     def _build_cloud_page(self, page) -> None:
@@ -2419,16 +2398,14 @@ class RVCLinkApp(tk.Tk):
             side="left", fill="x", expand=True)
         ttk.Button(row, text="测试连接并探测目录",
                    command=self.cloud_probe_dir).pack(side="left", padx=6)
-        self._field(ssh, "RVC 包下载链接", self.cloud_package_url)
-        self._field(ssh, "环境包下载链接", self.cloud_env_pack_url)
-        ttk.Label(ssh, text="环境包为预置好的 .venv 压缩包 (.tar.gz, 可选): "
-                            "普通 Nvidia 默认预填 cu118 环境包, 部署时下载解压"
-                            "跳过 pip 装依赖; 50 系环境包暂未就绪, 默认留空走 "
-                            "pip。清空环境包链接也可改走 pip; 环境包下载/解压/"
-                            "导入检查失败会自动回退 pip, 不会假装成功。\n"
+        # Package/env-pack links are internal defaults by GPU type,
+        # intentionally not shown in the UI.
+        ttk.Label(ssh, text="RVC 包与环境包由客户端按显卡类型自动下载 "
+                            "(普通 Nvidia 含预置环境包, 跳过 pip 装依赖; "
+                            "50 系暂无环境包, 走 pip; 环境包失败会自动回退 "
+                            "pip, 不会假装成功)。\n"
                             "预设只预填提示和默认值, 切换预设不会清空已填的 "
-                            "SSH 地址/端口/用户名/密码/登录指令; "
-                            "包下载链接默认按显卡类型填魔塔直链, 手动改后以手动为准。"
+                            "SSH 地址/端口/用户名/密码/登录指令。"
                             "密码仅保存在本次会话内存中, 不写入配置文件; "
                             "未知主机密钥会弹窗确认指纹后才信任。",
                   style="PanelMuted.TLabel", wraplength=900,
@@ -2449,10 +2426,9 @@ class RVCLinkApp(tk.Tk):
                       anchor="w", padx=10, pady=(2, 2))
         ttk.Label(gpu,
                   text="普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
-                       "5060/5070/5080/5090。切换显卡类型会预填对应的魔塔包"
-                       "下载链接 (已手动改过链接则不覆盖)。「检测显卡」通过 "
-                       "SSH 运行 nvidia-smi 并自动选中推荐类型, 你仍可手动"
-                       "改选, 部署时以手动选择和链接字段为准。",
+                       "5060/5070/5080/5090。切换显卡类型会自动切换对应的"
+                       "魔塔包。「检测显卡」通过 SSH 运行 nvidia-smi 并自动"
+                       "选中推荐类型, 你仍可手动改选, 部署时以手动选择为准。",
                   style="PanelMuted.TLabel", wraplength=900).pack(
                       anchor="w", padx=10, pady=(0, 8))
 
@@ -2536,7 +2512,7 @@ class RVCLinkApp(tk.Tk):
             "优先选 3090 / 4090。\n"
             "3. 不同服务商的 SSH 地址格式、默认工作目录可能不同, "
             "选预设后仍需核对并粘贴自己的实际信息; 预设只预填提示和默认值, "
-            "所有字段都可再手动修改。从魔塔拉取包的逻辑通用, 不依赖特定服务商。\n"
+            "SSH 与工作目录都可再手动修改。从魔塔拉取包的逻辑通用, 不依赖特定服务商。\n"
             "4. 云端服务默认只监听服务器自己的 127.0.0.1:8765, 本机靠 SSH 隧道访问; "
             "不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
             "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。"
@@ -2544,9 +2520,9 @@ class RVCLinkApp(tk.Tk):
             "也会自动建 (令牌为空时还会自动从云端 token.txt 读取), 无需手动操作; "
             "也可点变声页「一键建立隧道」。连接失败会提示「隧道未建立」并提供一键建立。\n"
             "5. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
-            "在服务器上按「RVC 包下载链接」下载 RVC 包 (.zip/.7z) 并解压、"
+            "在服务器上按显卡类型下载 RVC 包并解压、"
             "自动识别真正的 RVC 根目录 (infer+configs 或 infer/modules 特征, "
-            "处理嵌套与直接根目录两种布局)、安装依赖 (填了环境包链接则先下载"
+            "处理嵌套与直接根目录两种布局)、安装依赖 (普通 Nvidia 先下载"
             "预置 .venv 并导入验证, 失败自动回退 pip)、生成新令牌并启动服务; "
             "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。"
             "SSH 地址为空时粘贴登录指令即可, 部署/建隧道前会自动识别。\n"
@@ -2760,19 +2736,14 @@ class RVCLinkApp(tk.Tk):
                 "请先填写「远程工作目录」: 选 AutoDL/优云智算预设会自动预填, "
                 "自定义配置可点「测试连接并探测目录」自动探测, 也可手动填写。")
             return
-        package_url = self.cloud_package_url.get().strip()
-        if not package_url:
-            messagebox.showwarning(
-                "缺少 RVC 包下载链接",
-                "请填写「RVC 包下载链接」: 选 AutoDL/优云智算预设或切换显卡"
-                "类型会预填魔塔直链, 自定义配置请手动粘贴 .zip/.7z 直链。")
-            return
         gpu_type = normalize_gpu_type(self.gpu_type.get())
+        package_url = cloud_mod.migrate_package_url(
+            self.cloud_package_url.get(), gpu_type)
         env_pack_url = self.cloud_env_pack_url.get().strip()
         try:
             cloud_mod.env_pack_from_url(env_pack_url)
         except cloud_mod.CloudError as exc:
-            messagebox.showwarning("环境包下载链接有误", str(exc))
+            messagebox.showwarning("环境包链接配置有误", str(exc))
             return
 
         def work():
@@ -3043,6 +3014,21 @@ def smoke_test() -> int:
     assert app._gather_config()["cloud_preset"] == "AutoDL"
     assert app._gather_config()["cloud_env_pack_url"] == \
         "https://example.com/my-env.tar.gz"
+    # Package/env-pack links are internal: no visible fields.
+    app.show_page("cloud")
+    app.update_idletasks()
+    def _label_texts(widget):
+        texts = []
+        for child in widget.winfo_children():
+            try:
+                texts.append(str(child.cget("text")))
+            except Exception:
+                pass
+            texts.extend(_label_texts(child))
+        return texts
+    _labels = _label_texts(app)
+    assert "RVC 包下载链接" not in _labels
+    assert "环境包下载链接" not in _labels
     # Deploy progress panel: visible state, controls disabled while
     # running, preset switch blocked, state survives page switches.
     app.show_page("cloud")

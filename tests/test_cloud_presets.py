@@ -55,13 +55,20 @@ class TestCloudPresets(unittest.TestCase):
         self.assertIn("PyTorch 2.1.2", d["image_hint"])
 
     def test_custom_defaults_are_blank(self):
-        # Defaults only: applying them must not clear entered fields
-        # (see TestApplyPresetToFields).
+        # Connection fields blank; internal link defaults (not shown
+        # in UI) still follow the GPU type so custom deploys work.
         d = cloud.preset_defaults("自定义配置", "普通 Nvidia")
         for key in ("cloud_host", "cloud_port", "cloud_user",
-                    "cloud_password", "cloud_install_dir",
-                    "cloud_package_url", "cloud_env_pack_url"):
+                    "cloud_password", "cloud_install_dir"):
             self.assertEqual(d[key], "", key)
+        self.assertTrue(d["cloud_package_url"].endswith(
+            "/RVC20260718NvidiaEA.7z"))
+        self.assertEqual(d["cloud_env_pack_url"],
+                         cloud.ENV_PACK_URL_NORMAL)
+        d50 = cloud.preset_defaults("自定义配置", "50 系")
+        self.assertTrue(d50["cloud_package_url"].endswith(
+            "/RVC20260718Nvidia50x0EA.7z"))
+        self.assertEqual(d50["cloud_env_pack_url"], "")
         self.assertIn("探测", d["ssh_hint"])
 
     def test_unknown_preset_falls_back_to_autodl(self):
@@ -97,6 +104,67 @@ class TestCloudPresets(unittest.TestCase):
             save_config({"cloud_env_pack_url": "",
                          "params": dict(DEFAULT_PARAMS)}, path)
             self.assertEqual(load_config(path)["cloud_env_pack_url"], "")
+
+
+class TestLegacyDefaultMigration(unittest.TestCase):
+    """Saved EA .zip defaults (now 404) migrate to .7z defaults."""
+
+    LEGACY_NORMAL = ("https://www.modelscope.cn/models/TTJX03/"
+                     "rvc-windows-packages/resolve/master/"
+                     "RVC20260718NvidiaEA.zip")
+    LEGACY_50 = ("https://www.modelscope.cn/models/TTJX03/"
+                 "rvc-windows-packages/resolve/master/"
+                 "RVC20260718Nvidia50x0EA.zip")
+
+    def test_legacy_zip_migrates_per_gpu_type(self):
+        for legacy in (self.LEGACY_NORMAL, self.LEGACY_50):
+            self.assertFalse(cloud.package_url_is_custom(legacy))
+            self.assertEqual(
+                cloud.migrate_package_url(legacy, "普通 Nvidia"),
+                cloud.MODELSCOPE_PACKAGE_URL_NORMAL)
+            self.assertEqual(
+                cloud.migrate_package_url(legacy, "50 系"),
+                cloud.MODELSCOPE_PACKAGE_URL_50)
+
+    def test_current_default_of_other_gpu_follows_selection(self):
+        self.assertEqual(
+            cloud.migrate_package_url(
+                cloud.MODELSCOPE_PACKAGE_URL_50, "普通 Nvidia"),
+            cloud.MODELSCOPE_PACKAGE_URL_NORMAL)
+        self.assertEqual(cloud.migrate_package_url("", "50 系"),
+                         cloud.MODELSCOPE_PACKAGE_URL_50)
+        self.assertEqual(cloud.migrate_package_url(None),
+                         cloud.MODELSCOPE_PACKAGE_URL_NORMAL)
+
+    def test_custom_link_respected(self):
+        custom = "https://example.com/my-rvc.zip"
+        self.assertTrue(cloud.package_url_is_custom(custom))
+        self.assertEqual(cloud.migrate_package_url(custom, "50 系"),
+                         custom)
+
+    def test_env_pack_migration(self):
+        self.assertEqual(cloud.migrate_env_pack_url(None, "普通 Nvidia"),
+                         cloud.ENV_PACK_URL_NORMAL)
+        # Known default follows GPU type; opt-out/custom survive.
+        self.assertEqual(
+            cloud.migrate_env_pack_url(cloud.ENV_PACK_URL_NORMAL, "50 系"),
+            "")
+        self.assertFalse(
+            cloud.env_pack_url_is_custom(cloud.ENV_PACK_URL_NORMAL))
+        self.assertEqual(cloud.migrate_env_pack_url("", "普通 Nvidia"), "")
+        self.assertTrue(cloud.env_pack_url_is_custom(""))
+        custom = "https://example.com/env.tar.gz"
+        self.assertEqual(cloud.migrate_env_pack_url(custom, "50 系"),
+                         custom)
+
+    def test_preset_switch_migrates_legacy_despite_edited_flag(self):
+        current = dict(TestApplyPresetToFields.ENTERED,
+                       cloud_package_url=self.LEGACY_NORMAL)
+        merged = cloud.apply_preset_to_fields(
+            current, "自定义配置", "普通 Nvidia",
+            previous_preset="AutoDL", package_url_edited=True)
+        self.assertEqual(merged["cloud_package_url"],
+                         cloud.MODELSCOPE_PACKAGE_URL_NORMAL)
 
 
 class TestApplyPresetToFields(unittest.TestCase):
