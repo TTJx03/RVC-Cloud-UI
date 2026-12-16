@@ -218,7 +218,7 @@ class TestSSHMissingInfo(unittest.TestCase):
         from client.app import RVCLinkApp
         msg = RVCLinkApp._ssh_missing(
             {"host": "", "password": "", "key_path": ""})
-        self.assertIn("主机", msg)
+        self.assertIn("SSH 地址", msg)
         self.assertIn("登录指令", msg)
         self.assertIn("密码或私钥路径", msg)
 
@@ -226,7 +226,7 @@ class TestSSHMissingInfo(unittest.TestCase):
         from client.app import RVCLinkApp
         msg = RVCLinkApp._ssh_missing(
             {"host": "h", "password": "", "key_path": ""})
-        self.assertNotIn("主机", msg)
+        self.assertNotIn("SSH 地址", msg)
         self.assertIn("密码", msg)
 
 

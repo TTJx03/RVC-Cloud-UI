@@ -253,6 +253,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cloud_user": "root",
     "cloud_key_path": "",
     "cloud_install_dir": "/root/autodl-tmp/rvc-cloud",
+    # Provider preset （云端页预设栏）: AutoDL / 优云智算 / 自定义配置.
+    # Presets only prefill hints/defaults; all fields stay editable.
+    # Keep strings in sync with client/cloud.py CLOUD_PRESETS.
+    "cloud_preset": "AutoDL",
+    # RVC package download URL (editable; empty = GPU-type default).
+    "cloud_package_url": "",
     "gpu_type": DEFAULT_GPU_TYPE,
     "tunnel_local_port": 8765,
     "autodl_endpoint": "",

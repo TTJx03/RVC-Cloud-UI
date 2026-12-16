@@ -34,6 +34,9 @@ try:
 except ImportError:  # optional dependency
     paramiko = None  # type: ignore[assignment]
 
+# AutoDL preset default only.  Core deploy logic never assumes this
+# path: every entry point takes the remote work directory from the
+# GUI field (preset-prefilled, user-editable) as a required argument.
 DEFAULT_INSTALL_DIR = "/root/autodl-tmp/rvc-cloud"
 DEFAULT_SERVER_PORT = 8765
 
@@ -57,22 +60,22 @@ DEFAULT_GPU_TYPE = GPU_TYPE_NORMAL
 
 MODELSCOPE_PACKAGE_URL_NORMAL = (
     "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
-    "/resolve/master/RVC20260723Nvidia.7z"
+    "/resolve/master/RVC20260718NvidiaEA.zip"
 )
 MODELSCOPE_PACKAGE_URL_50 = (
     "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
-    "/resolve/master/RVC20260723Nvidia50x0.7z"
+    "/resolve/master/RVC20260718Nvidia50x0EA.zip"
 )
 MODELSCOPE_PACKAGES: Dict[str, Dict[str, str]] = {
     GPU_TYPE_NORMAL: {
         "gpu_type": GPU_TYPE_NORMAL,
         "url": MODELSCOPE_PACKAGE_URL_NORMAL,
-        "filename": "RVC20260723Nvidia.7z",
+        "filename": "RVC20260718NvidiaEA.zip",
     },
     GPU_TYPE_50: {
         "gpu_type": GPU_TYPE_50,
         "url": MODELSCOPE_PACKAGE_URL_50,
-        "filename": "RVC20260723Nvidia50x0.7z",
+        "filename": "RVC20260718Nvidia50x0EA.zip",
     },
 }
 
@@ -91,6 +94,115 @@ def normalize_gpu_type(value: object) -> str:
 def package_for_gpu_type(gpu_type: object) -> Dict[str, str]:
     """Return ``{gpu_type, url, filename}`` for the selected GPU type."""
     return dict(MODELSCOPE_PACKAGES[normalize_gpu_type(gpu_type)])
+
+
+def package_from_url(url: object, gpu_type: object = DEFAULT_GPU_TYPE) -> Dict[str, str]:
+    """Package dict for a user-edited download URL (user edit wins).
+
+    Empty URL falls back to the GPU-type ModelScope default.  The
+    filename is derived from the URL path (never hardcoded); only
+    http(s) .zip/.7z archives are accepted, matching the extractor.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return package_for_gpu_type(gpu_type)
+    from urllib.parse import unquote, urlparse
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise CloudError(f"RVC 包下载链接不合法 (需 http/https 直链): {text!r}")
+    filename = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+    if not filename or "/" in filename or filename in (".", ".."):
+        raise CloudError(f"无法从下载链接识别包文件名: {text!r}")
+    if not filename.lower().endswith((".zip", ".7z")):
+        raise CloudError(
+            f"RVC 包只支持 .zip/.7z 压缩包, 链接文件名: {filename!r}")
+    return {"gpu_type": normalize_gpu_type(gpu_type),
+            "url": text, "filename": filename}
+
+
+# ---------------------------------------------------------------------------
+# Cloud provider presets (云端页预设栏; pure, unit-tested)
+# ---------------------------------------------------------------------------
+# Presets ONLY prefill hints/defaults.  Core deploy logic is generic:
+# it reads host/port/user/password/work-dir/package-URL from the GUI
+# fields whatever preset (if any) prefilled them, and every field
+# stays editable after a preset is applied.
+PRESET_AUTODL = "AutoDL"
+PRESET_YOUYUN = "优云智算"
+PRESET_CUSTOM = "自定义配置"
+CLOUD_PRESETS = [PRESET_AUTODL, PRESET_YOUYUN, PRESET_CUSTOM]
+DEFAULT_CLOUD_PRESET = PRESET_AUTODL
+
+RECOMMENDED_IMAGE_HINT = (
+    "推荐镜像: PyTorch 2.1.2 / Python 3.10 / Ubuntu 22.04 / CUDA 11.8")
+
+_CLOUD_PRESET_DEFS: Dict[str, Dict[str, str]] = {
+    PRESET_AUTODL: {
+        "ssh_hint": (
+            "AutoDL SSH 格式: ssh -p <端口> root@connect.<区域>.seetacloud.com"
+            " (以控制台「SSH 登录指令」为准, 粘贴到「登录指令」可自动识别; "
+            "密码在控制台查看后手动填写)"),
+        "image_hint": RECOMMENDED_IMAGE_HINT + " (AutoDL 选 PyTorch 2.1.2 镜像)",
+        "cloud_user": "root",
+        "cloud_install_dir": DEFAULT_INSTALL_DIR,
+    },
+    PRESET_YOUYUN: {
+        "ssh_hint": (
+            "优云智算 SSH 格式: ssh -p <端口> root@<控制台给出的 SSH 地址>"
+            " (以优云智算控制台显示的登录指令为准, 粘贴到「登录指令」可自动识别; "
+            "密码在控制台查看后手动填写, 请核对地址/端口/用户名)"),
+        "image_hint": RECOMMENDED_IMAGE_HINT + " (优云智算优先选带 PyTorch 2.1.2 的镜像)",
+        "cloud_user": "root",
+        # Sensible generic default; user must verify against the
+        # instance's actual writable/data disk before deploying.
+        "cloud_install_dir": "/root/rvc-cloud",
+    },
+    PRESET_CUSTOM: {
+        "ssh_hint": (
+            "自定义配置: 全部手动填写。填好 SSH 地址/端口/用户名/密码后, "
+            "可点「测试连接并探测目录」自动探测远程可写目录。"),
+        "image_hint": RECOMMENDED_IMAGE_HINT,
+        "cloud_user": "",
+        "cloud_install_dir": "",
+    },
+}
+
+
+def normalize_cloud_preset(value: object) -> str:
+    """Canonicalise a preset value; unknown -> AutoDL (first preset)."""
+    text = str(value or "").strip()
+    return text if text in CLOUD_PRESETS else DEFAULT_CLOUD_PRESET
+
+
+def preset_defaults(preset: object,
+                    gpu_type: object = DEFAULT_GPU_TYPE) -> Dict[str, str]:
+    """Field values to apply when a preset is selected (pure).
+
+    AutoDL/优云智算 prefill SSH/image hints, username, remote work
+    directory and the GPU-type ModelScope package URL; host/port/
+    password stay empty for the user's own instance.  自定义配置
+    clears every field for fully manual entry.  All returned fields
+    remain editable in the GUI.
+    """
+    name = normalize_cloud_preset(preset)
+    definition = _CLOUD_PRESET_DEFS[name]
+    if name == PRESET_CUSTOM:
+        return {
+            "preset": name, "ssh_hint": definition["ssh_hint"],
+            "image_hint": definition["image_hint"],
+            "cloud_host": "", "cloud_port": "", "cloud_user": "",
+            "cloud_password": "", "cloud_install_dir": "",
+            "cloud_package_url": "",
+        }
+    return {
+        "preset": name, "ssh_hint": definition["ssh_hint"],
+        "image_hint": definition["image_hint"],
+        "cloud_host": "", "cloud_port": "", 
+        "cloud_user": definition["cloud_user"],
+        "cloud_password": "",
+        "cloud_install_dir": definition["cloud_install_dir"],
+        "cloud_package_url": package_for_gpu_type(gpu_type)["url"],
+    }
 
 
 # RTX 5050/5060/5070/5080/5090 (incl. Ti / D variants) -> 50 系 package.
@@ -318,6 +430,74 @@ def test_ssh(**connect_kwargs) -> str:
         client.close()
 
 
+
+# ---------------------------------------------------------------------------
+# Remote writable-directory probe (自定义配置; pure logic unit-tested)
+# ---------------------------------------------------------------------------
+def probe_candidates(user: object = "root") -> List[str]:
+    """Writable-dir probe priority list for ``user`` (spec order)."""
+    match = re.match(r"[A-Za-z0-9_.-]+", str(user or "").strip())
+    name = match.group(0) if match else "root"
+    candidates = ["/root/autodl-tmp", "/root", f"/home/{name}",
+                  "/workspace", "/data"]
+    seen: List[str] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.append(cand)
+    return seen
+
+
+def build_probe_command(user: object = "root") -> str:
+    """Remote command printing ``WRITABLE <dir>`` per writable candidate."""
+    quoted = " ".join(shlex.quote(c) for c in probe_candidates(user))
+    return (f"for d in {quoted}; do "
+            'if [ -d "$d" ] && [ -w "$d" ]; then '
+            'echo "WRITABLE $d"; fi; done')
+
+
+def parse_probe_output(output: object,
+                       user: object = "root") -> Optional[str]:
+    """First writable candidate (priority order) -> work directory.
+
+    Parses ``WRITABLE <dir>`` lines from :func:`build_probe_command`;
+    priority order wins over output order.  The returned work
+    directory appends ``/rvc-cloud`` to the base (unless already
+    there).  ``None`` when nothing writable was reported.
+    """
+    writable = set()
+    for line in str(output or "").splitlines():
+        line = line.strip()
+        if line.startswith("WRITABLE "):
+            writable.add(line[len("WRITABLE "):].strip().rstrip("/"))
+    for cand in probe_candidates(user):
+        if cand in writable:
+            return cand if cand.endswith("/rvc-cloud") else cand + "/rvc-cloud"
+    return None
+
+
+def probe_remote_work_dir(**connect_kwargs) -> Dict[str, str]:
+    """SSH in, probe writable dirs, return the suggested work directory.
+
+    Raises :class:`CloudError` (prompting manual entry) when the
+    connection works but no candidate directory is writable.
+    """
+    user = str(connect_kwargs.get("user") or "root")
+    client = ssh_connect(**connect_kwargs)
+    try:
+        _code, out, _err = _run(client, build_probe_command(user), timeout=30)
+    finally:
+        client.close()
+    work_dir = parse_probe_output(out, user)
+    if not work_dir:
+        raise CloudError(
+            "连接成功, 但未探测到可写目录 (已试: "
+            + ", ".join(probe_candidates(user))
+            + ")。请手动填写「远程工作目录」。")
+    return {"install_dir": work_dir,
+            "base_dir": work_dir[: -len("/rvc-cloud")],
+            "message": f"连接成功, 已探测到可写目录, 远程工作目录填入: {work_dir}"}
+
+
 # ---------------------------------------------------------------------------
 # Connection-failure helpers (pure, unit-tested)
 # ---------------------------------------------------------------------------
@@ -405,7 +585,7 @@ def _fetch_token_on_client(client, install_dir: str) -> str:
     return token
 
 
-def fetch_token(install_dir: str = DEFAULT_INSTALL_DIR,
+def fetch_token(install_dir: str,
                 **connect_kwargs) -> str:
     """Fetch the already-deployed service token over SSH.
 
@@ -462,7 +642,11 @@ def _validate_install_dir(install_dir: str) -> str:
     checked locally before any SSH command is built, and
     :func:`build_delete_command` re-checks the resolved path remotely.
     """
-    install_dir = (install_dir or DEFAULT_INSTALL_DIR).strip().rstrip("/")
+    install_dir = str(install_dir or "").strip().rstrip("/")
+    if not install_dir:
+        raise CloudError(
+            "请填写远程工作目录 (选预设会自动预填, 自定义配置可点"
+            "「测试连接并探测目录」自动探测, 也可手动填写)")
     if not install_dir.startswith("/"):
         raise CloudError(f"安装目录不安全: {install_dir!r} (必须是绝对路径)")
     parts = [p for p in install_dir.split("/") if p]
@@ -473,7 +657,7 @@ def _validate_install_dir(install_dir: str) -> str:
     if install_dir in _DANGEROUS_DIRS or len(parts) < 2:
         raise CloudError(
             f"安装目录不安全: {install_dir!r} (必须是至少两级深的具体目录, "
-            f"如 {DEFAULT_INSTALL_DIR})")
+            f"如 /root/rvc-cloud)")
     if any(part in (".", "..") for part in parts):
         raise CloudError(f"安装目录不安全: {install_dir!r} (不能包含 . 或 ..)")
     if any(ch in install_dir for ch in ";&|`$\"'\\~<>\n\r\t"):
@@ -486,7 +670,7 @@ def _validate_install_dir(install_dir: str) -> str:
 # ---------------------------------------------------------------------------
 # Marker -> score.  A real RVC tree (Retrieval-based-Voice-Conversion)
 # has infer-web.py at its root plus configs/ assets/ tools/; the
-# ModelScope .7z may nest that tree one or more levels deep (verified
+# ModelScope package may nest that tree one or more levels deep (verified
 # live: RVC20260723Nvidia/RVC20260718Nvidia/{infer,configs,assets,
 # webui.py,realtime_gui.py,...} — the inner dir is the real root, and
 # that fork has no infer-web.py, hence webui.py/realtime_gui.py).
@@ -508,21 +692,50 @@ _RVC_STRONG_MARKERS = {"infer-web.py", "webui.py", "realtime_gui.py"}
 def find_rvc_root(paths: Iterable[str]) -> Optional[str]:
     """Find the real RVC root in a listing of file/dir paths.
 
-    ``paths`` may be absolute or relative POSIX paths (files and/or
-    directories, trailing slashes allowed).  Every directory that
-    directly contains marker entries is scored; the highest score
-    wins, ties break toward the shallower directory.  Returns the
-    root as a POSIX path string, or ``None`` when no directory looks
-    like an RVC tree (a strong marker — ``infer-web.py`` / ``webui.py``
-    / ``realtime_gui.py`` — or at least two other markers are required,
-    so a stray ``tools/`` folder does not qualify).
+    Primary feature (spec): a directory containing both ``infer``
+    and ``configs``, or containing ``infer/modules``.  This covers
+    both layouts without hardcoding names: the EA .zip extracts
+    directly to the root (``<extract>/infer`` + ``<extract>/configs``
+    -> ``<extract>``), while the old .7z nests it
+    (``<extract>/RVC20260723Nvidia/RVC20260718Nvidia/infer`` + ...
+    -> the innermost matching directory).  Among feature matches
+    the deepest wins.
+
+    Fallback (older/partial trees): marker scoring — a strong marker
+    (``infer-web.py`` / ``webui.py`` / ``realtime_gui.py``) or at
+    least two other markers directly inside a directory; highest
+    score wins, ties break toward the deeper directory.  Returns
+    ``None`` when nothing looks like an RVC tree.
     """
-    scores: Dict[str, int] = {}
-    markers_seen: Dict[str, set] = {}
+    entries = []
     for raw in paths:
         path = str(raw).strip().rstrip("/")
-        if not path:
-            continue
+        if path:
+            entries.append(path)
+
+    # --- primary: infer+configs / infer/modules feature ---
+    infer_parents = set()    # dirs directly containing infer/
+    configs_parents = set()  # dirs directly containing configs/
+    modules_roots = set()    # dirs containing infer/modules
+    for path in entries:
+        parts = [seg for seg in path.split("/") if seg not in ("", ".")]
+        prefix = "/" if path.startswith("/") else ""
+        for idx, seg in enumerate(parts):
+            parent = prefix + "/".join(parts[:idx]) or ("/" if prefix else ".")
+            if seg == "infer":
+                infer_parents.add(parent)
+                if idx + 1 < len(parts) and parts[idx + 1] == "modules":
+                    modules_roots.add(parent)
+            elif seg == "configs":
+                configs_parents.add(parent)
+    feature = (infer_parents & configs_parents) | modules_roots
+    if feature:
+        return sorted(feature, key=lambda p: (-p.count("/"), p))[0]
+
+    # --- fallback: marker scoring ---
+    scores: Dict[str, int] = {}
+    markers_seen: Dict[str, set] = {}
+    for path in entries:
         pure = PurePosixPath(path)
         name = pure.name
         if name not in _RVC_MARKERS:
@@ -536,7 +749,7 @@ def find_rvc_root(paths: Iterable[str]) -> Optional[str]:
     ]
     if not candidates:
         return None
-    candidates.sort(key=lambda p: (-scores[p], p.count("/"), p))
+    candidates.sort(key=lambda p: (-scores[p], -p.count("/"), p))
     return candidates[0]
 
 
@@ -809,12 +1022,26 @@ def build_download_command(install_dir: str, url: str, filename: str) -> str:
     )
 
 
+def archive_stem(filename: str) -> str:
+    """Archive filename without its .zip/.7z suffix (extract dir name)."""
+    name = str(filename or "")
+    lowered = name.lower()
+    for suffix in (".zip", ".7z"):
+        if lowered.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def build_extract_command(install_dir: str, archive: str,
                           extract_dir: str) -> str:
-    """Extract a .7z on the server.
+    """Extract a .zip or .7z RVC package on the server.
 
-    Order: existing ``7z``/``7zz`` -> existing ``py7zr`` -> pip-install
-    ``py7zr`` (pure Python, no root/apt needed) -> ``apt-get install
+    .zip (current EA packages): python3 zipfile first (always present
+    with the recommended image, no extra install), ``unzip`` fallback.
+    The zipfile script skips the bundled Windows runtime/TEMP and
+    refuses members that would escape the extract dir (zip-slip).
+    .7z (legacy packages): existing ``7z``/``7zz`` -> existing
+    ``py7zr`` -> pip-install ``py7zr`` -> ``apt-get install
     p7zip-full`` as a last resort.  All paths are shell-quoted.
     """
     install_dir = _validate_install_dir(install_dir)
@@ -822,6 +1049,36 @@ def build_extract_command(install_dir: str, archive: str,
         if not path.startswith(install_dir + "/"):
             raise CloudError(f"{what}不在安装目录内: {path!r}")
     q_archive, q_extract = shlex.quote(archive), shlex.quote(extract_dir)
+    lowered = archive.lower()
+    if lowered.endswith(".zip"):
+        zip_extract = (
+            "python3 -c 'import os,sys,zipfile; "
+            "dest=os.path.abspath(sys.argv[2]); "
+            "z=zipfile.ZipFile(sys.argv[1]); "
+            "names=[n for n in z.namelist() "
+            "if \"/runtime/\" not in n and \"/TEMP/\" not in n "
+            "and \"__pycache__\" not in n "
+            "and not n.startswith(\"runtime/\") "
+            "and not n.startswith(\"TEMP/\")]; "
+            "[(_ for _ in ()).throw(ValueError(\"zip-slip: \" + n)) "
+            "for n in names "
+            "if os.path.commonpath([dest, os.path.abspath("
+            "os.path.join(dest, n))]) != dest]; "
+            "z.extractall(dest, members=names)' "
+            f"{q_archive} {q_extract}"
+        )
+        return (
+            f"mkdir -p {q_extract} && "
+            f"if python3 -c 'import zipfile' >/dev/null 2>&1; then "
+            f"{zip_extract}; "
+            f"elif command -v unzip >/dev/null 2>&1; then "
+            f"unzip -o -q {q_archive} -d {q_extract} "
+            f"-x '*/runtime/*' '*/TEMP/*' 'runtime/*' 'TEMP/*'; "
+            f"else echo '无法解压 .zip: 无 python3 zipfile/unzip' >&2; "
+            f"exit 127; fi"
+        )
+    if not lowered.endswith(".7z"):
+        raise CloudError(f"不支持的 RVC 包格式 (只支持 .zip/.7z): {archive!r}")
     # Skip the bundled Windows runtime/TEMP (38k files, useless on the
     # Linux cloud host; verified in the ModelScope package layout).
     py7zr_extract = (
@@ -913,7 +1170,7 @@ def _download_and_extract_package(
     client, install_dir: str, package: Dict[str, str],
     log: Callable[[str], None],
 ) -> Optional[str]:
-    """Download (on server) + extract the ModelScope .7z; return RVC root.
+    """Download (on server) + extract the RVC package; return RVC root.
 
     Idempotent: if this package was already extracted and an RVC root
     is found, the download/extract is skipped.  If extraction fails
@@ -921,7 +1178,7 @@ def _download_and_extract_package(
     deleted and downloaded once more from scratch.
     """
     filename = package["filename"]
-    stem = filename[:-3] if filename.endswith(".7z") else filename
+    stem = archive_stem(filename)
     archive = f"{install_dir}/packages/{filename}"
     extract_dir = f"{install_dir}/rvc-package/{stem}"
 
@@ -961,8 +1218,8 @@ def _download_and_extract_package(
             _run(client, f"rm -f {shlex.quote(archive)}", timeout=60)
             continue
         raise CloudError(
-            "解压完成但未找到 RVC 根目录 (缺少 infer-web.py / configs / "
-            f"assets 等标记), 请检查 {extract_dir} 的内容。\n{tail[-1000:]}")
+            "解压完成但未找到 RVC 根目录 (缺少 infer+configs 或 "
+            f"infer/modules 特征), 请检查 {extract_dir} 的内容。\n{tail[-1000:]}")
     return None  # unreachable
 
 
@@ -1112,9 +1369,10 @@ def _install_package_dependencies(
 
 
 def deploy_and_start(
-    install_dir: str = DEFAULT_INSTALL_DIR,
+    install_dir: str,
     server_port: int = DEFAULT_SERVER_PORT,
     gpu_type: str = DEFAULT_GPU_TYPE,
+    package_url: str = "",
     download_package: bool = True,
     auto_detect_gpu: bool = True,
     log: Callable[[str], None] = lambda _msg: None,
@@ -1135,7 +1393,8 @@ def deploy_and_start(
     """
     install_dir = _validate_install_dir(install_dir)
     gpu_type = normalize_gpu_type(gpu_type)
-    package = package_for_gpu_type(gpu_type)
+    # User-edited package URL wins; empty falls back to GPU default.
+    package = package_from_url(package_url, gpu_type)
     client = ssh_connect(**connect_kwargs)
     try:
         log(f"已连接, 准备部署到 {install_dir}")
@@ -1177,7 +1436,8 @@ def deploy_and_start(
 
         rvc_root: Optional[str] = None
         if download_package:
-            log(f"显卡类型: {gpu_type}, 魔塔包: {package['filename']}")
+            log(f"显卡类型: {gpu_type}, RVC 包: {package['filename']} "
+                f"({package['url']})")
             rvc_root = _download_and_extract_package(
                 client, install_dir, package, log)
         else:
@@ -1292,7 +1552,7 @@ def deploy_and_start(
 
 def service_action(
     action: str,
-    install_dir: str = DEFAULT_INSTALL_DIR,
+    install_dir: str,
     server_port: int = DEFAULT_SERVER_PORT,
     **connect_kwargs,
 ) -> str:
@@ -1314,7 +1574,7 @@ def service_action(
 
 
 def repair_environment(
-    install_dir: str = DEFAULT_INSTALL_DIR,
+    install_dir: str,
     log: Callable[[str], None] = lambda _msg: None,
     **connect_kwargs,
 ) -> str:
@@ -1379,7 +1639,7 @@ def _restart(client, install_dir: str) -> str:
 
 def download_log(
     local_path,
-    install_dir: str = DEFAULT_INSTALL_DIR,
+    install_dir: str,
     **connect_kwargs,
 ) -> str:
     install_dir = _validate_install_dir(install_dir)
@@ -1398,7 +1658,7 @@ def download_log(
 
 
 def delete_deployment(
-    install_dir: str = DEFAULT_INSTALL_DIR,
+    install_dir: str,
     **connect_kwargs,
 ) -> str:
     """停止服务并清空安装目录. Caller must confirm with the user first.

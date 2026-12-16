@@ -749,10 +749,30 @@ class RVCLinkApp(tk.Tk):
             value=str(cfg.get("cloud_install_dir", cloud_mod.DEFAULT_INSTALL_DIR)))
         self.gpu_type = tk.StringVar(
             value=normalize_gpu_type(cfg.get("gpu_type")))
+        # Provider preset + editable package URL.  Presets only
+        # prefill hints/defaults (see cloud.preset_defaults); every
+        # field stays editable and deploy reads the fields, never
+        # the preset.  Startup restores saved fields as-is and only
+        # refreshes the hint text (no field is overwritten).
+        self.cloud_preset = tk.StringVar(
+            value=cloud_mod.normalize_cloud_preset(cfg.get("cloud_preset")))
+        saved_url = str(cfg.get("cloud_package_url", "") or "").strip()
+        default_url = cloud_mod.package_for_gpu_type(
+            self.gpu_type.get())["url"]
+        self.cloud_package_url = tk.StringVar(value=saved_url or default_url)
+        # User-edited URL wins over GPU-type prefill.
+        self._package_url_edited = bool(saved_url and saved_url != default_url)
+        self._applying_cloud_preset = False
+        _preset = cloud_mod.preset_defaults(
+            self.cloud_preset.get(), self.gpu_type.get())
+        self.cloud_preset_hint = tk.StringVar(
+            value=_preset["ssh_hint"] + "\n" + _preset["image_hint"])
         self.gpu_package_info = tk.StringVar(value="")
         self._update_gpu_package_info()
         self.gpu_type.trace_add(
-            "write", lambda *_a: self._update_gpu_package_info())
+            "write", lambda *_a: self._on_gpu_type_changed())
+        self.cloud_package_url.trace_add(
+            "write", lambda *_a: self._on_package_url_changed())
         self.ssh_command = tk.StringVar(value="")
         self.autodl_token = tk.StringVar(value="")  # session-only secret
         self.autodl_endpoint = tk.StringVar(value=str(cfg.get("autodl_endpoint", "")))
@@ -1389,7 +1409,7 @@ class RVCLinkApp(tk.Tk):
         """'' when SSH info is complete, else what the user must fill."""
         missing = []
         if not kwargs.get("host"):
-            missing.append("主机 (或在「登录指令」里粘贴完整的 ssh 登录指令)")
+            missing.append("SSH 地址 (或在「登录指令」里粘贴完整的 ssh 登录指令)")
         if not kwargs.get("password") and not kwargs.get("key_path"):
             missing.append("密码或私钥路径 (二选一)")
         return "、".join(missing)
@@ -1616,6 +1636,9 @@ class RVCLinkApp(tk.Tk):
             "cloud_user": self.cloud_user.get(),
             "cloud_key_path": self.cloud_key_path.get(),
             "cloud_install_dir": self.cloud_install_dir.get(),
+            "cloud_preset": cloud_mod.normalize_cloud_preset(
+                self.cloud_preset.get()),
+            "cloud_package_url": self.cloud_package_url.get().strip(),
             "gpu_type": normalize_gpu_type(self.gpu_type.get()),
             "tunnel_local_port": int(self.server_port.get() or 8765),
             "autodl_endpoint": self.autodl_endpoint.get(),
@@ -1650,7 +1673,27 @@ class RVCLinkApp(tk.Tk):
         self.cloud_user.set(str(cfg.get("cloud_user", "root")))
         self.cloud_key_path.set(str(cfg.get("cloud_key_path", "")))
         self.cloud_install_dir.set(str(cfg.get("cloud_install_dir", "")))
-        self.gpu_type.set(normalize_gpu_type(cfg.get("gpu_type")))
+        # Restore preset + package URL without overwriting other
+        # saved fields; only the hint text follows the preset.
+        self._applying_cloud_preset = True
+        try:
+            self.cloud_preset.set(cloud_mod.normalize_cloud_preset(
+                cfg.get("cloud_preset")))
+            self.gpu_type.set(normalize_gpu_type(cfg.get("gpu_type")))
+            saved_url = str(cfg.get("cloud_package_url", "") or "").strip()
+            self.cloud_package_url.set(
+                saved_url or cloud_mod.package_for_gpu_type(
+                    self.gpu_type.get())["url"])
+            _preset = cloud_mod.preset_defaults(
+                self.cloud_preset.get(), self.gpu_type.get())
+            self.cloud_preset_hint.set(
+                _preset["ssh_hint"] + "\n" + _preset["image_hint"])
+        finally:
+            self._applying_cloud_preset = False
+        self._package_url_edited = bool(
+            saved_url and saved_url != cloud_mod.package_for_gpu_type(
+                self.gpu_type.get())["url"])
+        self._update_gpu_package_info()
         self.autodl_endpoint.set(str(cfg.get("autodl_endpoint", "")))
         params = clamp_params(cfg.get("params", {}))
         for key, var in self.param_vars.items():
@@ -2163,21 +2206,96 @@ class RVCLinkApp(tk.Tk):
 
     # ------------------------------------------------------------ 云端 page
     def _update_gpu_package_info(self) -> None:
-        package = cloud_mod.package_for_gpu_type(self.gpu_type.get())
+        url = ""
+        if hasattr(self, "cloud_package_url"):
+            url = self.cloud_package_url.get().strip()
+        try:
+            package = cloud_mod.package_from_url(url, self.gpu_type.get())
+        except cloud_mod.CloudError as exc:
+            self.gpu_package_info.set(f"RVC 包下载链接有误: {exc}")
+            return
         self.gpu_package_info.set(
-            f"一键部署将在服务器上下载魔塔包 {package['filename']}"
-            " 并解压到安装目录 (断点续传)。")
+            f"一键部署将在服务器上下载 RVC 包 {package['filename']}"
+            " 并解压到远程工作目录 (断点续传, 自动识别 RVC 根目录)。")
+
+    def _on_gpu_type_changed(self) -> None:
+        # GPU selection prefills the package URL, unless the user
+        # edited it (user edit wins) or 自定义配置 cleared it.
+        if (not getattr(self, "_package_url_edited", False)
+                and hasattr(self, "cloud_package_url")):
+            self._applying_cloud_preset = True
+            try:
+                self.cloud_package_url.set(
+                    cloud_mod.package_for_gpu_type(
+                        self.gpu_type.get())["url"])
+            finally:
+                self._applying_cloud_preset = False
+        self._update_gpu_package_info()
+
+    def _on_package_url_changed(self) -> None:
+        if not getattr(self, "_applying_cloud_preset", False):
+            self._package_url_edited = True
+        self._update_gpu_package_info()
+
+    def _apply_cloud_preset(self, preset: str) -> None:
+        """Apply a provider preset: prefill hints/defaults only.
+
+        AutoDL/优云智算 prefill SSH/image hints, username, remote
+        work directory and the GPU-type package URL (host/port/
+        password cleared for the user's own instance); 自定义配置
+        clears every field.  All fields remain editable afterwards.
+        """
+        defaults = cloud_mod.preset_defaults(preset, self.gpu_type.get())
+        self._applying_cloud_preset = True
+        try:
+            self.cloud_preset.set(defaults["preset"])
+            self.cloud_host.set(defaults["cloud_host"])
+            self.cloud_port.set(defaults["cloud_port"])
+            self.cloud_user.set(defaults["cloud_user"])
+            self.cloud_password.set(defaults["cloud_password"])
+            self.cloud_key_path.set("")
+            self.ssh_command.set("")
+            self.cloud_install_dir.set(defaults["cloud_install_dir"])
+            self.cloud_package_url.set(defaults["cloud_package_url"])
+            self.cloud_preset_hint.set(
+                defaults["ssh_hint"] + "\n" + defaults["image_hint"])
+        finally:
+            self._applying_cloud_preset = False
+        # Custom clears the URL for manual entry; GPU changes must
+        # not silently refill it.  Other presets track GPU prefill.
+        self._package_url_edited = (
+            defaults["preset"] == cloud_mod.PRESET_CUSTOM)
+        self._update_gpu_package_info()
+        self.cloud_log_line(
+            f"已切换云端预设: {defaults['preset']} "
+            "(仅预填提示/默认值, 所有字段仍可手动修改)")
+        self.set_status(f"云端预设: {defaults['preset']}")
 
     def _build_cloud_page(self, page) -> None:
         ssh = self._section(page, "云服务器 (SSH)")
+        # Provider preset selector, fixed order: AutoDL / 优云智算 /
+        # 自定义配置.  Presets only prefill hints/defaults.
         row = tk.Frame(ssh, bg=PANEL)
         row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="主机", style="Panel.TLabel", width=14).pack(side="left")
+        ttk.Label(row, text="服务商预设", style="Panel.TLabel", width=14).pack(
+            side="left")
+        for preset in cloud_mod.CLOUD_PRESETS:
+            ttk.Radiobutton(
+                row, text=preset, value=preset,
+                variable=self.cloud_preset,
+                command=lambda p=preset: self._apply_cloud_preset(p),
+            ).pack(side="left", padx=6)
+        ttk.Label(ssh, textvariable=self.cloud_preset_hint,
+                  style="PanelMuted.TLabel", wraplength=900,
+                  justify="left").pack(anchor="w", padx=10, pady=(2, 4))
+        row = tk.Frame(ssh, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="SSH 地址", style="Panel.TLabel", width=14).pack(side="left")
         ttk.Entry(row, textvariable=self.cloud_host, width=30).pack(
             side="left", fill="x", expand=True)
-        ttk.Label(row, text="端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Label(row, text="SSH 端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
         ttk.Entry(row, textvariable=self.cloud_port, width=8).pack(side="left")
-        ttk.Label(row, text="用户", style="Panel.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Label(row, text="用户名", style="Panel.TLabel").pack(side="left", padx=(10, 4))
         ttk.Entry(row, textvariable=self.cloud_user, width=12).pack(side="left")
         self._field(ssh, "密码", self.cloud_password, show="*")
         row = tk.Frame(ssh, bg=PANEL)
@@ -2193,10 +2311,21 @@ class RVCLinkApp(tk.Tk):
             side="left", fill="x", expand=True)
         ttk.Button(row, text="识别登录指令",
                    command=self.recognize_ssh_command).pack(side="left", padx=6)
-        self._field(ssh, "安装目录", self.cloud_install_dir)
-        ttk.Label(ssh, text="密码仅保存在本次会话内存中, 不写入配置文件; "
+        row = tk.Frame(ssh, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row, text="远程工作目录", style="Panel.TLabel", width=14).pack(
+            side="left")
+        ttk.Entry(row, textvariable=self.cloud_install_dir).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="测试连接并探测目录",
+                   command=self.cloud_probe_dir).pack(side="left", padx=6)
+        self._field(ssh, "RVC 包下载链接", self.cloud_package_url)
+        ttk.Label(ssh, text="预设只预填提示和默认值, 上面所有字段都可手动修改; "
+                            "包下载链接默认按显卡类型填魔塔直链, 手动改后以手动为准。"
+                            "密码仅保存在本次会话内存中, 不写入配置文件; "
                             "未知主机密钥会弹窗确认指纹后才信任。",
-                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+                  style="PanelMuted.TLabel", wraplength=900,
+                  justify="left").pack(anchor="w", padx=10, pady=(0, 8))
 
         gpu = self._section(page, "显卡类型与 RVC 包 (魔塔)")
         row = tk.Frame(gpu, bg=PANEL)
@@ -2213,9 +2342,10 @@ class RVCLinkApp(tk.Tk):
                       anchor="w", padx=10, pady=(2, 2))
         ttk.Label(gpu,
                   text="普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
-                       "5060/5070/5080/5090。「检测显卡」通过 SSH 运行 "
-                       "nvidia-smi 并自动选中推荐类型, 你仍可手动改选, "
-                       "部署时以手动选择为准。",
+                       "5060/5070/5080/5090。切换显卡类型会预填对应的魔塔包"
+                       "下载链接 (已手动改过链接则不覆盖)。「检测显卡」通过 "
+                       "SSH 运行 nvidia-smi 并自动选中推荐类型, 你仍可手动"
+                       "改选, 部署时以手动选择和链接字段为准。",
                   style="PanelMuted.TLabel", wraplength=900).pack(
                       anchor="w", padx=10, pady=(0, 8))
 
@@ -2263,20 +2393,33 @@ class RVCLinkApp(tk.Tk):
 
         notes = self._section(page, "注意事项")
         note_text = (
-            "1. 云端服务默认只监听服务器自己的 127.0.0.1:8765, 本机靠 SSH 隧道访问; "
+            "1. 推荐镜像环境: PyTorch 2.1.2 / Python 3.10 / Ubuntu 22.04 / "
+            "CUDA 11.8。如果所选平台没有预装上述环境, 开机后执行: "
+            "pip install torch==2.1.2+cu118 torchvision torchaudio "
+            "--index-url https://download.pytorch.org/whl/cu118"
+            "(注: 部分网络下 download.pytorch.org 可能很慢或超时, "
+            "优先选预装该镜像的平台/镜像)。\n"
+            "2. 2080Ti 等老卡可能因驱动不支持高版本 CUDA 导致无法开机, "
+            "优先选 3090 / 4090。\n"
+            "3. 不同服务商的 SSH 地址格式、默认工作目录可能不同, "
+            "选预设后仍需核对并粘贴自己的实际信息; 预设只预填提示和默认值, "
+            "所有字段都可再手动修改。从魔塔拉取包的逻辑通用, 不依赖特定服务商。\n"
+            "4. 云端服务默认只监听服务器自己的 127.0.0.1:8765, 本机靠 SSH 隧道访问; "
             "不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
             "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。"
             "隧道会自动建立: 一键部署成功后自动建, 变声页测试连接/上传模型/开始变声时"
             "也会自动建 (令牌为空时还会自动从云端 token.txt 读取), 无需手动操作; "
-            "也可点变声页「一键建立隧道」。\n"
-            "2. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
-            "在服务器上下载所选魔塔 RVC 包并解压定位根目录、安装依赖、生成新令牌并启动服务; "
+            "也可点变声页「一键建立隧道」。连接失败会提示「隧道未建立」并提供一键建立。\n"
+            "5. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
+            "在服务器上按「RVC 包下载链接」下载 RVC 包 (.zip/.7z) 并解压、"
+            "自动识别真正的 RVC 根目录 (infer+configs 或 infer/modules 特征, "
+            "处理嵌套与直接根目录两种布局)、安装依赖、生成新令牌并启动服务; "
             "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。"
-            "主机为空时粘贴登录指令即可, 部署/建隧道前会自动识别。\n"
-            "3. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
+            "SSH 地址为空时粘贴登录指令即可, 部署/建隧道前会自动识别。\n"
+            "6. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
             "并在连接状态/统计中给出具体原因。真实推理效果需用真实模型在云端实测确认。\n"
-            "4. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
-            "5. 删除部署会停止服务并清空安装目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
+            "7. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
+            "8. 删除部署会停止服务并清空远程工作目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
         )
         label = ttk.Label(notes, text=note_text, style="PanelMuted.TLabel",
                           wraplength=940, justify="left")
@@ -2356,16 +2499,52 @@ class RVCLinkApp(tk.Tk):
         self.run_async("检测显卡", lambda: cloud_mod.detect_gpu_remote(**kwargs),
                        on_done=done)
 
+    def cloud_probe_dir(self) -> None:
+        """测试连接并探测目录 (自定义配置): fill remote work directory."""
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
+
+        def done(result):
+            self.cloud_install_dir.set(result["install_dir"])
+            self.cloud_log_line(result["message"] + " (可手动修改)")
+            self.set_status(result["message"])
+
+        def failed(exc):
+            self.cloud_log_line(f"探测目录失败: {exc}")
+            messagebox.showwarning(
+                "探测目录失败",
+                f"{exc}\n\n请手动填写「远程工作目录」后继续。")
+
+        self.run_async(
+            "测试连接并探测目录",
+            lambda: cloud_mod.probe_remote_work_dir(**kwargs),
+            on_done=done, on_error=failed)
+
     def cloud_deploy(self) -> None:
         kwargs = self._require_ssh_info()
         if kwargs is None:
             return
-        install_dir = self.cloud_install_dir.get()
+        install_dir = self.cloud_install_dir.get().strip()
+        if not install_dir:
+            messagebox.showwarning(
+                "缺少远程工作目录",
+                "请先填写「远程工作目录」: 选 AutoDL/优云智算预设会自动预填, "
+                "自定义配置可点「测试连接并探测目录」自动探测, 也可手动填写。")
+            return
+        package_url = self.cloud_package_url.get().strip()
+        if not package_url:
+            messagebox.showwarning(
+                "缺少 RVC 包下载链接",
+                "请填写「RVC 包下载链接」: 选 AutoDL/优云智算预设或切换显卡"
+                "类型会预填魔塔直链, 自定义配置请手动粘贴 .zip/.7z 直链。")
+            return
         gpu_type = normalize_gpu_type(self.gpu_type.get())
 
         def work():
             return cloud_mod.deploy_and_start(
                 install_dir=install_dir, gpu_type=gpu_type,
+                package_url=package_url,
                 log=self.cloud_log_line, **kwargs)
 
         def done(result):
@@ -2554,6 +2733,22 @@ def smoke_test() -> int:
     app.gpu_type.set("普通 Nvidia")
     app.update_idletasks()
     assert app._gather_config()["gpu_type"] == "普通 Nvidia"
+    # Provider presets: fixed order, prefill vs custom-clear, and
+    # user-edited package URL wins over GPU prefill.
+    assert cloud_mod.CLOUD_PRESETS == ["AutoDL", "优云智算", "自定义配置"]
+    app._apply_cloud_preset("优云智算")
+    assert app.cloud_install_dir.get() == "/root/rvc-cloud"
+    assert app.cloud_package_url.get().endswith("RVC20260718NvidiaEA.zip")
+    app.cloud_package_url.set("https://example.com/custom.zip")
+    app.gpu_type.set("50 系")
+    app.update_idletasks()
+    assert app.cloud_package_url.get() == "https://example.com/custom.zip"
+    app._apply_cloud_preset("自定义配置")
+    assert app.cloud_host.get() == "" and app.cloud_install_dir.get() == ""
+    assert app.cloud_package_url.get() == ""
+    app._apply_cloud_preset("AutoDL")
+    assert app.cloud_install_dir.get() == "/root/autodl-tmp/rvc-cloud"
+    assert app._gather_config()["cloud_preset"] == "AutoDL"
     params = app.current_params()
     assert params["f0_method"] in F0_METHODS
     app.destroy()
