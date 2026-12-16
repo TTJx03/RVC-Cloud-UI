@@ -942,6 +942,30 @@ VERIFIED_FCPE_DEPS = (
     "hyper-connections",
 )
 
+# Import names belonging to the fcpe chain only.  If an install leaves
+# ONLY these missing, the core pipeline modules already import — the
+# fix is reinstalling the small fcpe chain, never falling back to the
+# full filtered package requirements (2026-12-16: verified set was OK,
+# only torchfcpe missing, yet the fallback re-downloaded faiss-cpu
+# 1.16.1 at 68 kB/s and stretched the deploy past 20 minutes).
+FCPE_CHAIN_MODULES = frozenset({
+    "torchfcpe", "einops", "local_attention", "local-attention",
+    "rotary_embedding_torch", "rotary-embedding-torch",
+    "hyper_connections", "hyper-connections",
+})
+CORE_RVC_MODULES = tuple(
+    m for m in REQUIRED_RVC_MODULES if m not in FCPE_CHAIN_MODULES)
+
+
+def core_missing_modules(missing: List[str]) -> List[str]:
+    """Missing modules outside the fcpe chain (pipeline-critical)."""
+    return [m for m in missing if m not in FCPE_CHAIN_MODULES]
+
+
+def only_fcpe_missing(missing: List[str]) -> bool:
+    """True when something is missing but only fcpe-chain modules."""
+    return bool(missing) and not core_missing_modules(missing)
+
 
 def is_verified_image(python_version: str, torch_version: str) -> bool:
     """True for the live-verified AutoDL image: py3.10 + torch 2.1.2."""
@@ -990,7 +1014,7 @@ def classify_deps_status(missing: List[str], pip_code: int = 0,
         return True, (f"依赖验证通过 (所需模块均可导入; pip 退出码 "
                       f"{pip_code}, 可能有个别非必需包未装上)")
     return True, "依赖验证通过 (faiss/soundfile/librosa/transformers/" \
-                 "parselmouth/torchaudio/scipy 均可导入)"
+                 "parselmouth/torchaudio/scipy/torchfcpe 均可导入)"
 
 
 # Reasons that mean "not loaded yet" rather than "load failed": READY
@@ -1423,12 +1447,38 @@ def _pip_install_requirements(client, install_dir: str, lines: List[str],
     q = shlex.quote(install_dir)
     return _run_streaming(
         client,
+        # --timeout/--retries: slow mirrors (68 kB/s seen live) must
+        # not hang a deploy forever on one stalled connection; pip's
+        # wheel cache stays enabled so redeploys reuse downloads.
         f"cd {q} && if [ -x .venv/bin/python ]; then "
-        f".venv/bin/python -m pip install -r {shlex.quote(path)}; "
-        f"else python3 -m pip install --user "
-        f"-r {shlex.quote(path)}; fi",
+        f".venv/bin/python -m pip install --timeout 60 --retries 5 "
+        f"--prefer-binary -r {shlex.quote(path)}; "
+        f"else python3 -m pip install --user --timeout 60 --retries 5 "
+        f"--prefer-binary -r {shlex.quote(path)}; fi",
         what, log, timeout=3600,
     )
+
+
+def _install_fcpe_chain(client, install_dir: str,
+                        log: Callable[[str], None]) -> Tuple[int, str]:
+    """Install the fcpe --no-deps chain; loud log + one retry.
+
+    Previously the caller ignored this pip result entirely, so a
+    failed fcpe install surfaced only as "torchfcpe missing" and
+    triggered the full filtered-requirements fallback.
+    """
+    code, tail = _pip_install_requirements(
+        client, install_dir, list(VERIFIED_FCPE_DEPS),
+        "requirements-rvc-fcpe.txt", "安装 fcpe 依赖", log)
+    if code != 0:
+        log(f"警告: fcpe 依赖安装失败 (退出码 {code}), 重试一次…")
+        code, tail = _pip_install_requirements(
+            client, install_dir, list(VERIFIED_FCPE_DEPS),
+            "requirements-rvc-fcpe.txt", "安装 fcpe 依赖 (重试)", log)
+        if code != 0:
+            log(f"警告: fcpe 依赖重试仍失败 (退出码 {code}): "
+                f"{tail.strip()[-500:]}")
+    return code, tail
 
 
 def _install_package_dependencies(
@@ -1454,6 +1504,31 @@ def _install_package_dependencies(
     if not rvc_root:
         return False, ("未定位 RVC 包, 未安装 RVC 依赖, "
                        "服务只能直通假变声")
+
+    # Cached-environment fast path: a redeploy over an existing venv
+    # whose imports already verify needs no pip at all (the slow part
+    # of every redeploy).  环境修复 deletes .venv first, so repair
+    # still reinstalls from scratch.
+    _c, venv_out, _e = _run(
+        client,
+        f"test -x {shlex.quote(install_dir)}/.venv/bin/python && echo yes",
+        timeout=30)
+    if venv_out.strip() == "yes":
+        cached_missing = _verify_rvc_imports(client, install_dir, log)
+        if not cached_missing:
+            log("已有 venv 且依赖导入检查通过, 跳过 pip 安装 (缓存环境)")
+            return classify_deps_status([], 0, "")
+        if only_fcpe_missing(cached_missing):
+            log("已有 venv 核心模块齐全, 仅缺 fcpe 链 "
+                f"({', '.join(cached_missing)}), 只补装 fcpe 依赖…")
+            fcpe_code, fcpe_tail = _install_fcpe_chain(
+                client, install_dir, log)
+            cached_missing = _verify_rvc_imports(client, install_dir, log)
+            return classify_deps_status(
+                cached_missing, fcpe_code, fcpe_tail)
+        log("已有 venv 但核心模块缺失 "
+            f"({', '.join(core_missing_modules(cached_missing))}), "
+            "走完整依赖安装…")
 
     # Probe the image to pick the install set.
     _c, probe_out, _e = _run(
@@ -1521,13 +1596,27 @@ def _install_package_dependencies(
         if pip_code != 0:
             log(f"警告: {label} pip 安装失败 (退出码 {pip_code}), "
                 "继续做导入检查确认实际缺失…")
-        _pip_install_requirements(
-            client, install_dir, list(VERIFIED_FCPE_DEPS),
-            "requirements-rvc-fcpe.txt", "安装 fcpe 依赖", log)
+        fcpe_code, fcpe_tail = _install_fcpe_chain(
+            client, install_dir, log)
         missing = _verify_rvc_imports(client, install_dir, log)
         if not missing:
             break
-        log(f"警告: {label} 后仍缺模块 {', '.join(missing)}"
+        if only_fcpe_missing(missing):
+            # Core modules import fine; only the fcpe chain is short.
+            # One more targeted chain install, then stop — falling
+            # back to the full filtered set here re-downloads the
+            # whole stack for one small package (2026-12-16).
+            log(f"警告: {label} 后核心模块齐全, 仅缺 fcpe 链 "
+                f"({', '.join(missing)}), 只补装 fcpe 依赖, "
+                "不回退整套依赖…")
+            fcpe_code, fcpe_tail = _install_fcpe_chain(
+                client, install_dir, log)
+            missing = _verify_rvc_imports(client, install_dir, log)
+            if missing:
+                pip_code, pip_tail = fcpe_code, fcpe_tail
+            break
+        log(f"警告: {label} 后仍缺核心模块 "
+            f"{', '.join(core_missing_modules(missing))}"
             + ("，尝试另一套依赖…" if label != attempts[-1][0] else ""))
     ok, status = classify_deps_status(missing, pip_code, pip_tail)
     if not ok:

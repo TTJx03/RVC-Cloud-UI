@@ -53,6 +53,22 @@ class TestClassifyDepsStatus(unittest.TestCase):
         self.assertIn("退出码 1", status)
 
 
+class TestOnlyFcpeMissing(unittest.TestCase):
+    def test_only_fcpe(self):
+        self.assertTrue(cloud.only_fcpe_missing(["torchfcpe"]))
+        self.assertTrue(cloud.only_fcpe_missing(
+            ["torchfcpe", "einops"]))
+
+    def test_core_missing(self):
+        self.assertFalse(cloud.only_fcpe_missing(["faiss"]))
+        self.assertFalse(cloud.only_fcpe_missing(
+            ["torchfcpe", "faiss"]))
+        self.assertFalse(cloud.only_fcpe_missing([]))
+        self.assertEqual(
+            cloud.core_missing_modules(["torchfcpe", "faiss"]),
+            ["faiss"])
+
+
 class TestVerifiedImage(unittest.TestCase):
     def test_verified(self):
         self.assertTrue(cloud.is_verified_image("3.10.8", "2.1.2+cu118"))
@@ -152,11 +168,15 @@ class TestInstallFlow(unittest.TestCase):
     """Mocked SSH: pip outcomes + import-check outcomes per attempt."""
 
     def _run_install(self, probe, requirements, pip_results,
-                     import_outputs):
+                     import_outputs, venv_exists=False,
+                     fcpe_results=None):
         client = _FakeClient()
         logs = []
+        fcpe_iter = iter(fcpe_results or [])
 
         def fake_run(_client, command, timeout=120):
+            if command.startswith("test -x ") and ".venv" in command:
+                return (0, "yes\n", "") if venv_exists else (1, "", "")
             if "torch.__version__" in command:
                 return 0, probe, ""
             if command.startswith("cat "):
@@ -171,7 +191,7 @@ class TestInstallFlow(unittest.TestCase):
 
         def fake_streaming(_client, _command, what, _log, timeout=3600):
             if "fcpe" in what:  # auxiliary --no-deps install
-                return 0, "ok"
+                return next(fcpe_iter, (0, "ok"))
             return next(pip_iter)
 
         with mock.patch.object(cloud, "_run", fake_run), \
@@ -220,6 +240,69 @@ class TestInstallFlow(unittest.TestCase):
         self.assertTrue(ok)
         self.assertGreaterEqual(len(client.files), 2)  # both sets
         self.assertIn("torchfcpe", "".join(client.files.values()))
+
+    def test_only_torchfcpe_missing_never_falls_back(self):
+        # 2026-12-16 live: verified set OK, only torchfcpe missing,
+        # yet the full filtered set was installed (20+ min deploy).
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[(0, "ok")],  # filtered set must never run
+            import_outputs=[
+                "MISSING torchfcpe: No module named 'torchfcpe'\n",
+                "OK faiss\nOK torchfcpe\n"])
+        self.assertTrue(ok)
+        written = "".join(client.files.values())
+        self.assertNotIn("faiss-cpu==1.16.1", written)
+        self.assertTrue(any("只补装 fcpe" in line for line in logs))
+
+    def test_only_fcpe_still_missing_after_retry_is_failure(self):
+        missing = "MISSING torchfcpe: No module named 'torchfcpe'\n"
+        ok, status, client, _logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[(0, "ok")],
+            import_outputs=[missing, missing])
+        self.assertFalse(ok)
+        self.assertIn("torchfcpe", status)
+        self.assertNotIn("faiss-cpu==1.16.1",
+                         "".join(client.files.values()))
+
+    def test_fcpe_pip_failure_is_loud_and_retried(self):
+        ok, _status, _client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements=None,
+            pip_results=[(0, "ok")],
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            fcpe_results=[(1, "ERROR: mirror timeout"), (0, "ok")])
+        self.assertTrue(ok)
+        self.assertTrue(any("fcpe 依赖安装失败" in line
+                            for line in logs))
+
+    def test_cached_venv_skips_pip_entirely(self):
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[],  # any pip call would raise StopIteration
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            venv_exists=True)
+        self.assertTrue(ok)
+        self.assertEqual(client.files, {})
+        self.assertTrue(any("跳过 pip" in line for line in logs))
+
+    def test_cached_venv_only_fcpe_missing_installs_chain_only(self):
+        ok, _status, client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[],
+            import_outputs=[
+                "MISSING torchfcpe: No module named 'torchfcpe'\n",
+                "OK faiss\nOK torchfcpe\n"],
+            venv_exists=True)
+        self.assertTrue(ok)
+        written = "".join(client.files.values())
+        self.assertIn("torchfcpe", written)
+        self.assertNotIn("faiss-cpu", written)
 
     def test_no_rvc_root_is_failure(self):
         ok, status = cloud._install_package_dependencies(

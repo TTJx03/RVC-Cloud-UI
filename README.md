@@ -168,7 +168,12 @@ RVC 包下载链接）选完预设后都可再手动修改：
      （faiss-cpu、librosa、transformers、praat-parselmouth、
      torchaudio 等），其它镜像装过滤后的包内 requirements
      （过滤 Windows 专用包/平台标记/本地路径与 torch 三件套，
-     过滤项逐条记日志），一套失败自动试另一套。装完会在 venv
+     过滤项逐条记日志），核心模块缺失时一套失败自动试另一套；
+     若核心模块齐全、仅缺 fcpe 链（torchfcpe 等），只补装 fcpe
+     小链并重试，绝不回退整套依赖重下。重复部署时若已有 venv
+     且 import 验证通过，直接跳过 pip（缓存环境；「环境修复」会
+     先删 venv，仍是全量重装）。pip 带 --timeout/--retries 且
+     保留 wheel 缓存。装完会在 venv
      里逐个 import 验证必需模块；仍有缺失时部署会明确报
      「依赖未就绪、只能直通假变声」，不会假装成功——此时点
      云端页「环境修复」重装依赖（修复也会做同样的导入验证）。
