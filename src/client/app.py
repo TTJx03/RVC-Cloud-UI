@@ -30,6 +30,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+import customtkinter as ctk
+
 try:
     import numpy as np
 except ImportError:  # numpy ships with the client requirements
@@ -85,20 +87,25 @@ def register_extension(name: str, settings: dict) -> None:
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
-BG = "#080812"
-PANEL = "#23233c"
-PANEL_ALT = "#303052"
-FG = "#f5f5fa"
-MUTED = "#9a9ab0"
-PINK = "#ff5c9e"
-PINK_DARK = "#d63d7e"
-PINK_HOVER = "#ff7ab0"
-BORDER = "#4a4a72"
-AMBER = "#ffb84d"
-RED = "#ff5c5c"
-GREEN = "#4ade80"
-FONT = ("Microsoft YaHei UI", 11)
-FONT_BOLD = ("Microsoft YaHei UI", 11, "bold")
+# Design tokens: (light, dark) tuples understood by CustomTkinter.
+C_BG = ("#eceef5", "#0c0d18")
+C_NAV = ("#ffffff", "#121222")
+C_CARD = ("#ffffff", "#1a1b2e")
+C_CARD2 = ("#f3f4fa", "#22233c")
+C_INPUT = ("#eef0f7", "#262741")
+C_BORDER = ("#d8dbe8", "#32334f")
+C_TEXT = ("#191a2b", "#f2f2f8")
+C_MUTED = ("#6b6f86", "#9a9cb4")
+C_PINK = "#f24d8d"
+C_PINK_HOVER = "#ff6fa5"
+C_PINK_SOFT = ("#ffe3ee", "#3a2033")
+BG = C_BG[1]; PANEL = C_CARD[1]; PANEL_ALT = C_CARD2[1]
+FG = C_TEXT; MUTED = C_MUTED; PINK = C_PINK; PINK_DARK = "#d63d7e"
+PINK_HOVER = C_PINK_HOVER; BORDER = C_BORDER[1]
+AMBER = "#f5a623"; RED = "#f0564f"; GREEN = "#35c26e"
+FONT = ("Microsoft YaHei UI", 12)
+FONT_BOLD = ("Microsoft YaHei UI", 12, "bold")
+APP_VERSION = "2.0"
 SAMPLE_RATE = 48000  # device-rate fallback only; wire rates below
 # Mic audio crosses the SSH tunnel at 16 kHz (HuBERT input rate) and
 # converted audio returns at 24 kHz: 32+48 KB/s instead of 96+96,
@@ -796,13 +803,23 @@ class UnderrunWatchdog:
         return action
 
 
-class RVCLinkApp(tk.Tk):
+class _TabAdapter:
+    """ttk.Notebook-like tabs()/select() over CTkTabview (smoke test)."""
+    def __init__(self, tabview, names):
+        self._tabview=tabview; self._names=names
+    def tabs(self):
+        return list(self._names)
+    def select(self, index):
+        self._tabview.set(self._names[index])
+
+
+class RVCLinkApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("RVCLink — 云端实时变声 (重构版)")
-        self.geometry("1180x800")
-        self.minsize(1000, 660)
-        self.configure(bg=BG)
+        self.title("RVC Cloud — 云端实时变声")
+        self.geometry("1340x880")
+        self.minsize(1080, 700)
+        self.configure(fg_color=C_BG)
 
         self.config_data = load_config()
         self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -876,6 +893,7 @@ class RVCLinkApp(tk.Tk):
         self.tunnel_info = tk.StringVar(
             value="SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
                   "开始变声时会自动建立)")
+        self._refresh_nav_status()
         self.status_text = tk.StringVar(value="就绪")
         self.latency_vars = {
             key: tk.StringVar(value="—")
@@ -959,172 +977,258 @@ class RVCLinkApp(tk.Tk):
         self.autodl_endpoint = tk.StringVar(value=str(cfg.get("autodl_endpoint", "")))
         self.autodl_result = tk.StringVar(value="余额: 未查询")
 
+
     def _init_styles(self) -> None:
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(".", background=BG, foreground=FG, font=FONT)
-        style.configure("TFrame", background=BG)
-        style.configure("Panel.TFrame", background=PANEL)
-        style.configure("TLabel", background=BG, foreground=FG)
-        style.configure("Panel.TLabel", background=PANEL, foreground=FG)
-        style.configure("Muted.TLabel", background=BG, foreground=MUTED)
-        style.configure("PanelMuted.TLabel", background=PANEL, foreground=MUTED)
-        style.configure("Title.TLabel", background=BG, foreground=PINK,
-                        font=("Microsoft YaHei UI", 24, "bold"))
-        style.configure("Section.TLabel", background=PANEL, foreground=PINK,
-                        font=("Microsoft YaHei UI", 15, "bold"))
-        style.configure("TButton", background=PANEL_ALT, foreground=FG,
-                        bordercolor=BORDER, padding=(8, 10), font=("Microsoft YaHei UI", 11))
-        style.map("TButton", background=[("active", "#343450"), ("disabled", PANEL)],
-                  foreground=[("disabled", "#66667a")])
-        style.configure("Accent.TButton", background=PINK, foreground="#ffffff",
-                        font=("Microsoft YaHei UI", 13, "bold"), padding=(20, 14))
-        style.map("Accent.TButton", background=[("active", PINK_HOVER), ("pressed", PINK_DARK), ("disabled", "#5a3a4a")],
-                  foreground=[("disabled", "#9a8a94")])
-        style.configure("Nav.TButton", background=BG, foreground=MUTED, borderwidth=0,
-                        padding=(18, 18), font=("Microsoft YaHei UI", 14))
-        style.configure("NavActive.TButton", background=PINK, foreground="#ffffff",
-                        padding=(18, 18), font=("Microsoft YaHei UI", 14, "bold"))
-        style.configure("TEntry", fieldbackground=PANEL_ALT, foreground=FG,
-                        insertcolor=PINK, bordercolor=BORDER, padding=(12, 10), font=("Microsoft YaHei UI", 11))
-        style.map("TEntry", bordercolor=[("focus", PINK)], lightcolor=[("focus", PINK)])
-        style.configure("TCombobox", fieldbackground=PANEL_ALT, foreground=FG,
-                        arrowcolor=PINK, bordercolor=BORDER, padding=(12, 10), font=("Microsoft YaHei UI", 11))
-        style.map("TCombobox", bordercolor=[("focus", PINK)],
-                  fieldbackground=[("readonly", PANEL_ALT)])
-        style.configure("TCheckbutton", background=PANEL, foreground=FG, font=FONT)
-        style.map("TCheckbutton", background=[("active", PANEL)])
-        style.configure("TRadiobutton", background=PANEL, foreground=FG, font=FONT)
-        style.map("TRadiobutton", background=[("active", PANEL)])
-        style.configure("TNotebook", background=BG, bordercolor=BORDER)
-        style.configure("TNotebook.Tab", background=PANEL, foreground=FG,
-                        padding=(14, 6))
-        style.map("TNotebook.Tab", background=[("selected", PINK)],
-                  foreground=[("selected", "#ffffff")])
-        style.configure("Treeview", background=PANEL_ALT, foreground=FG,
-                        fieldbackground=PANEL_ALT, rowheight=32)
-        style.configure("Treeview.Heading", background=PANEL, foreground=PINK)
-        style.map("Treeview", background=[("selected", PINK_DARK)])
-        style.configure("Horizontal.TScale", background=PANEL, troughcolor=PANEL_ALT)
-        style.configure("TSpinbox", fieldbackground=PANEL_ALT, foreground=FG)
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+        self._appearance = "dark"
 
-    # --------------------------------------------------------------- layout
     def _build_layout(self) -> None:
-        # Grid root: nav | main on row 0 (expands), status bar row 1
-        # fixed height.  Status text can never squeeze the main area
-        # (the old pack order let a long status line compress pages).
         self.grid_rowconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=0, minsize=30)
-        self.grid_columnconfigure(0, weight=0, minsize=220)
+        self.grid_rowconfigure(1, weight=0, minsize=34)
+        self.grid_columnconfigure(0, weight=0, minsize=248)
         self.grid_columnconfigure(1, weight=1)
-        nav = tk.Frame(self, bg="#121226", width=220)
+        # ---- left navigation
+        nav = ctk.CTkFrame(self, fg_color=C_NAV, corner_radius=0, width=248)
         nav.grid(row=0, column=0, sticky="nsew")
-        nav.pack_propagate(False)
-        ttk.Label(nav, text="RVC Cloud", style="Title.TLabel",
-                  background="#121226").pack(pady=(28, 2), padx=20, anchor="w")
-        ttk.Label(nav, text="云端实时变声", style="PanelMuted.TLabel",
-                  background="#121226", font=("Microsoft YaHei UI", 12)).pack(pady=(0, 10), padx=20, anchor="w")
-        tk.Frame(nav, bg=PINK, height=4).pack(fill="x", padx=20, pady=(0, 20))
+        nav.grid_propagate(False)
+        logo = ctk.CTkFrame(nav, fg_color="transparent")
+        logo.pack(fill="x", padx=24, pady=(26, 18))
+        ctk.CTkLabel(logo, text="◉", font=self._font(30, True),
+                     text_color=C_PINK).pack(side="left", padx=(0, 10))
+        titles = ctk.CTkFrame(logo, fg_color="transparent")
+        titles.pack(side="left")
+        ctk.CTkLabel(titles, text="RVC Cloud", font=self._font(20, True),
+                     text_color=C_TEXT).pack(anchor="w")
+        ctk.CTkLabel(titles, text=f"云端实时变声 · v{APP_VERSION}",
+                     font=self._font(11), text_color=C_MUTED).pack(anchor="w")
         self.nav_buttons = {}
-        for key, label in (("voice", "🎙  变声"), ("params", "🎚  参数"), ("cloud", "☁  云端")):
-            btn = ttk.Button(nav, text=label, style="Nav.TButton",
-                             command=lambda k=key: self.show_page(k))
-            btn.pack(fill="x", padx=16, pady=6)
+        for key, label in (("voice", "🎙   变声"), ("params", "🎚   参数"),
+                           ("cloud", "☁   云端")):
+            btn = ctk.CTkButton(
+                nav, text=label, anchor="w", height=48, corner_radius=12,
+                fg_color="transparent", hover_color=C_CARD2,
+                text_color=C_MUTED, font=self._font(15),
+                command=lambda k=key: self.show_page(k))
+            btn.pack(fill="x", padx=16, pady=4)
             self.nav_buttons[key] = btn
-        ttk.Label(nav, text="令牌/密码仅存会话内存",
-                  style="PanelMuted.TLabel", background="#141422",
-                  justify="left").pack(side="bottom", padx=14, pady=14, anchor="w")
-
-        main = tk.Frame(self, bg=BG)
+        # bottom status + theme
+        bottom = ctk.CTkFrame(nav, fg_color=C_CARD2, corner_radius=14,
+                              border_width=1, border_color=C_BORDER)
+        bottom.pack(side="bottom", fill="x", padx=16, pady=16)
+        self.nav_conn_var = tk.StringVar(value="云端: 未连接")
+        self.nav_model_var = tk.StringVar(value="模型: 未选择")
+        self.nav_device_var = tk.StringVar(value="设备: —")
+        for var in (self.nav_conn_var, self.nav_model_var, self.nav_device_var):
+            ctk.CTkLabel(bottom, textvariable=var, font=self._font(11),
+                         text_color=C_MUTED, anchor="w",
+                         wraplength=190, justify="left").pack(
+                             fill="x", padx=14, pady=3)
+        self.theme_switch = ctk.CTkSegmentedButton(
+            bottom, values=["深色", "浅色", "系统"], height=32,
+            corner_radius=10, fg_color=C_INPUT,
+            selected_color=C_PINK, selected_hover_color=C_PINK_HOVER,
+            unselected_color=C_INPUT, unselected_hover_color=C_CARD2,
+            text_color=C_TEXT, font=self._font(11),
+            command=self._set_appearance)
+        self.theme_switch.set("深色")
+        self.theme_switch.pack(fill="x", padx=12, pady=(8, 12))
+        # ---- main column: header + pages
+        main = ctk.CTkFrame(self, fg_color=C_BG, corner_radius=0)
         main.grid(row=0, column=1, sticky="nsew")
+        main.grid_rowconfigure(1, weight=1)
+        main.grid_columnconfigure(0, weight=1)
+        header = ctk.CTkFrame(main, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(22, 12))
+        left = ctk.CTkFrame(header, fg_color="transparent")
+        left.pack(side="left")
+        self.page_title = ctk.CTkLabel(left, text="变声",
+                                       font=self._font(26, True),
+                                       text_color=C_TEXT)
+        self.page_title.pack(anchor="w")
+        self.page_desc = ctk.CTkLabel(
+            left, text="连接云端、选择模型与设备, 开始实时变声",
+            font=self._font(12), text_color=C_MUTED)
+        self.page_desc.pack(anchor="w", pady=(2, 0))
+        self.conn_pill_var = tk.StringVar(value="未连接")
+        self.conn_pill = self._pill(header, self.conn_pill_var, RED)
+        self.conn_pill.pack(side="right", pady=8)
+        content = ctk.CTkFrame(main, fg_color="transparent")
+        content.grid(row=1, column=0, sticky="nsew")
+        content.grid_rowconfigure(0, weight=1)
+        content.grid_columnconfigure(0, weight=1)
         self.pages = {}
         self._page_inners = {}
         for key in ("voice", "params", "cloud"):
-            page = tk.Frame(main, bg=BG)
-            page.place(relx=0, rely=0, relwidth=1, relheight=1)
-            canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
-            scroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=scroll.set)
-            scroll.pack(side="right", fill="y")
-            canvas.pack(side="left", fill="both", expand=True)
-            inner = tk.Frame(canvas, bg=BG)
-            win = canvas.create_window((0, 0), window=inner, anchor="nw")
-            inner.bind("<Configure>", lambda _e, c=canvas: c.configure(
-                scrollregion=c.bbox("all")))
-            canvas.bind("<Configure>", lambda e, c=canvas, w=win, i=inner: self._on_canvas_configure(c, w, i, e.width))
-            canvas.bind("<Enter>", lambda _e, c=canvas: c.bind_all(
-                "<MouseWheel>", lambda ev, cc=c: cc.yview_scroll(
-                    int(-ev.delta / 120) if ev.delta else 0, "units")))
-            canvas.bind("<Leave>", lambda _e, c=canvas: c.unbind_all("<MouseWheel>"))
+            page = ctk.CTkScrollableFrame(
+                content, fg_color="transparent", corner_radius=0,
+                scrollbar_button_color=C_BORDER,
+                scrollbar_button_hover_color=C_PINK)
+            page.grid(row=0, column=0, sticky="nsew")
             self.pages[key] = page
-            self._page_inners[key] = inner
+            self._page_inners[key] = page
         self._build_voice_page(self._page_inners["voice"])
         self._build_params_page(self._page_inners["params"])
         self._build_cloud_page(self._page_inners["cloud"])
-
-        status = tk.Frame(self, bg="#141422", height=30,
-                          highlightbackground=BORDER, highlightthickness=1)
+        # ---- fixed status bar
+        status = ctk.CTkFrame(self, fg_color=C_NAV, corner_radius=0,
+                              height=34)
         status.grid(row=1, column=0, columnspan=2, sticky="ew")
-        status.pack_propagate(False)
         status.grid_propagate(False)
-        self._status_label = ttk.Label(
-            status, textvariable=self.status_text, style="PanelMuted.TLabel",
-            background="#141422", anchor="w")
-        self._status_label.pack(side="left", fill="x", expand=True, padx=12)
+        self._status_label = ctk.CTkLabel(
+            status, textvariable=self.status_text, font=self._font(11),
+            text_color=C_MUTED, anchor="w")
+        self._status_label.pack(side="left", fill="x", expand=True, padx=16)
+        ctk.CTkLabel(status, text="令牌/密码仅存会话内存",
+                     font=self._font(11), text_color=C_MUTED).pack(
+                         side="right", padx=16)
         self.show_page("voice")
 
-    def _on_canvas_configure(self, canvas, win, inner, width) -> None:
-        # Inner frame must always match canvas width (Windows DPI /
-        # maximised window left a fixed ~900px column otherwise),
-        # and wrapped labels follow the real width.
-        try:
-            canvas.itemconfigure(win, width=max(width, 1))
-            wrap = max(width - 80, 200)
-            stack = list(inner.winfo_children())
-            while stack:
-                w = stack.pop()
-                stack.extend(w.winfo_children())
-                try:
-                    if int(w.cget("wraplength") or 0) > 0:
-                        w.configure(wraplength=wrap)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+    def _set_appearance(self, choice: str) -> None:
+        mode = {"深色": "dark", "浅色": "light", "系统": "system"}[choice]
+        self._appearance = mode
+        ctk.set_appearance_mode(mode)
+
+    def _refresh_nav_status(self) -> None:
+        if not hasattr(self, "nav_conn_var"):
+            return
+        active = self._tunnel_active() if hasattr(self, "tunnel") else False
+        connected = bool(self.client and self.client.connected)
+        text = "云端: 已连接" if connected else (
+            "云端: 隧道已建立" if active else "云端: 未连接")
+        self.nav_conn_var.set(text)
+        self.conn_pill_var.set(text.replace("云端: ", ""))
+        self.conn_pill.dot.configure(
+            text_color=GREEN if connected else AMBER if active else RED)
+        entry = self._selected_model_entry() \
+            if hasattr(self, "model_list_frame") else None
+        self.nav_model_var.set(
+            f"模型: {entry['name']}" if entry else "模型: 未选择")
+        mic = self.mic_choice.get()
+        self.nav_device_var.set(
+            f"麦克风: {mic[:28]}…" if len(mic) > 28 else
+            f"麦克风: {mic or '—'}")
+
+
+    def _on_canvas_configure(self, *args) -> None:
+        pass  # CTkScrollableFrame handles sizing now
 
     def show_page(self, key: str) -> None:
-        self.pages[key].tkraise()
-        try:
-            self.attributes("-alpha", 0.92)
-            self.after(60, lambda: self.attributes("-alpha", 1.0))
-        except Exception:
-            pass
+        for name, page in self.pages.items():
+            if name == key:
+                page.grid()
+            else:
+                page.grid_remove()
+        titles = {
+            "voice": ("变声", "连接云端、选择模型与设备, 开始实时变声"),
+            "params": ("参数", "预设与 RVC / 流式参数, 修改后自动下发云端"),
+            "cloud": ("云端", "SSH 服务器、一键部署与服务管理"),
+        }
+        title, desc = titles[key]
+        self.page_title.configure(text=title)
+        self.page_desc.configure(text=desc)
         for name, btn in self.nav_buttons.items():
-            btn.configure(style="NavActive.TButton" if name == key else "Nav.TButton")
+            if name == key:
+                btn.configure(fg_color=C_PINK_SOFT, text_color=C_PINK,
+                              font=self._font(15, True))
+            else:
+                btn.configure(fg_color="transparent", text_color=C_MUTED,
+                              font=self._font(15))
         self.current_page = key
+        self._refresh_nav_status()
 
     # ------------------------------------------------------------ UI helpers
-    def _section(self, parent, title: str) -> tk.Frame:
-        frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER,
-                         highlightthickness=1)
-        frame.pack(fill="x", expand=True, padx=22, pady=12)
-        head = tk.Frame(frame, bg=PANEL)
-        head.pack(fill="x", padx=14, pady=(14, 8))
-        tk.Frame(head, bg=PINK, width=5).pack(side="left", fill="y", padx=(0, 10))
-        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left", anchor="w")
-        return frame
+    def _font(self, size=12, bold=False):
+        return ctk.CTkFont(family="Microsoft YaHei UI", size=size,
+                           weight="bold" if bold else "normal")
+
+    def _section(self, parent, title: str, desc: str = ""):
+        card = ctk.CTkFrame(parent, fg_color=C_CARD, corner_radius=16,
+                            border_width=1, border_color=C_BORDER)
+        card.pack(fill="x", expand=True, padx=24, pady=(0, 16))
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(16, 4))
+        ctk.CTkLabel(head, text=title, font=self._font(16, True),
+                     text_color=C_TEXT).pack(side="left")
+        if desc:
+            ctk.CTkLabel(card, text=desc, font=self._font(11),
+                         text_color=C_MUTED, wraplength=1050,
+                         justify="left").pack(anchor="w", padx=20, pady=(0, 6))
+        body = ctk.CTkFrame(card, fg_color="transparent")
+        body.pack(fill="x", padx=20, pady=(4, 16))
+        card.body = body
+        return body
+
+    def _btn(self, parent, text, command, kind="ghost", width=120, height=38):
+        colors = {
+            "primary": (C_PINK, C_PINK_HOVER, "#ffffff"),
+            "ghost": (C_CARD2, C_INPUT, C_TEXT),
+            "danger": (("#ffe1e1", "#3d2226"), ("#ffd0d0", "#4d2a2e"), RED),
+        }[kind]
+        return ctk.CTkButton(
+            parent, text=text, command=command, width=width, height=height,
+            corner_radius=10, fg_color=colors[0], hover_color=colors[1],
+            text_color=colors[2], font=self._font(12, kind == "primary"),
+            border_width=1 if kind == "ghost" else 0, border_color=C_BORDER)
+
+    def _label(self, parent, text, muted=False, size=12, bold=False, **kw):
+        return ctk.CTkLabel(parent, text=text, font=self._font(size, bold),
+                            text_color=C_MUTED if muted else C_TEXT, **kw)
+
+    def _muted(self, parent, text=None, var=None, wrap=1050):
+        kw = dict(font=self._font(11), text_color=C_MUTED,
+                  wraplength=wrap, justify="left", anchor="w")
+        if var is not None:
+            kw["textvariable"] = var
+        else:
+            kw["text"] = text or ""
+        lab = ctk.CTkLabel(parent, **kw)
+        lab.pack(anchor="w", fill="x", pady=(2, 4))
+        return lab
+
+    def _entry(self, parent, var, width=220, show=None, placeholder=""):
+        return ctk.CTkEntry(
+            parent, textvariable=var, width=width, height=38,
+            corner_radius=10, fg_color=C_INPUT, border_color=C_BORDER,
+            border_width=1, text_color=C_TEXT, font=self._font(12),
+            show=show or "", placeholder_text=placeholder)
 
     def _field(self, parent, label: str, var, width: int = 22,
-               show: str | None = None) -> ttk.Entry:
-        row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text=label, style="Panel.TLabel", width=14).pack(side="left")
-        entry = ttk.Entry(row, textvariable=var, width=width, show=show or "")
-        entry.pack(side="left", fill="x", expand=True)
+               show: str | None = None):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=5)
+        self._label(row, label, muted=True).pack(side="left")
+        entry = self._entry(row, var, width=400, show=show)
+        entry.pack(side="left", fill="x", expand=True, padx=(16, 0))
         return entry
+
+    def _combo(self, parent, var, values=None):
+        combo = ctk.CTkComboBox(
+            parent, variable=var, values=list(values or [""]),
+            state="readonly", height=40, corner_radius=10,
+            fg_color=C_INPUT, border_color=C_BORDER, button_color=C_CARD2,
+            button_hover_color=C_PINK, dropdown_fg_color=C_CARD,
+            text_color=C_TEXT, font=self._font(12),
+            dropdown_font=self._font(12))
+        return combo
+
+    def _row(self, parent, pady=5):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=pady)
+        return row
+
+    def _pill(self, parent, var, color=C_MUTED):
+        pill = ctk.CTkFrame(parent, fg_color=C_CARD2, corner_radius=999,
+                            border_width=1, border_color=C_BORDER)
+        dot = ctk.CTkLabel(pill, text="●", font=self._font(10),
+                           text_color=color)
+        dot.pack(side="left", padx=(10, 4), pady=4)
+        lab = ctk.CTkLabel(pill, textvariable=var, font=self._font(11),
+                           text_color=C_TEXT)
+        lab.pack(side="left", padx=(0, 12), pady=4)
+        pill.dot = dot
+        pill.label = lab
+        return pill
 
     def set_status(self, text: str) -> None:
         self.status_text.set(text)
@@ -1222,114 +1326,124 @@ class RVCLinkApp(tk.Tk):
 
     # ------------------------------------------------------------ 变声 page
     def _build_voice_page(self, page) -> None:
-        conn = self._section(page, "云端连接")
-        row = tk.Frame(conn, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="服务器地址", style="Panel.TLabel", width=14).pack(side="left")
-        ttk.Entry(row, textvariable=self.server_host, width=24).pack(side="left")
-        ttk.Label(row, text="端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
-        ttk.Entry(row, textvariable=self.server_port, width=8).pack(side="left")
-        ttk.Label(row, text="令牌", style="Panel.TLabel").pack(side="left", padx=(10, 4))
-        ttk.Entry(row, textvariable=self.server_token, width=24, show="*").pack(
-            side="left", fill="x", expand=True)
-        row2 = tk.Frame(conn, bg=PANEL)
-        row2.pack(fill="x", padx=10, pady=(2, 4))
-        ttk.Button(row2, text="测试连接", command=self.test_connection).pack(side="left")
-        self.voice_tunnel_button = ttk.Button(
-            row2, text="一键建立隧道", command=self.cloud_toggle_tunnel)
-        self.voice_tunnel_button.pack(side="left", padx=6)
-        ttk.Button(row2, text="设备列表", command=self.show_device_list).pack(
-            side="left", padx=6)
-        ttk.Button(row2, text="保存配置", command=lambda: self.save_config_ui()).pack(
-            side="left", padx=6)
-        ttk.Button(row2, text="载入配置", command=lambda: self.load_config_ui()).pack(
-            side="left")
-        ttk.Label(conn, textvariable=self.tunnel_info,
-                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+        conn = self._section(page, "云端连接",
+                             "服务只监听云端本机端口, 本机通过 SSH 隧道访问")
+        row = self._row(conn)
+        self._label(row, "服务器地址", muted=True).pack(side="left")
+        self._entry(row, self.server_host, width=200).pack(
+            side="left", padx=(12, 16))
+        self._label(row, "端口", muted=True).pack(side="left")
+        self._entry(row, self.server_port, width=90).pack(
+            side="left", padx=(12, 16))
+        self._label(row, "令牌", muted=True).pack(side="left")
+        self._token_entry = self._entry(row, self.server_token, width=260,
+                                        show="*")
+        self._token_entry.pack(side="left", fill="x", expand=True, padx=(12, 8))
+        self._token_visible = False
 
-        models = self._section(page, "模型")
-        self.model_tree = ttk.Treeview(
-            models, columns=("name", "source", "size", "state"),
-            show="headings", height=7)
-        for col, text, width in (("name", "名称", 340), ("source", "来源", 90),
-                                 ("size", "大小", 120), ("state", "状态", 140)):
-            self.model_tree.heading(col, text=text)
-            self.model_tree.column(col, width=width)
-        self.model_tree.pack(fill="x", padx=10, pady=4)
-        btns = tk.Frame(models, bg=PANEL)
-        btns.pack(fill="x", padx=10, pady=(0, 8))
-        for text, cmd in (("导入模型", self.import_model),
-                          ("上传到云端", self.upload_selected_model),
-                          ("使用", self.use_selected_model),
-                          ("删除", self.delete_selected_model),
-                          ("打开目录", self.open_models_dir),
-                          ("刷新云端模型", self.refresh_remote_models)):
-            ttk.Button(btns, text=text, command=cmd).pack(side="left", padx=3)
+        def _toggle_token():
+            self._token_visible = not self._token_visible
+            self._token_entry.configure(
+                show="" if self._token_visible else "*")
+            toggle.configure(text="隐藏" if self._token_visible else "显示")
+
+        toggle = self._btn(row, "显示", _toggle_token, width=64)
+        toggle.pack(side="left")
+        row2 = self._row(conn)
+        self._btn(row2, "测试连接", self.test_connection,
+                  kind="primary").pack(side="left", padx=(0, 8))
+        self.voice_tunnel_button = self._btn(
+            row2, "一键建立隧道", self.cloud_toggle_tunnel, width=140)
+        self.voice_tunnel_button.pack(side="left", padx=(0, 8))
+        for text, cmd in (("设备列表", self.show_device_list),
+                          ("保存配置", lambda: self.save_config_ui()),
+                          ("载入配置", lambda: self.load_config_ui())):
+            self._btn(row2, text, cmd).pack(side="left", padx=(0, 8))
+        self._muted(conn, var=self.tunnel_info)
+
+        models = self._section(page, "模型", "本地与云端模型, 点击选择")
+        self.model_list_frame = ctk.CTkFrame(models, fg_color="transparent")
+        self.model_list_frame.pack(fill="x", pady=4)
+        self._selected_model_key = None
+        self._model_row_widgets = []
+        btns = self._row(models)
+        for text, cmd, kind in (
+                ("导入模型", self.import_model, "ghost"),
+                ("上传到云端", self.upload_selected_model, "ghost"),
+                ("使用", self.use_selected_model, "primary"),
+                ("删除", self.delete_selected_model, "danger"),
+                ("打开目录", self.open_models_dir, "ghost"),
+                ("刷新云端模型", self.refresh_remote_models, "ghost")):
+            self._btn(btns, text, cmd, kind=kind, width=128).pack(
+                side="left", padx=(0, 8))
 
         devices = self._section(page, "音频设备")
-        row = tk.Frame(devices, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="麦克风", style="Panel.TLabel", width=14).pack(side="left")
-        self.mic_combo = ttk.Combobox(row, textvariable=self.mic_choice, state="readonly")
-        self.mic_combo.pack(side="left", fill="x", expand=True)
-        row = tk.Frame(devices, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="输出", style="Panel.TLabel", width=14).pack(side="left")
-        self.output_combo = ttk.Combobox(row, textvariable=self.output_choice,
-                                         state="readonly")
-        self.output_combo.pack(side="left", fill="x", expand=True)
-        row = tk.Frame(devices, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=(2, 8))
-        ttk.Checkbutton(row, text="WASAPI 独占模式 (Windows)",
-                        variable=self.wasapi_exclusive).pack(side="left")
-        ttk.Button(row, text="刷新设备",
-                   command=lambda: self.refresh_devices()).pack(side="left", padx=10)
+        for icon, label, var, attr in (
+                ("🎙", "麦克风输入", self.mic_choice, "mic_combo"),
+                ("🔊", "音频输出", self.output_choice, "output_combo")):
+            card = ctk.CTkFrame(devices, fg_color=C_CARD2, corner_radius=12,
+                                border_width=1, border_color=C_BORDER)
+            card.pack(fill="x", pady=5)
+            inner = ctk.CTkFrame(card, fg_color="transparent")
+            inner.pack(fill="x", padx=16, pady=12)
+            self._label(inner, f"{icon}  {label}", bold=True).pack(
+                side="left")
+            combo = self._combo(inner, var)
+            combo.pack(side="left", fill="x", expand=True, padx=(16, 0))
+            setattr(self, attr, combo)
+        row = self._row(devices)
+        ctk.CTkSwitch(row, text="WASAPI 独占模式 (Windows)",
+                      variable=self.wasapi_exclusive, font=self._font(12),
+                      text_color=C_TEXT, progress_color=C_PINK,
+                      button_color="#ffffff", button_hover_color=C_PINK_SOFT
+                      ).pack(side="left")
+        self._btn(row, "刷新设备", lambda: self.refresh_devices()).pack(
+            side="left", padx=16)
         self.device_note = tk.StringVar(value="")
-        ttk.Label(devices, textvariable=self.device_note,
-                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 6))
+        self._muted(devices, var=self.device_note)
 
-        artic = self._section(page, "咬字算法")
-        row = tk.Frame(artic, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Checkbutton(row, text="启用咬字算法",
-                        variable=self.articulation_enabled).pack(side="left")
-        self.articulation_record_button = ttk.Button(
-            row, text="录制干声", command=self.record_articulation_pad)
-        self.articulation_record_button.pack(side="left", padx=10)
-        ttk.Label(row, textvariable=self.articulation_status,
-                  style="PanelMuted.TLabel").pack(side="left")
-        ttk.Label(
-            artic,
-            text=("使用步骤: 1) 确保已连接云端并建立隧道; "
-                  "2) 点「录制干声」, 对着本地麦克风连续说话约 5 秒"
-                  "(清唱或朗读均可), 录完自动上传云端; "
-                  "3) 勾选「启用咬字算法」(需额外推理时长 > 0); "
-                  "4) 选择模型, 点击「开始变声」。"),
-            style="PanelMuted.TLabel", wraplength=900,
-            justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+        artic = self._section(page, "咬字算法",
+                              "本地录制约 5 秒干声并上传云端, 提升咬字清晰度")
+        row = self._row(artic)
+        ctk.CTkSwitch(row, text="启用咬字算法",
+                      variable=self.articulation_enabled,
+                      font=self._font(13, True), text_color=C_TEXT,
+                      progress_color=C_PINK, button_color="#ffffff",
+                      button_hover_color=C_PINK_SOFT).pack(side="left")
+        self.articulation_record_button = self._btn(
+            row, "录制干声", self.record_articulation_pad, kind="primary")
+        self.articulation_record_button.pack(side="left", padx=16)
+        self._label(row, "", muted=True)
+        ctk.CTkLabel(row, textvariable=self.articulation_status,
+                     font=self._font(12), text_color=C_MUTED).pack(side="left")
+        self._muted(artic, "使用步骤: 1) 确保已连接云端并建立隧道; "
+                           "2) 点「录制干声」, 对着本地麦克风连续说话约 5 秒, "
+                           "录完自动上传云端; 3) 打开「启用咬字算法」"
+                           "(需额外推理时长 > 0); 4) 选择模型, 点击「开始变声」。")
 
         latency = self._section(page, "实时延迟")
-        row = tk.Frame(latency, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=(2, 8))
+        row = self._row(latency)
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
                            ("inference", "云端推理"), ("buffer", "播放缓冲"),
-                           ("drops", "丢块/欠载")):
-            cell = tk.Frame(row, bg=PANEL_ALT, highlightbackground=BORDER,
-                            highlightthickness=1)
-            cell.pack(side="left", expand=True, fill="x", padx=4, pady=2)
-            ttk.Label(cell, text=label, style="PanelMuted.TLabel",
-                      background=PANEL_ALT).pack(pady=(6, 0))
-            value = ttk.Label(cell, textvariable=self.latency_vars[key],
-                              style="Panel.TLabel", background=PANEL_ALT,
-                              font=("Microsoft YaHei UI", 20, "bold"))
-            value.pack(pady=(0, 6))
+                           ("drops", "丢块 / 欠载")):
+            cell = ctk.CTkFrame(row, fg_color=C_CARD2, corner_radius=12,
+                                border_width=1, border_color=C_BORDER)
+            cell.pack(side="left", expand=True, fill="x", padx=5)
+            ctk.CTkLabel(cell, text=label, font=self._font(11),
+                         text_color=C_MUTED).pack(pady=(10, 0))
+            value = ctk.CTkLabel(
+                cell, textvariable=self.latency_vars[key],
+                font=self._font(19, True), text_color=C_TEXT)
+            value.pack(pady=(0, 10))
             self._latency_value_labels[key] = value
 
-        self.start_button = ttk.Button(page, text="▶ 开始变声", style="Accent.TButton",
-                                       command=self.toggle_streaming)
-        self.start_button.pack(fill="x", padx=12, pady=10)
+        self.start_button = ctk.CTkButton(
+            page, text="▶  开始变声", command=self.toggle_streaming,
+            height=58, corner_radius=14, fg_color=C_PINK,
+            hover_color=C_PINK_HOVER, text_color="#ffffff",
+            font=self._font(17, True))
+        self.start_button.pack(fill="x", padx=24, pady=(2, 24))
 
-    # ------------------------------------------------------------- devices
     def refresh_devices(self, silent: bool = False) -> None:
         self.input_devices, self.output_devices, error = list_audio_devices()
         self.mic_combo.configure(values=[d["label"] for d in self.input_devices])
@@ -1362,8 +1476,8 @@ class RVCLinkApp(tk.Tk):
         window = tk.Toplevel(self)
         window.title("音频设备列表")
         window.geometry("640x420")
-        window.configure(bg=BG)
-        text = tk.Text(window, bg=PANEL, fg=FG, wrap="none")
+        window.configure(fg_color=C_BG)
+        text = ctk.CTkTextbox(window, fg_color=C_CARD, text_color=C_TEXT, wrap="none", font=self._font(11))
         text.pack(fill="both", expand=True, padx=10, pady=10)
         if sd is None:
             text.insert("end", "未安装 sounddevice, 无法枚举设备。\n"
@@ -1434,25 +1548,21 @@ class RVCLinkApp(tk.Tk):
 
         dialog = tk.Toplevel(self)
         dialog.title("录制干声")
-        dialog.configure(bg=PANEL)
+        dialog.configure(fg_color=C_CARD)
         dialog.transient(self)
         dialog.grab_set()
-        ttk.Label(dialog, text="请对着麦克风连续说话 (清唱或朗读均可)",
-                  style="Panel.TLabel").pack(
-                      anchor="w", padx=14, pady=(12, 4))
-        ttk.Label(dialog, text=f"设备:  {mic['label']}",
-                  style="PanelMuted.TLabel").pack(anchor="w", padx=14)
+        self._label(dialog, "请对着麦克风连续说话 (清唱或朗读均可)", bold=True).pack(anchor="w", padx=18, pady=(16, 4))
+        self._label(dialog, f"设备:  {mic['label']}", muted=True, size=11).pack(anchor="w", padx=18)
         progress_text = tk.StringVar(value="已录制 0.0 秒   剩余 5 秒")
-        ttk.Label(dialog, textvariable=progress_text,
-                  style="Panel.TLabel").pack(anchor="w", padx=14, pady=6)
-        bar = ttk.Progressbar(dialog, maximum=total_frames, length=420)
-        bar.pack(fill="x", padx=14, pady=(0, 10))
+        ctk.CTkLabel(dialog, textvariable=progress_text, font=self._font(12), text_color=C_TEXT).pack(anchor="w", padx=18, pady=8)
+        bar = ctk.CTkProgressBar(dialog, width=420, height=12, corner_radius=999, progress_color=C_PINK, fg_color=C_INPUT)
+        bar.set(0)
+        bar.pack(fill="x", padx=18, pady=(0, 12))
 
         def _cancel():
             cancel.set()
 
-        ttk.Button(dialog, text="取消", command=_cancel).pack(
-            anchor="w", padx=14, pady=(0, 12))
+        self._btn(dialog, "取消", _cancel).pack(anchor="w", padx=18, pady=(0, 16))
         dialog.protocol("WM_DELETE_WINDOW", _cancel)
 
         def _callback(data, frames, _time, _status):
@@ -1498,8 +1608,7 @@ class RVCLinkApp(tk.Tk):
             progress_text.set(
                 f"已录制 {elapsed:.1f} 秒   "
                 f"剩余 {max(0, int(round(ARTICULATION_RECORD_SECONDS - elapsed)))} 秒")
-            bar.configure(maximum=cur_total,
-                          value=min(recorded[0], cur_total))
+            bar.set(min(recorded[0], cur_total) / max(cur_total, 1))
             if not done.is_set() and not cancel.is_set() \
                     and "error" not in error_box:
                 dialog.after(100, _tick)
@@ -1594,31 +1703,75 @@ class RVCLinkApp(tk.Tk):
         return f"{value:.1f} GB"
 
     def refresh_model_list(self) -> None:
-        if not hasattr(self, "model_tree"):
+        if not hasattr(self, "model_list_frame"):
             return
         selected = self._selected_model_entry()
-        for iid in self.model_tree.get_children():
-            self.model_tree.delete(iid)
+        for child in self.model_list_frame.winfo_children():
+            child.destroy()
         self.model_rows = {}
+        self._model_row_widgets = []
         rows = self._local_models() + list(self.remote_models)
+        if not rows:
+            ctk.CTkLabel(self.model_list_frame,
+                         text="暂无模型, 点「导入模型」添加 .pth / .index 文件",
+                         font=self._font(12), text_color=C_MUTED).pack(
+                             anchor="w", pady=14)
+            return
         for idx, entry in enumerate(rows):
-            iid = f"m{idx}"
-            self.model_rows[iid] = entry
-            self.model_tree.insert("", "end", iid=iid, values=(
-                entry.get("name", "?"), entry.get("source", "?"),
-                self._format_size(int(entry.get("size", 0))),
-                entry.get("state", "?")))
-            if selected and entry.get("name") == selected.get("name") \
-                    and entry.get("source") == selected.get("source"):
-                self.model_tree.selection_set(iid)
+            key = (entry.get("name"), entry.get("source"))
+            self.model_rows[key] = entry
+            is_selected = bool(selected and key == (
+                selected.get("name"), selected.get("source")))
+            if is_selected:
+                self._selected_model_key = key
+            row = ctk.CTkFrame(
+                self.model_list_frame, corner_radius=12, border_width=1,
+                fg_color=C_PINK_SOFT if is_selected else C_CARD2,
+                border_color=C_PINK if is_selected else C_BORDER)
+            row.pack(fill="x", pady=4)
+            inner = ctk.CTkFrame(row, fg_color="transparent")
+            inner.pack(fill="x", padx=16, pady=10)
+            ctk.CTkLabel(inner, text="🎵", font=self._font(18),
+                         text_color=C_PINK).pack(side="left", padx=(0, 12))
+            name_box = ctk.CTkFrame(inner, fg_color="transparent")
+            name_box.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(name_box, text=str(entry.get("name", "?")),
+                         font=self._font(14, True), text_color=C_TEXT,
+                         anchor="w").pack(anchor="w")
+            ctk.CTkLabel(
+                name_box,
+                text=f"{entry.get('source', '?')} · "
+                     f"{self._format_size(int(entry.get('size', 0)))}",
+                font=self._font(11), text_color=C_MUTED,
+                anchor="w").pack(anchor="w")
+            state = str(entry.get("state", "?"))
+            in_use = "已加载" in state or "使用中" in state
+            badge = ctk.CTkLabel(
+                inner, text=("● 使用中" if in_use else state),
+                font=self._font(11, True), corner_radius=999,
+                fg_color=C_PINK_SOFT if in_use else C_INPUT,
+                text_color=C_PINK if in_use else C_MUTED)
+            badge.pack(side="right", ipadx=10, ipady=3)
+
+            def _select(_event=None, k=key):
+                self._selected_model_key = k
+                self.refresh_model_list()
+                self._refresh_nav_status()
+
+            for widget in (row, inner, name_box):
+                widget.bind("<Button-1>", _select)
+                widget.bind("<Double-Button-1>",
+                            lambda _e, k=key: (setattr(
+                                self, "_selected_model_key", k),
+                                self.use_selected_model()))
+            self._model_row_widgets.append(row)
+        self._refresh_nav_status()
 
     def _selected_model_entry(self):
-        if not hasattr(self, "model_tree"):
+        key = getattr(self, "_selected_model_key", None)
+        if key is None:
             return None
-        selection = self.model_tree.selection()
-        if not selection:
-            return None
-        return self.model_rows.get(selection[0])
+        return getattr(self, "model_rows", {}).get(key)
 
     def import_model(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -2225,16 +2378,16 @@ class RVCLinkApp(tk.Tk):
             self.latency_vars["e2e"].set("—")
         labels = getattr(self, "_latency_value_labels", {})
         if "rtt" in labels:
-            labels["rtt"].configure(foreground=(
-                RED if (rtt or 0) > 300 else AMBER if (rtt or 0) > 150 else FG))
+            labels["rtt"].configure(text_color=(
+                RED if (rtt or 0) > 300 else AMBER if (rtt or 0) > 150 else C_TEXT))
         if "drops" in labels:
             recent = (self._recent_drops.count(now)
                       + self._recent_underruns.count(now))
-            labels["drops"].configure(foreground=(
-                RED if recent > 10 else AMBER if recent > 0 else FG))
+            labels["drops"].configure(text_color=(
+                RED if recent > 10 else AMBER if recent > 0 else C_TEXT))
         if "e2e" in labels and rtt is not None and inference is not None:
-            labels["e2e"].configure(foreground=(
-                AMBER if sample_ms + rtt + inference + buffer_ms > 1000 else FG))
+            labels["e2e"].configure(text_color=(
+                AMBER if sample_ms + rtt + inference + buffer_ms > 1000 else C_TEXT))
 
     # ------------------------------------------------------------- streaming
     def toggle_streaming(self) -> None:
@@ -2596,53 +2749,99 @@ class RVCLinkApp(tk.Tk):
 
     # ------------------------------------------------------------ 参数 page
     def _build_params_page(self, page) -> None:
-        presets = self._section(page, "预设")
-        row = tk.Frame(presets, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=(2, 8))
-        for name in PRESET_NAMES:
-            ttk.Button(row, text=name,
-                       command=lambda n=name: self.apply_preset_ui(n)).pack(
-                           side="left", padx=3)
-        ttk.Label(presets, text="预设只调整采样/流式相关参数, 不改变音调等音色参数; "
-                                "自动调优按当前网络往返延迟选择。修改后自动下发并保存。",
-                  style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 8))
+        presets = self._section(
+            page, "预设",
+            "只调整采样 / 流式相关参数, 不改变音调等音色参数; "
+            "自动调优按当前网络往返延迟选择。修改后自动下发并保存。")
+        grid = ctk.CTkFrame(presets, fg_color="transparent")
+        grid.pack(fill="x", pady=4)
+        self._preset_buttons = {}
+        for idx, name in enumerate(PRESET_NAMES):
+            btn = ctk.CTkButton(
+                grid, text=name, height=44, corner_radius=12,
+                fg_color=C_CARD2, hover_color=C_INPUT, text_color=C_TEXT,
+                font=self._font(13), border_width=1, border_color=C_BORDER,
+                command=lambda n=name: self.apply_preset_ui(n))
+            btn.grid(row=idx // 4, column=idx % 4, padx=5, pady=5,
+                     sticky="ew")
+            self._preset_buttons[name] = btn
+        for col in range(4):
+            grid.columnconfigure(col, weight=1)
 
-        notebook = ttk.Notebook(page)
-        notebook.pack(fill="both", expand=True, padx=12, pady=6)
-        self.param_notebook = notebook
+        card = ctk.CTkFrame(page, fg_color=C_CARD, corner_radius=16,
+                            border_width=1, border_color=C_BORDER)
+        card.pack(fill="x", expand=True, padx=24, pady=(0, 24))
+        tabview = ctk.CTkTabview(
+            card, height=820, corner_radius=14, fg_color=C_CARD,
+            segmented_button_fg_color=C_INPUT,
+            segmented_button_selected_color=C_PINK,
+            segmented_button_selected_hover_color=C_PINK_HOVER,
+            segmented_button_unselected_color=C_INPUT,
+            segmented_button_unselected_hover_color=C_CARD2,
+            text_color=C_TEXT)
+        tabview.pack(fill="both", expand=True, padx=14, pady=14)
         tabs = {}
         for key, label in (("basic", "基础"), ("rvc", "RVC参数"),
                            ("streaming", "流式高级")):
-            tab = tk.Frame(notebook, bg=PANEL)
-            notebook.add(tab, text=label)
-            tabs[key] = tab
+            tabs[key] = tabview.add(label)
+        self._param_tabview = tabview
+        self.param_notebook = _TabAdapter(tabview, ["基础", "RVC参数", "流式高级"])
         for definition in PARAM_DEFS:
             self._param_row(tabs[definition["page"]], definition)
-        # 音高算法 lives on the 基础 tab per the specification.
-        row = tk.Frame(tabs["basic"], bg=PANEL)
-        row.pack(fill="x", padx=10, pady=4)
-        ttk.Label(row, text="音高算法", style="Panel.TLabel", width=22).pack(side="left")
-        ttk.Combobox(row, textvariable=self.f0_method, values=F0_METHODS,
-                     state="readonly", width=12).pack(side="left")
-        ttk.Label(row, text="pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)",
-                  style="PanelMuted.TLabel").pack(side="left", padx=8)
+        row = self._row(tabs["basic"], pady=8)
+        left = ctk.CTkFrame(row, fg_color="transparent", width=300, height=54)
+        left.pack(side="left")
+        left.pack_propagate(False)
+        self._label(left, "音高算法", bold=True).pack(anchor="w")
+        self._label(left, "pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)",
+                    muted=True, size=11).pack(anchor="w")
+        self._combo(row, self.f0_method, F0_METHODS).pack(
+            side="left", padx=16)
 
     def _param_row(self, parent, definition: dict) -> None:
-        row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=3)
-        ttk.Label(row, text=definition["label"], style="Panel.TLabel",
-                  width=22).pack(side="left")
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=7)
+        left = ctk.CTkFrame(row, fg_color="transparent", width=300, height=54)
+        left.pack(side="left")
+        left.pack_propagate(False)
+        self._label(left, definition["label"], bold=True).pack(anchor="w")
+        ctk.CTkLabel(left, text=definition["desc"], font=self._font(11),
+                     text_color=C_MUTED, wraplength=285,
+                     justify="left", anchor="w").pack(anchor="w")
         var = self.param_vars[definition["key"]]
-        scale = ttk.Scale(row, from_=definition["min"], to=definition["max"],
-                          variable=var, orient="horizontal")
-        scale.pack(side="left", fill="x", expand=True, padx=6)
-        spin = ttk.Spinbox(row, from_=definition["min"], to=definition["max"],
-                           increment=definition["step"], textvariable=var, width=9)
-        spin.pack(side="left")
-        ttk.Label(row, text=definition["unit"], style="PanelMuted.TLabel",
-                  width=5).pack(side="left")
-        ttk.Label(parent, text=definition["desc"], style="PanelMuted.TLabel").pack(
-            anchor="w", padx=190)
+        steps = max(1, int(round(
+            (definition["max"] - definition["min"]) / definition["step"])))
+        slider = ctk.CTkSlider(
+            row, from_=definition["min"], to=definition["max"],
+            number_of_steps=steps, variable=var, height=20,
+            progress_color=C_PINK, button_color=C_PINK,
+            button_hover_color=C_PINK_HOVER, fg_color=C_INPUT)
+        slider.pack(side="left", fill="x", expand=True, padx=16)
+        text_var = tk.StringVar(value=f"{var.get():g}")
+        entry = ctk.CTkEntry(
+            row, textvariable=text_var, width=92, height=38,
+            corner_radius=10, fg_color=C_INPUT, border_color=C_BORDER,
+            text_color=C_TEXT, font=self._font(12), justify="center")
+        entry.pack(side="left")
+        self._label(row, definition["unit"], muted=True).pack(
+            side="left", padx=(8, 0))
+
+        def _sync_text(*_a):
+            if self.focus_get() is not entry:
+                text_var.set(f"{var.get():g}")
+
+        def _commit(_event=None):
+            try:
+                value = float(text_var.get())
+            except ValueError:
+                text_var.set(f"{var.get():g}")
+                return
+            var.set(min(definition["max"], max(definition["min"], value)))
+            text_var.set(f"{var.get():g}")
+
+        var.trace_add("write", _sync_text)
+        entry.bind("<Return>", _commit)
+        entry.bind("<FocusOut>", _commit)
 
     def apply_preset_ui(self, name: str) -> None:
         rtt = self.client.last_rtt_ms if self.client else None
@@ -2651,6 +2850,11 @@ class RVCLinkApp(tk.Tk):
             if key in params:
                 var.set(float(params[key]))
         chosen = preset_for_latency(rtt) if name == "自动调优" else name
+        for preset_name, btn in getattr(self, "_preset_buttons", {}).items():
+            active = preset_name == name
+            btn.configure(fg_color=C_PINK if active else C_CARD2,
+                          text_color="#ffffff" if active else C_TEXT,
+                          border_color=C_PINK if active else C_BORDER)
         self.set_status(f"已应用预设「{chosen}」" +
                         (f" (往返 {rtt:.0f} ms)" if name == "自动调优" and rtt else ""))
 
@@ -2791,156 +2995,137 @@ class RVCLinkApp(tk.Tk):
         self.set_status(f"云端预设: {merged['preset']} (已填 SSH 信息保留)")
 
     def _build_cloud_page(self, page) -> None:
-        ssh = self._section(page, "云服务器 (SSH)")
-        # Provider preset selector, fixed order: AutoDL / 优云智算 /
-        # 自定义配置.  Presets only prefill hints/defaults.
-        row = tk.Frame(ssh, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="服务商预设", style="Panel.TLabel", width=14).pack(
-            side="left")
-        self.cloud_preset_buttons = []
-        for preset in cloud_mod.CLOUD_PRESETS:
-            btn = ttk.Radiobutton(
-                row, text=preset, value=preset,
-                variable=self.cloud_preset,
-                command=lambda p=preset: self._apply_cloud_preset(p))
-            btn.pack(side="left", padx=6)
-            self.cloud_preset_buttons.append(btn)
-        ttk.Label(ssh, textvariable=self.cloud_preset_hint,
-                  style="PanelMuted.TLabel", wraplength=900,
-                  justify="left").pack(anchor="w", padx=10, pady=(2, 4))
-        row = tk.Frame(ssh, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="SSH 地址", style="Panel.TLabel", width=14).pack(side="left")
-        ttk.Entry(row, textvariable=self.cloud_host, width=30).pack(
-            side="left", fill="x", expand=True)
-        ttk.Label(row, text="SSH 端口", style="Panel.TLabel").pack(side="left", padx=(10, 4))
-        ttk.Entry(row, textvariable=self.cloud_port, width=8).pack(side="left")
-        ttk.Label(row, text="用户名", style="Panel.TLabel").pack(side="left", padx=(10, 4))
-        ttk.Entry(row, textvariable=self.cloud_user, width=12).pack(side="left")
+        ssh = self._section(page, "云服务器 (SSH)",
+                            "预设只预填提示和默认值, 所有字段都可手动修改")
+        row = self._row(ssh)
+        self._label(row, "服务商预设", muted=True).pack(side="left")
+        preset_seg = ctk.CTkSegmentedButton(
+            row, values=list(cloud_mod.CLOUD_PRESETS), height=40,
+            corner_radius=12, fg_color=C_INPUT, selected_color=C_PINK,
+            selected_hover_color=C_PINK_HOVER, unselected_color=C_INPUT,
+            unselected_hover_color=C_CARD2, text_color=C_TEXT,
+            font=self._font(13), variable=self.cloud_preset,
+            command=lambda p: self._apply_cloud_preset(p))
+        preset_seg.pack(side="left", padx=16)
+        self.cloud_preset_buttons = [preset_seg]
+        self._muted(ssh, var=self.cloud_preset_hint)
+        row = self._row(ssh)
+        self._label(row, "SSH 地址", muted=True).pack(side="left")
+        self._entry(row, self.cloud_host, width=340).pack(
+            side="left", fill="x", expand=True, padx=(12, 16))
+        self._label(row, "端口", muted=True).pack(side="left")
+        self._entry(row, self.cloud_port, width=90).pack(
+            side="left", padx=(12, 16))
+        self._label(row, "用户名", muted=True).pack(side="left")
+        self._entry(row, self.cloud_user, width=120).pack(side="left", padx=12)
         self._field(ssh, "密码", self.cloud_password, show="*")
-        row = tk.Frame(ssh, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="私钥路径", style="Panel.TLabel", width=14).pack(side="left")
-        ttk.Entry(row, textvariable=self.cloud_key_path).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(row, text="浏览", command=self._browse_key).pack(side="left", padx=6)
-        row = tk.Frame(ssh, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="登录指令", style="Panel.TLabel", width=14).pack(side="left")
-        ttk.Entry(row, textvariable=self.ssh_command).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(row, text="识别登录指令",
-                   command=self.recognize_ssh_command).pack(side="left", padx=6)
-        row = tk.Frame(ssh, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="远程工作目录", style="Panel.TLabel", width=14).pack(
-            side="left")
-        ttk.Entry(row, textvariable=self.cloud_install_dir).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(row, text="测试连接并探测目录",
-                   command=self.cloud_probe_dir).pack(side="left", padx=6)
-        # Package/env-pack links are internal defaults by GPU type,
-        # intentionally not shown in the UI.
-        ttk.Label(ssh, text="RVC 包与环境包由客户端按显卡类型自动下载 "
-                            "(普通 Nvidia 含预置环境包, 跳过 pip 装依赖; "
-                            "50 系暂无环境包, 走 pip; 环境包失败会自动回退 "
-                            "pip, 不会假装成功)。\n"
-                            "预设只预填提示和默认值, 切换预设不会清空已填的 "
-                            "SSH 地址/端口/用户名/密码/登录指令。"
-                            "密码仅保存在本次会话内存中, 不写入配置文件; "
-                            "未知主机密钥会弹窗确认指纹后才信任。",
-                  style="PanelMuted.TLabel", wraplength=900,
-                  justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+        row = self._row(ssh)
+        self._label(row, "私钥路径", muted=True).pack(side="left")
+        self._entry(row, self.cloud_key_path, width=400).pack(
+            side="left", fill="x", expand=True, padx=12)
+        self._btn(row, "浏览", self._browse_key, width=90).pack(side="left")
+        row = self._row(ssh)
+        self._label(row, "登录指令", muted=True).pack(side="left")
+        self._entry(row, self.ssh_command, width=400,
+                    placeholder="ssh -p 端口 root@主机").pack(
+                        side="left", fill="x", expand=True, padx=12)
+        self._btn(row, "识别登录指令", self.recognize_ssh_command,
+                  width=140).pack(side="left")
+        row = self._row(ssh)
+        self._label(row, "远程工作目录", muted=True).pack(side="left")
+        self._entry(row, self.cloud_install_dir, width=400).pack(
+            side="left", fill="x", expand=True, padx=12)
+        self._btn(row, "测试连接并探测目录", self.cloud_probe_dir,
+                  width=180).pack(side="left")
+        self._muted(ssh, "RVC 包与环境包由客户端按显卡类型自动下载 "
+                         "(普通 Nvidia 含预置环境包, 跳过 pip 装依赖; "
+                         "50 系暂无环境包, 走 pip; 环境包失败会自动回退 "
+                         "pip, 不会假装成功)。切换预设不会清空已填的 "
+                         "SSH 地址/端口/用户名/密码/登录指令。密码仅保存在"
+                         "本次会话内存中, 不写入配置文件; 未知主机密钥会"
+                         "弹窗确认指纹后才信任。")
 
         gpu = self._section(page, "显卡类型与 RVC 包 (魔塔)")
-        row = tk.Frame(gpu, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="显卡类型", style="Panel.TLabel", width=14).pack(
-            side="left")
-        for gpu_type in GPU_TYPES:
-            ttk.Radiobutton(row, text=gpu_type, value=gpu_type,
-                            variable=self.gpu_type).pack(side="left", padx=6)
-        ttk.Button(row, text="检测显卡", command=self.cloud_detect_gpu).pack(
-            side="left", padx=10)
-        ttk.Label(gpu, textvariable=self.gpu_package_info,
-                  style="PanelMuted.TLabel", wraplength=900).pack(
-                      anchor="w", padx=10, pady=(2, 2))
-        ttk.Label(gpu,
-                  text="普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
-                       "5060/5070/5080/5090。切换显卡类型会自动切换对应的"
-                       "魔塔包。「检测显卡」通过 SSH 运行 nvidia-smi 并自动"
-                       "选中推荐类型, 你仍可手动改选, 部署时以手动选择为准。",
-                  style="PanelMuted.TLabel", wraplength=900).pack(
-                      anchor="w", padx=10, pady=(0, 8))
+        row = self._row(gpu)
+        self._label(row, "显卡类型", muted=True).pack(side="left")
+        ctk.CTkSegmentedButton(
+            row, values=list(GPU_TYPES), height=40, corner_radius=12,
+            fg_color=C_INPUT, selected_color=C_PINK,
+            selected_hover_color=C_PINK_HOVER, unselected_color=C_INPUT,
+            unselected_hover_color=C_CARD2, text_color=C_TEXT,
+            font=self._font(13), variable=self.gpu_type).pack(
+                side="left", padx=16)
+        self._btn(row, "检测显卡", self.cloud_detect_gpu).pack(side="left")
+        self._muted(gpu, var=self.gpu_package_info)
+        self._muted(gpu, "普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
+                         "5060/5070/5080/5090。切换显卡类型会自动切换对应的"
+                         "魔塔包。「检测显卡」通过 SSH 运行 nvidia-smi 并自动"
+                         "选中推荐类型, 你仍可手动改选, 部署时以手动选择为准。")
 
         actions = self._section(page, "部署与服务")
-        # Deploy progress panel: prominent, in-page (not just the
-        # status corner).  Shows current step, elapsed time, a
-        # progress bar and the scrolling deploy log; end state stays
-        # visible after success/failure.  Widgets persist across page
-        # switches, so progress is never lost by changing tabs.
-        panel = tk.Frame(actions, bg=PANEL_ALT, highlightbackground=PINK,
-                         highlightthickness=1)
-        panel.pack(fill="x", padx=10, pady=(4, 6))
+        panel = ctk.CTkFrame(actions, fg_color=C_CARD2, corner_radius=14,
+                             border_width=1, border_color=C_PINK)
+        panel.pack(fill="x", pady=(4, 12))
         self.deploy_progress_panel = panel
-        head = tk.Frame(panel, bg=PANEL_ALT)
-        head.pack(fill="x", padx=10, pady=(6, 2))
-        ttk.Label(head, text="一键部署进度", style="Section.TLabel").pack(
-            side="left")
-        ttk.Label(head, textvariable=self.deploy_elapsed_text,
-                  style="PanelMuted.TLabel").pack(side="right")
-        ttk.Label(panel, textvariable=self.deploy_status_text,
-                  style="Panel.TLabel", wraplength=900,
-                  justify="left").pack(anchor="w", padx=10, pady=(0, 4))
-        self.deploy_progress_bar = ttk.Progressbar(
-            panel, mode="indeterminate")
-        self.deploy_progress_bar.pack(fill="x", padx=10, pady=(0, 4))
-        self.deploy_log = tk.Text(panel, bg="#12121f", fg=FG, height=8, font=("Consolas", 9),
-                                  wrap="word", state="disabled")
-        self.deploy_log.pack(fill="x", padx=10, pady=(0, 8))
-        grid = tk.Frame(actions, bg=PANEL)
-        grid.pack(fill="x", padx=10, pady=(2, 8))
+        head = ctk.CTkFrame(panel, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(12, 4))
+        self._label(head, "一键部署进度", bold=True, size=15).pack(side="left")
+        ctk.CTkLabel(head, textvariable=self.deploy_elapsed_text,
+                     font=self._font(11), text_color=C_MUTED).pack(side="right")
+        ctk.CTkLabel(panel, textvariable=self.deploy_status_text,
+                     font=self._font(12), text_color=C_TEXT,
+                     wraplength=1000, justify="left", anchor="w").pack(
+                         anchor="w", fill="x", padx=16, pady=(0, 8))
+        self.deploy_progress_bar = ctk.CTkProgressBar(
+            panel, mode="determinate", height=10, corner_radius=999,
+            progress_color=C_PINK, fg_color=C_INPUT)
+        self.deploy_progress_bar.set(0)
+        self.deploy_progress_bar.pack(fill="x", padx=16, pady=(0, 10))
+        self.deploy_log = ctk.CTkTextbox(
+            panel, height=150, corner_radius=12, fg_color=C_INPUT,
+            text_color=C_TEXT, font=ctk.CTkFont(family="Consolas", size=11),
+            wrap="word")
+        self.deploy_log.pack(fill="x", padx=16, pady=(0, 14))
+        self.deploy_log.configure(state="disabled")
+        grid = ctk.CTkFrame(actions, fg_color="transparent")
+        grid.pack(fill="x", pady=4)
         buttons = [
-            ("测试连接", self.cloud_test, None),
-            ("一键部署并启动云端", self.cloud_deploy, "Accent.TButton"),
-            ("启动", lambda: self.cloud_service("start"), None),
-            ("停止", lambda: self.cloud_service("stop"), None),
-            ("重启", lambda: self.cloud_service("restart"), None),
-            ("刷新状态", lambda: self.cloud_service("status"), None),
-            ("环境修复", self.cloud_repair, None),
-            ("下载日志", self.cloud_download_log, None),
-            ("建立隧道", self.cloud_toggle_tunnel, None),
-            ("删除部署", self.cloud_delete, None),
+            ("测试连接", self.cloud_test, "ghost"),
+            ("一键部署并启动云端", self.cloud_deploy, "primary"),
+            ("启动", lambda: self.cloud_service("start"), "ghost"),
+            ("停止", lambda: self.cloud_service("stop"), "ghost"),
+            ("重启", lambda: self.cloud_service("restart"), "ghost"),
+            ("刷新状态", lambda: self.cloud_service("status"), "ghost"),
+            ("环境修复", self.cloud_repair, "ghost"),
+            ("下载日志", self.cloud_download_log, "ghost"),
+            ("建立隧道", self.cloud_toggle_tunnel, "ghost"),
+            ("删除部署", self.cloud_delete, "danger"),
         ]
         self.tunnel_button = None
-        for idx, (text, cmd, style) in enumerate(buttons):
-            btn = ttk.Button(grid, text=text, command=cmd,
-                             style=style or "TButton")
-            btn.grid(row=idx // 5, column=idx % 5, padx=3, pady=3, sticky="ew")
+        for idx, (text, cmd, kind) in enumerate(buttons):
+            btn = self._btn(grid, text, cmd, kind=kind, width=180, height=44)
+            btn.grid(row=idx // 5, column=idx % 5, padx=5, pady=5,
+                     sticky="ew")
             if text == "建立隧道":
                 self.tunnel_button = btn
             if text == "一键部署并启动云端":
                 self.cloud_deploy_button = btn
         for col in range(5):
-            grid.columnconfigure(col, weight=1, minsize=150)
+            grid.columnconfigure(col, weight=1)
 
         autodl = self._section(page, "AutoDL")
         self._field(autodl, "AutoDL Token", self.autodl_token, show="*")
-        row = tk.Frame(autodl, bg=PANEL)
-        row.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row, text="余额接口 (可选)", style="Panel.TLabel", width=14).pack(side="left")
-        ttk.Entry(row, textvariable=self.autodl_endpoint).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(row, text="查询余额", command=self.cloud_balance).pack(
-            side="left", padx=6)
-        ttk.Label(autodl, textvariable=self.autodl_result,
-                  style="Panel.TLabel").pack(anchor="w", padx=10, pady=(2, 2))
-        ttk.Label(autodl,
-                  text="说明: 本重构版不内置臆造的 AutoDL API。未填接口时查询会明确提示, "
-                       "请在 AutoDL 控制台查看余额; Token 仅存会话内存。",
-                  style="PanelMuted.TLabel", wraplength=900).pack(
-                      anchor="w", padx=10, pady=(0, 8))
+        row = self._row(autodl)
+        self._label(row, "余额接口 (可选)", muted=True).pack(side="left")
+        self._entry(row, self.autodl_endpoint, width=400).pack(
+            side="left", fill="x", expand=True, padx=12)
+        self._btn(row, "查询余额", self.cloud_balance).pack(side="left")
+        ctk.CTkLabel(autodl, textvariable=self.autodl_result,
+                     font=self._font(12), text_color=C_TEXT).pack(
+                         anchor="w", pady=4)
+        self._muted(autodl, "说明: 本重构版不内置臆造的 AutoDL API。未填接口时"
+                            "查询会明确提示, 请在 AutoDL 控制台查看余额; "
+                            "Token 仅存会话内存。")
 
         notes = self._section(page, "注意事项")
         note_text = (
@@ -2966,21 +3151,21 @@ class RVCLinkApp(tk.Tk):
             "自动识别真正的 RVC 根目录 (infer+configs 或 infer/modules 特征, "
             "处理嵌套与直接根目录两种布局)、安装依赖 (普通 Nvidia 先下载"
             "预置 .venv 并导入验证, 失败自动回退 pip)、生成新令牌并启动服务; "
-            "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。"
-            "SSH 地址为空时粘贴登录指令即可, 部署/建隧道前会自动识别。\n"
+            "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。\n"
             "6. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
-            "并在连接状态/统计中给出具体原因。真实推理效果需用真实模型在云端实测确认。\n"
+            "并在连接状态/统计中给出具体原因。\n"
             "7. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
             "8. 删除部署会停止服务并清空远程工作目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
         )
-        label = ttk.Label(notes, text=note_text, style="PanelMuted.TLabel",
-                          wraplength=940, justify="left")
-        label.pack(anchor="w", padx=10, pady=(2, 8))
+        self._muted(notes, note_text)
 
         log_section = self._section(page, "云端日志")
-        self.cloud_log = tk.Text(log_section, bg="#12121f", fg=FG, height=7, font=("Consolas", 9),
-                                 wrap="word", state="disabled")
-        self.cloud_log.pack(fill="x", padx=10, pady=(2, 8))
+        self.cloud_log = ctk.CTkTextbox(
+            log_section, height=160, corner_radius=12, fg_color=C_INPUT,
+            text_color=C_TEXT, font=ctk.CTkFont(family="Consolas", size=11),
+            wrap="word")
+        self.cloud_log.pack(fill="x", pady=4)
+        self.cloud_log.configure(state="disabled")
 
     def _append_cloud_log(self, text: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {text}\n"
@@ -3047,7 +3232,7 @@ class RVCLinkApp(tk.Tk):
             self.deploy_log.see("end")
             self.deploy_log.configure(state="disabled")
         if self.deploy_progress_bar is not None:
-            self.deploy_progress_bar.start(80)
+            self.deploy_progress_bar.configure(mode="indeterminate"); self.deploy_progress_bar.start()
         self._set_deploy_controls_enabled(False)
         self._refresh_deploy_status_corner()
         if self._deploy_tick_id is None:
@@ -3070,7 +3255,7 @@ class RVCLinkApp(tk.Tk):
                 pass
             self._deploy_tick_id = None
         if self.deploy_progress_bar is not None:
-            self.deploy_progress_bar.stop()
+            self.deploy_progress_bar.stop(); self.deploy_progress_bar.configure(mode="determinate"); self.deploy_progress_bar.set(1 if ok else 0)
         mark = "✅ 部署成功" if ok else "❌ 部署失败"
         self.deploy_status_text.set(f"{mark}: {text}")
         self.deploy_elapsed_text.set(
@@ -3513,111 +3698,6 @@ def smoke_test() -> int:
     return 0
 
 
-def _assets_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", ".")) / "assets"
-    return Path(__file__).resolve().parents[2] / "assets"
-
-
-_extracted_assets_dir: Path | None = None
-
-
-def _splash_assets_dir() -> Path:
-    """Directory holding startup_frames/ + startup_poster.png.
-
-    Prefers an on-disk assets/ directory when present; otherwise
-    extracts the base64-embedded zip in client.startup_assets
-    (DATA) to a temp dir, once per process.
-    """
-    global _extracted_assets_dir
-    on_disk = _assets_dir()
-    if (on_disk / "startup_frames").is_dir() or (
-            on_disk / "startup_poster.png").exists():
-        return on_disk
-    if _extracted_assets_dir is not None:
-        return _extracted_assets_dir
-    import base64
-    import io
-    import tempfile
-    import zipfile
-
-    if __package__ in (None, ""):
-        from client import startup_assets
-    else:
-        from . import startup_assets
-    target = Path(tempfile.mkdtemp(prefix="rvclink-startup-"))
-    with zipfile.ZipFile(io.BytesIO(
-            base64.b64decode(startup_assets.DATA))) as archive:
-        for name in archive.namelist():
-            parts = Path(name).parts
-            if name.startswith("/") or ".." in parts:
-                continue
-            if name == "startup_poster.png" or (
-                    len(parts) == 2 and parts[0] == "startup_frames"
-                    and parts[1].endswith(".jpg")):
-                archive.extract(name, target)
-    _extracted_assets_dir = target
-    return target
-
-
-def show_startup_splash(app: "RVCLinkApp") -> None:
-    """Borderless fullscreen startup animation, every launch.
-
-    Frames pre-extracted from RVC_Cloud_startup_1080p_30fps.mp4
-    (10 fps), embedded base64 in client.startup_assets and
-    extracted to a temp dir at runtime (on-disk assets/ wins
-    when present); poster fallback.  Any failure skips straight
-    to the main window.  No click-close.
-    """
-    try:
-        from PIL import Image, ImageTk
-        assets_dir = _splash_assets_dir()
-        frames_dir = assets_dir / "startup_frames"
-        frame_files = sorted(frames_dir.glob("frame_*.jpg"))
-        poster = assets_dir / "startup_poster.png"
-        if not frame_files and not poster.exists():
-            return
-        win = tk.Toplevel(app)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.configure(bg="black")
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        win.geometry(f"{sw}x{sh}+0+0")
-        label = tk.Label(win, bg="black", bd=0)
-        label.pack(fill="both", expand=True)
-        app.withdraw()
-        images = []
-        sources = frame_files or [poster]
-        for path in sources:
-            img = Image.open(path).convert("RGB")
-            scale = max(sw / img.width, sh / img.height)
-            img = img.resize((int(img.width * scale), int(img.height * scale)))
-            left = (img.width - sw) // 2
-            top = (img.height - sh) // 2
-            img = img.crop((left, top, left + sw, top + sh))
-            images.append(ImageTk.PhotoImage(img, master=win))
-        state = {"i": 0}
-        interval = 100 if frame_files else 3000
-
-        def step():
-            if state["i"] >= len(images):
-                win.destroy()
-                app.deiconify()
-                app.lift()
-                return
-            label.configure(image=images[state["i"]])
-            state["i"] += 1
-            win.after(interval, step)
-
-        win.after(10, step)
-    except Exception:
-        try:
-            app.deiconify()
-        except Exception:
-            pass
-
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="RVCLink client (clean-room rebuild)")
     parser.add_argument("--smoke-test", action="store_true",
@@ -3626,7 +3706,6 @@ def main(argv=None) -> int:
     if args.smoke_test:
         return smoke_test()
     app = RVCLinkApp()
-    show_startup_splash(app)
     app.mainloop()
     return 0
 
