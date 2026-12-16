@@ -1,0 +1,12 @@
+# RVCLink PySide6 client dependencies (separate from requirements-client.txt,
+# which remains the Tkinter/CustomTkinter build's requirements).
+# Install on Windows with:  py -m pip install -r requirements-qt.txt
+PySide6>=6.6            # Qt UI layer (src/client_qt)
+numpy>=1.24
+sounddevice>=0.4.6      # microphone/speaker streaming + device enumeration
+paramiko>=3.4           # SSH deploy / tunnel on the 云端 page
+soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
+pyinstaller>=6.0        # build-only: packaging/RVCLinkQt.spec
+# NOTE: customtkinter/tkinter are NOT required. client_qt.adapter imports
+# the non-UI helpers from client.app and stubs tkinter/customtkinter if
+# they are absent; the Tkinter UI is never instantiated.

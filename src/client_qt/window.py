@@ -1,0 +1,1902 @@
+"""PySide6 main window: 变声 / 参数 / 云端.
+
+Presentation only -- every action delegates to
+``client_qt.adapter.Backend`` which calls the existing core modules.
+Blocking work runs in ``adapter.Worker`` QThreads; audio/receiver
+threads reach widgets only through Qt signals.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
+    QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from . import adapter
+from .adapter import Backend, cloud_mod, legacy
+from .theme import build_qss, tokens_for
+
+NOTES_TEXT = (
+    "1. 推荐镜像环境: PyTorch 2.1.2 / Python 3.10 / Ubuntu 22.04 / "
+    "CUDA 11.8。如果所选平台没有预装上述环境, 开机后执行: "
+    "pip install torch==2.1.2+cu118 torchvision torchaudio "
+    "--index-url https://download.pytorch.org/whl/cu118"
+    "(注: 部分网络下 download.pytorch.org 可能很慢或超时, "
+    "优先选预装该镜像的平台/镜像)。\n"
+    "2. 2080Ti 等老卡可能因驱动不支持高版本 CUDA 导致无法开机, "
+    "优先选 3090 / 4090。\n"
+    "3. 不同服务商的 SSH 地址格式、默认工作目录可能不同, "
+    "选预设后仍需核对并粘贴自己的实际信息; 预设只预填提示和默认值, "
+    "SSH 与工作目录都可再手动修改。从魔塔拉取包的逻辑通用, 不依赖特定服务商。\n"
+    "4. 云端服务默认只监听服务器自己的 127.0.0.1:8765, 本机靠 SSH 隧道访问; "
+    "不要把服务端口直接暴露到公网。AutoDL 自定义服务端口 "
+    "(如 6006/6008) 是 HTTP 映射, 不能承载本协议的裸 TCP, 所以必须走 SSH 隧道。"
+    "隧道会自动建立: 一键部署成功后自动建, 变声页测试连接/上传模型/开始变声时"
+    "也会自动建 (令牌为空时还会自动从云端 token.txt 读取), 无需手动操作; "
+    "也可点变声页「一键建立隧道」。连接失败会提示「隧道未建立」并提供一键建立。\n"
+    "5. 一键部署会: 检测显卡 (仅推荐, 手动选择为准)、上传 server/ 与 common/、"
+    "在服务器上按显卡类型下载 RVC 包并解压、"
+    "自动识别真正的 RVC 根目录 (infer+configs 或 infer/modules 特征, "
+    "处理嵌套与直接根目录两种布局)、安装依赖 (普通 Nvidia 先下载"
+    "预置 .venv 并导入验证, 失败自动回退 pip)、生成新令牌并启动服务; "
+    "令牌与端口会自动填入变声页并自动建立隧道 (令牌仅本次会话)。\n"
+    "6. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
+    "并在连接状态/统计中给出具体原因。\n"
+    "7. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
+    "8. 删除部署会停止服务并清空远程工作目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
+)
+
+
+def _label(text, muted=False, bold=False, size=None, wrap=False):
+    lab = QLabel(text)
+    if muted:
+        lab.setProperty("muted", "true")
+    if bold:
+        f = lab.font(); f.setBold(True); lab.setFont(f)
+    if size:
+        f = lab.font(); f.setPointSize(size); lab.setFont(f)
+    lab.setWordWrap(wrap)
+    return lab
+
+
+def _btn(text, slot=None, kind="ghost"):
+    btn = QPushButton(text)
+    if kind == "primary":
+        btn.setObjectName("Primary")
+    elif kind == "danger":
+        btn.setObjectName("Danger")
+    if slot is not None:
+        btn.clicked.connect(slot)
+    return btn
+
+
+def _card(title, desc=""):
+    frame = QFrame(); frame.setObjectName("Card")
+    outer = QVBoxLayout(frame)
+    outer.setContentsMargins(20, 16, 20, 16)
+    outer.setSpacing(6)
+    title_lab = QLabel(title); title_lab.setObjectName("SectionTitle")
+    outer.addWidget(title_lab)
+    if desc:
+        outer.addWidget(_label(desc, muted=True, wrap=True))
+    body = QWidget()
+    body_layout = QVBoxLayout(body)
+    body_layout.setContentsMargins(0, 4, 0, 0)
+    body_layout.setSpacing(8)
+    outer.addWidget(body)
+    return frame, body_layout
+
+
+def _row(*widgets, stretch_last=False):
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(10)
+    has_stretch = False
+    for i, w in enumerate(widgets):
+        if isinstance(w, str):
+            lay.addWidget(_label(w, muted=True))
+        else:
+            stretch = 1 if (isinstance(w, (QLineEdit, QComboBox))
+                            or (stretch_last
+                                and i == len(widgets) - 1)) else 0
+            has_stretch = has_stretch or bool(stretch)
+            lay.addWidget(w, stretch)
+    if not has_stretch:
+        lay.addStretch(1)
+    return box
+
+
+def _segmented(values, current, slot):
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+    group = QButtonGroup(box); group.setExclusive(True)
+    buttons = {}
+    for value in values:
+        btn = QPushButton(value)
+        btn.setObjectName("SegBtn"); btn.setCheckable(True)
+        btn.setChecked(value == current)
+        btn.clicked.connect(lambda _c=False, v=value: slot(v))
+        group.addButton(btn); lay.addWidget(btn)
+        buttons[value] = btn
+    return box, buttons
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.backend = Backend()
+        self.b = self.backend
+        self.s = self.b.state
+        self.setWindowTitle("RVC Cloud — 云端实时变声")
+        self.resize(1340, 880)
+        self.setMinimumSize(1080, 700)
+        self._theme_mode = "dark"
+        self._fields = {}          # state key -> QLineEdit
+        self._param_widgets = {}   # key -> (slider, entry, definition)
+        self._selected_model_key = None
+        self._model_rows = {}
+        self._deploy_running = False
+        self._deploy_started_at = None
+        self._deploy_step = ""
+        self._ping_inflight = False
+        self._articulation_recording = False
+        self._build()
+        self._wire_backend()
+        self.apply_theme("dark")
+        self.refresh_devices(silent=True)
+        self.refresh_model_list()
+        self._sync_cloud_fields()
+        self._update_gpu_info()
+        self.show_page("voice")
+        self._ping_timer = QTimer(self)
+        self._ping_timer.timeout.connect(self._ping_tick)
+        self._ping_timer.start(2000)
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.timeout.connect(
+            lambda: self.b.audio.watchdog_tick(self.b.streaming))
+        self._watchdog_timer.start(500)
+        self._deploy_timer = QTimer(self)
+        self._deploy_timer.timeout.connect(self._deploy_tick)
+
+    # ------------------------------------------------------------------ build
+    def _build(self):
+        root = QWidget(); root.setObjectName("Root")
+        root_lay = QVBoxLayout(root)
+        root_lay.setContentsMargins(0, 0, 0, 0); root_lay.setSpacing(0)
+        body = QWidget()
+        body_lay = QHBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0); body_lay.setSpacing(0)
+        body_lay.addWidget(self._build_nav())
+        main = QWidget()
+        main_lay = QVBoxLayout(main)
+        main_lay.setContentsMargins(24, 22, 24, 12); main_lay.setSpacing(12)
+        header = QHBoxLayout()
+        titles = QVBoxLayout(); titles.setSpacing(2)
+        self.page_title = QLabel("变声"); self.page_title.setObjectName("PageTitle")
+        self.page_desc = _label("连接云端、选择模型与设备, 开始实时变声", muted=True)
+        titles.addWidget(self.page_title); titles.addWidget(self.page_desc)
+        header.addLayout(titles); header.addStretch(1)
+        self.conn_dot = QLabel("●")
+        self.conn_pill_text = QLabel("未连接")
+        pill = QFrame(); pill.setObjectName("InnerCard")
+        pill_lay = QHBoxLayout(pill)
+        pill_lay.setContentsMargins(12, 5, 12, 5); pill_lay.setSpacing(6)
+        pill_lay.addWidget(self.conn_dot); pill_lay.addWidget(self.conn_pill_text)
+        header.addWidget(pill)
+        main_lay.addLayout(header)
+        self.stack = QStackedWidget()
+        self.pages = {}
+        for key, builder in (("voice", self._build_voice_page),
+                             ("params", self._build_params_page),
+                             ("cloud", self._build_cloud_page)):
+            scroll = QScrollArea(); scroll.setWidgetResizable(True)
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(0, 0, 8, 12); lay.setSpacing(16)
+            builder(lay)
+            lay.addStretch(1)
+            scroll.setWidget(page)
+            self.pages[key] = scroll
+            self.stack.addWidget(scroll)
+        main_lay.addWidget(self.stack, 1)
+        body_lay.addWidget(main, 1)
+        root_lay.addWidget(body, 1)
+        status = QWidget(); status.setObjectName("StatusBar")
+        status.setFixedHeight(34)
+        status_lay = QHBoxLayout(status)
+        status_lay.setContentsMargins(16, 0, 16, 0)
+        self.status_label = _label("就绪", muted=True)
+        status_lay.addWidget(self.status_label, 1)
+        status_lay.addWidget(_label("令牌/密码仅存会话内存", muted=True))
+        root_lay.addWidget(status)
+        self.setCentralWidget(root)
+
+    def _build_nav(self):
+        nav = QWidget(); nav.setObjectName("Nav"); nav.setFixedWidth(248)
+        lay = QVBoxLayout(nav)
+        lay.setContentsMargins(16, 26, 16, 16); lay.setSpacing(6)
+        logo_row = QHBoxLayout(); logo_row.setSpacing(10)
+        mark = QLabel("◉"); mark.setObjectName("LogoMark")
+        logo_row.addWidget(mark)
+        titles = QVBoxLayout(); titles.setSpacing(0)
+        logo = QLabel("RVC Cloud"); logo.setObjectName("Logo")
+        titles.addWidget(logo)
+        titles.addWidget(_label(f"云端实时变声 · v{adapter.APP_VERSION}",
+                                muted=True))
+        logo_row.addLayout(titles); logo_row.addStretch(1)
+        lay.addLayout(logo_row)
+        lay.addSpacing(14)
+        self.nav_buttons = {}
+        group = QButtonGroup(nav); group.setExclusive(True)
+        for key, label in (("voice", "🎙   变声"), ("params", "🎚   参数"),
+                           ("cloud", "☁   云端")):
+            btn = QPushButton(label)
+            btn.setObjectName("NavBtn"); btn.setCheckable(True)
+            btn.clicked.connect(lambda _c=False, k=key: self.show_page(k))
+            group.addButton(btn); lay.addWidget(btn)
+            self.nav_buttons[key] = btn
+        lay.addStretch(1)
+        bottom = QFrame(); bottom.setObjectName("InnerCard")
+        blay = QVBoxLayout(bottom)
+        blay.setContentsMargins(14, 10, 14, 12); blay.setSpacing(4)
+        self.nav_conn = _label("云端: 未连接", muted=True, wrap=True)
+        self.nav_model = _label("模型: 未选择", muted=True, wrap=True)
+        self.nav_device = _label("设备: —", muted=True, wrap=True)
+        for w in (self.nav_conn, self.nav_model, self.nav_device):
+            blay.addWidget(w)
+        theme_box, self.theme_buttons = _segmented(
+            ["深色", "浅色", "系统"], "深色", self._set_theme_choice)
+        blay.addSpacing(6); blay.addWidget(theme_box)
+        lay.addWidget(bottom)
+        return nav
+
+    def _entry(self, key, width=None, password=False, placeholder=""):
+        edit = QLineEdit(str(self.s.get(key, "")))
+        if password:
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+        if placeholder:
+            edit.setPlaceholderText(placeholder)
+        if width:
+            edit.setFixedWidth(width)
+        edit.textChanged.connect(lambda text, k=key: self._field_changed(k, text))
+        self._fields[key] = edit
+        return edit
+
+    def _field_changed(self, key, text):
+        self.s[key] = text
+
+    def _set_field(self, key, text):
+        self.s[key] = text
+        edit = self._fields.get(key)
+        if edit is not None and edit.text() != text:
+            edit.blockSignals(True); edit.setText(text); edit.blockSignals(False)
+
+    # ------------------------------------------------------------- voice page
+    def _build_voice_page(self, lay):
+        card, body = _card("云端连接", "服务只监听云端本机端口, 本机通过 SSH 隧道访问")
+        self.token_entry = self._entry("server_token", password=True)
+        self.token_toggle = _btn("显示", self._toggle_token)
+        body.addWidget(_row("服务器地址", self._entry("server_host", 200),
+                            "端口", self._entry("server_port", 90),
+                            "令牌", self.token_entry, self.token_toggle,
+                            stretch_last=False))
+        self.voice_tunnel_button = _btn("一键建立隧道", self.cloud_toggle_tunnel)
+        body.addWidget(_row(
+            _btn("测试连接", self.test_connection, "primary"),
+            self.voice_tunnel_button,
+            _btn("设备列表", self.show_device_list),
+            _btn("保存配置", lambda: self.save_config_ui()),
+            _btn("载入配置", lambda: self.load_config_ui())))
+        self.tunnel_label = _label(
+            "SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
+            "开始变声时会自动建立)", muted=True, wrap=True)
+        body.addWidget(self.tunnel_label)
+        lay.addWidget(card)
+
+        card, body = _card("模型", "本地与云端模型, 点击选择")
+        self.model_list_layout = QVBoxLayout(); self.model_list_layout.setSpacing(8)
+        body.addLayout(self.model_list_layout)
+        body.addWidget(_row(
+            _btn("导入模型", self.import_model),
+            _btn("上传到云端", self.upload_selected_model),
+            _btn("使用", self.use_selected_model, "primary"),
+            _btn("删除", self.delete_selected_model, "danger"),
+            _btn("打开目录", self.open_models_dir),
+            _btn("刷新云端模型", self.refresh_remote_models)))
+        lay.addWidget(card)
+
+        card, body = _card("音频设备")
+        self.mic_combo = QComboBox(); self.output_combo = QComboBox()
+        for icon, label, combo, key in (
+                ("🎙", "麦克风输入", self.mic_combo, "mic_device"),
+                ("🔊", "音频输出", self.output_combo, "output_device")):
+            inner = QFrame(); inner.setObjectName("InnerCard")
+            ilay = QHBoxLayout(inner)
+            ilay.setContentsMargins(16, 12, 16, 12); ilay.setSpacing(16)
+            ilay.addWidget(_label(f"{icon}  {label}", bold=True))
+            combo.currentTextChanged.connect(
+                lambda text, k=key: self._device_changed(k, text))
+            ilay.addWidget(combo, 1)
+            body.addWidget(inner)
+        self.wasapi_check = QCheckBox("WASAPI 独占模式 (Windows)")
+        self.wasapi_check.setChecked(bool(self.s["wasapi_exclusive"]))
+        self.wasapi_check.toggled.connect(
+            lambda v: self.s.__setitem__("wasapi_exclusive", bool(v)))
+        body.addWidget(_row(self.wasapi_check,
+                            _btn("刷新设备", lambda: self.refresh_devices())))
+        self.device_note = _label("", muted=True, wrap=True)
+        body.addWidget(self.device_note)
+        lay.addWidget(card)
+
+        card, body = _card("咬字算法", "本地录制约 5 秒干声并上传云端, 提升咬字清晰度")
+        self.articulation_check = QCheckBox("启用咬字算法")
+        self.articulation_check.setChecked(bool(self.s["articulation_enabled"]))
+        self.articulation_check.toggled.connect(self._articulation_toggled)
+        self.articulation_record_button = _btn(
+            "录制干声", self.record_articulation_pad, "primary")
+        self.articulation_status = _label(
+            "未录制干声 (录制后自动上传云端)", muted=True)
+        body.addWidget(_row(self.articulation_check,
+                            self.articulation_record_button,
+                            self.articulation_status))
+        body.addWidget(_label(
+            "使用步骤: 1) 确保已连接云端并建立隧道; 2) 点「录制干声」, "
+            "对着本地麦克风连续说话约 5 秒, 录完自动上传云端; "
+            "3) 打开「启用咬字算法」(需额外推理时长 > 0); "
+            "4) 选择模型, 点击「开始变声」。", muted=True, wrap=True))
+        lay.addWidget(card)
+
+        card, body = _card("实时延迟")
+        row = QHBoxLayout(); row.setSpacing(10)
+        self.latency_labels = {}
+        for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
+                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
+                           ("drops", "丢块 / 欠载")):
+            cell = QFrame(); cell.setObjectName("InnerCard")
+            clay = QVBoxLayout(cell)
+            clay.setContentsMargins(10, 10, 10, 10); clay.setSpacing(2)
+            name = _label(label, muted=True); name.setAlignment(Qt.AlignCenter)
+            value = QLabel("—"); value.setObjectName("StatValue")
+            value.setAlignment(Qt.AlignCenter)
+            clay.addWidget(name); clay.addWidget(value)
+            row.addWidget(cell, 1)
+            self.latency_labels[key] = value
+        body.addLayout(row)
+        lay.addWidget(card)
+
+        self.start_button = QPushButton("▶  开始变声")
+        self.start_button.setObjectName("StartBtn")
+        self.start_button.clicked.connect(self.toggle_streaming)
+        lay.addWidget(self.start_button)
+
+    # ------------------------------------------------------------ params page
+    def _build_params_page(self, lay):
+        card, body = _card(
+            "预设", "只调整采样 / 流式相关参数, 不改变音调等音色参数; "
+                    "自动调优按当前网络往返延迟选择。修改后自动下发并保存。")
+        grid = QGridLayout(); grid.setSpacing(10)
+        self.preset_buttons = {}
+        group = QButtonGroup(card); group.setExclusive(True)
+        for idx, name in enumerate(adapter.PRESET_NAMES):
+            btn = QPushButton(name)
+            btn.setObjectName("PresetBtn"); btn.setCheckable(True)
+            btn.clicked.connect(
+                lambda _c=False, n=name: self.apply_preset_ui(n))
+            group.addButton(btn)
+            grid.addWidget(btn, idx // 4, idx % 4)
+            self.preset_buttons[name] = btn
+        for col in range(4):
+            grid.setColumnStretch(col, 1)
+        body.addLayout(grid)
+        lay.addWidget(card)
+
+        card, body = _card("参数")
+        self.param_tabs = QTabWidget()
+        tabs = {}
+        for key, label in (("basic", "基础"), ("rvc", "RVC参数"),
+                           ("streaming", "流式高级")):
+            page = QWidget()
+            play = QVBoxLayout(page)
+            play.setContentsMargins(8, 10, 8, 10); play.setSpacing(4)
+            tabs[key] = play
+            self.param_tabs.addTab(page, label)
+        for definition in adapter.PARAM_DEFS:
+            tabs[definition["page"]].addWidget(self._param_row(definition))
+        f0_row = QWidget(); flay = QHBoxLayout(f0_row)
+        flay.setContentsMargins(0, 6, 0, 0); flay.setSpacing(16)
+        left = QVBoxLayout(); left.setSpacing(0)
+        left.addWidget(_label("音高算法", bold=True))
+        left.addWidget(_label("pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)",
+                              muted=True, wrap=True))
+        flay.addLayout(left)
+        self.f0_combo = QComboBox()
+        self.f0_combo.addItems(adapter.F0_METHODS)
+        self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
+        self.f0_combo.currentTextChanged.connect(self._f0_changed)
+        flay.addWidget(self.f0_combo); flay.addStretch(1)
+        tabs["basic"].addWidget(f0_row)
+        for play in tabs.values():
+            play.addStretch(1)
+        body.addWidget(self.param_tabs)
+        lay.addWidget(card)
+
+    def _param_row(self, definition):
+        key = definition["key"]
+        row = QWidget(); lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 4, 0, 4); lay.setSpacing(16)
+        left = QWidget(); left.setFixedWidth(300)
+        llay = QVBoxLayout(left)
+        llay.setContentsMargins(0, 0, 0, 0); llay.setSpacing(0)
+        llay.addWidget(_label(definition["label"], bold=True))
+        llay.addWidget(_label(definition["desc"], muted=True, wrap=True))
+        lay.addWidget(left)
+        steps = max(1, int(round(
+            (definition["max"] - definition["min"]) / definition["step"])))
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(0, steps)
+        entry = QLineEdit(); entry.setFixedWidth(92)
+        entry.setAlignment(Qt.AlignCenter)
+        self._param_widgets[key] = (slider, entry, definition)
+        self._set_param_widget(key, float(self.s["params"][key]))
+        slider.valueChanged.connect(
+            lambda v, k=key: self._slider_changed(k, v))
+        entry.editingFinished.connect(lambda k=key: self._entry_committed(k))
+        lay.addWidget(slider, 1)
+        lay.addWidget(entry)
+        lay.addWidget(_label(definition["unit"], muted=True))
+        return row
+
+    def _set_param_widget(self, key, value):
+        slider, entry, d = self._param_widgets[key]
+        steps = slider.maximum()
+        pos = int(round((value - d["min"]) / (d["max"] - d["min"]) * steps))
+        slider.blockSignals(True); slider.setValue(pos); slider.blockSignals(False)
+        entry.blockSignals(True); entry.setText(f"{value:g}")
+        entry.blockSignals(False)
+
+    def _slider_changed(self, key, pos):
+        _slider, entry, d = self._param_widgets[key]
+        value = d["min"] + pos * d["step"]
+        value = min(d["max"], max(d["min"], value))
+        self.s["params"][key] = value
+        entry.blockSignals(True); entry.setText(f"{value:g}")
+        entry.blockSignals(False)
+        self._on_param_changed()
+
+    def _entry_committed(self, key):
+        _slider, entry, d = self._param_widgets[key]
+        try:
+            value = float(entry.text())
+        except ValueError:
+            entry.setText(f"{float(self.s['params'][key]):g}")
+            return
+        value = min(d["max"], max(d["min"], value))
+        self.s["params"][key] = value
+        self._set_param_widget(key, value)
+        self._on_param_changed()
+
+    def _f0_changed(self, text):
+        self.s["params"]["f0_method"] = text
+        self._on_param_changed()
+
+    def _articulation_toggled(self, value):
+        self.s["articulation_enabled"] = bool(value)
+        self._on_param_changed()
+
+    # ------------------------------------------------------------- cloud page
+    def _build_cloud_page(self, lay):
+        card, body = _card("云服务器 (SSH)",
+                           "预设只预填提示和默认值, 所有字段都可手动修改")
+        preset_box, self.preset_seg_buttons = _segmented(
+            list(cloud_mod.CLOUD_PRESETS), self.s["cloud_preset"],
+            self.apply_cloud_preset_ui)
+        body.addWidget(_row("服务商预设", preset_box))
+        self.cloud_preset_hint_label = _label(
+            self.b.cloud_preset_hint, muted=True, wrap=True)
+        body.addWidget(self.cloud_preset_hint_label)
+        body.addWidget(_row("SSH 地址", self._entry("cloud_host"),
+                            "端口", self._entry("cloud_port", 90),
+                            "用户名", self._entry("cloud_user", 120),
+                            stretch_last=False))
+        body.addWidget(_row("密码", self._entry("cloud_password", password=True),
+                            stretch_last=True))
+        body.addWidget(_row("私钥路径", self._entry("cloud_key_path"),
+                            _btn("浏览", self._browse_key), stretch_last=False))
+        body.addWidget(_row(
+            "登录指令",
+            self._entry("ssh_command", placeholder="ssh -p 端口 root@主机"),
+            _btn("识别登录指令", self.recognize_ssh_command),
+            stretch_last=False))
+        body.addWidget(_row("远程工作目录", self._entry("cloud_install_dir"),
+                            _btn("测试连接并探测目录", self.cloud_probe_dir),
+                            stretch_last=False))
+        body.addWidget(_label(
+            "RVC 包与环境包由客户端按显卡类型自动下载 (普通 Nvidia 含预置"
+            "环境包, 跳过 pip 装依赖; 50 系暂无环境包, 走 pip; 环境包失败"
+            "会自动回退 pip, 不会假装成功)。切换预设不会清空已填的 SSH "
+            "地址/端口/用户名/密码/登录指令。密码仅保存在本次会话内存中, "
+            "不写入配置文件; 未知主机密钥会弹窗确认指纹后才信任。",
+            muted=True, wrap=True))
+        lay.addWidget(card)
+
+        card, body = _card("显卡类型与 RVC 包 (魔塔)")
+        gpu_box, self.gpu_seg_buttons = _segmented(
+            list(adapter.GPU_TYPES), self.s["gpu_type"],
+            self._gpu_type_selected)
+        body.addWidget(_row("显卡类型", gpu_box,
+                            _btn("检测显卡", self.cloud_detect_gpu)))
+        self.gpu_info_label = _label("", muted=True, wrap=True)
+        body.addWidget(self.gpu_info_label)
+        body.addWidget(_label(
+            "普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
+            "5060/5070/5080/5090。切换显卡类型会自动切换对应的魔塔包。"
+            "「检测显卡」通过 SSH 运行 nvidia-smi 并自动选中推荐类型, "
+            "你仍可手动改选, 部署时以手动选择为准。", muted=True, wrap=True))
+        lay.addWidget(card)
+
+        card, body = _card("部署与服务")
+        panel = QFrame(); panel.setObjectName("DeployPanel")
+        play = QVBoxLayout(panel)
+        play.setContentsMargins(16, 12, 16, 14); play.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(_label("一键部署进度", bold=True, size=12))
+        head.addStretch(1)
+        self.deploy_elapsed_label = _label("", muted=True)
+        head.addWidget(self.deploy_elapsed_label)
+        play.addLayout(head)
+        self.deploy_status_label = _label("尚未部署", wrap=True)
+        play.addWidget(self.deploy_status_label)
+        self.deploy_bar = QProgressBar()
+        self.deploy_bar.setRange(0, 100); self.deploy_bar.setValue(0)
+        play.addWidget(self.deploy_bar)
+        self.deploy_log = QPlainTextEdit(); self.deploy_log.setReadOnly(True)
+        self.deploy_log.setFixedHeight(150)
+        play.addWidget(self.deploy_log)
+        body.addWidget(panel)
+        grid = QGridLayout(); grid.setSpacing(10)
+        buttons = [
+            ("测试连接", self.cloud_test, "ghost"),
+            ("一键部署并启动云端", self.cloud_deploy, "primary"),
+            ("启动", lambda: self.cloud_service("start"), "ghost"),
+            ("停止", lambda: self.cloud_service("stop"), "ghost"),
+            ("重启", lambda: self.cloud_service("restart"), "ghost"),
+            ("刷新状态", lambda: self.cloud_service("status"), "ghost"),
+            ("环境修复", self.cloud_repair, "ghost"),
+            ("下载日志", self.cloud_download_log, "ghost"),
+            ("建立隧道", self.cloud_toggle_tunnel, "ghost"),
+            ("删除部署", self.cloud_delete, "danger"),
+        ]
+        self.cloud_tunnel_button = None
+        self.cloud_deploy_button = None
+        for idx, (text, slot, kind) in enumerate(buttons):
+            btn = _btn(text, slot, kind)
+            btn.setMinimumHeight(44)
+            grid.addWidget(btn, idx // 5, idx % 5)
+            if text == "建立隧道":
+                self.cloud_tunnel_button = btn
+            if text == "一键部署并启动云端":
+                self.cloud_deploy_button = btn
+        for col in range(5):
+            grid.setColumnStretch(col, 1)
+        body.addLayout(grid)
+        lay.addWidget(card)
+
+        card, body = _card("AutoDL")
+        body.addWidget(_row("AutoDL Token",
+                            self._entry("autodl_token", password=True),
+                            stretch_last=True))
+        body.addWidget(_row("余额接口 (可选)", self._entry("autodl_endpoint"),
+                            _btn("查询余额", self.cloud_balance),
+                            stretch_last=False))
+        self.autodl_result_label = _label("余额: 未查询")
+        body.addWidget(self.autodl_result_label)
+        body.addWidget(_label(
+            "说明: 本重构版不内置臆造的 AutoDL API。未填接口时查询会明确"
+            "提示, 请在 AutoDL 控制台查看余额; Token 仅存会话内存。",
+            muted=True, wrap=True))
+        lay.addWidget(card)
+
+        card, body = _card("注意事项")
+        body.addWidget(_label(NOTES_TEXT, muted=True, wrap=True))
+        lay.addWidget(card)
+
+        card, body = _card("云端日志")
+        self.cloud_log = QPlainTextEdit(); self.cloud_log.setReadOnly(True)
+        self.cloud_log.setFixedHeight(160)
+        body.addWidget(self.cloud_log)
+        lay.addWidget(card)
+
+    # ---------------------------------------------------------------- wiring
+    def _wire_backend(self):
+        self.b.status.connect(self.set_status)
+        self.b.log.connect(self.append_cloud_log)
+        self.b.models_changed.connect(self._set_remote_models)
+        self.b.stats.connect(self._on_stats)
+        self.b.disconnected.connect(self._on_disconnected)
+        self.b.host_key_confirm.connect(self._confirm_host_key_dialog)
+        self._debounce = QTimer(self); self._debounce.setSingleShot(True)
+        self._debounce.timeout.connect(self._flush_param_change)
+
+    def set_status(self, text):
+        self.status_label.setText(str(text))
+
+    def _info(self, title, text):
+        QMessageBox.information(self, title, text)
+
+    def _warn(self, title, text):
+        QMessageBox.warning(self, title, text)
+
+    def _error(self, title, text):
+        QMessageBox.critical(self, title, text)
+
+    def _ask(self, title, text):
+        return QMessageBox.question(
+            self, title, text,
+            QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes
+
+    def _confirm_host_key_dialog(self, hostname, key_name, fingerprint,
+                                 event, box):
+        box["ok"] = self._ask(
+            "确认 SSH 主机密钥",
+            f"首次连接 {hostname}, 未在 known_hosts 中找到其密钥。\n\n"
+            f"密钥类型: {key_name}\n指纹: {fingerprint}\n\n"
+            "请与云厂商控制台显示的指纹核对一致后再信任。是否信任并保存?")
+        event.set()
+
+    def run_async(self, label, fn, on_done=None, on_error=None):
+        def failed(exc):
+            if on_error is not None:
+                on_error(exc)
+            else:
+                self._error("RVCLink", f"{label}失败:\n{exc}")
+        return self.b.run_async(label, fn, on_done=on_done, on_error=failed)
+
+    # ------------------------------------------------------------------ theme
+    def _set_theme_choice(self, choice):
+        self.apply_theme({"深色": "dark", "浅色": "light",
+                          "系统": "system"}[choice])
+
+    def apply_theme(self, mode):
+        self._theme_mode = mode
+        self._tokens = tokens_for(mode)
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().setStyleSheet(build_qss(self._tokens))
+        self._refresh_nav_status()
+        self._update_latency_panel()
+
+    def show_page(self, key):
+        self.stack.setCurrentWidget(self.pages[key])
+        titles = {
+            "voice": ("变声", "连接云端、选择模型与设备, 开始实时变声"),
+            "params": ("参数", "预设与 RVC / 流式参数, 修改后自动下发云端"),
+            "cloud": ("云端", "SSH 服务器、一键部署与服务管理"),
+        }
+        title, desc = titles[key]
+        self.page_title.setText(title)
+        self.page_desc.setText(desc)
+        self.nav_buttons[key].setChecked(True)
+        self.current_page = key
+        self._refresh_nav_status()
+
+    def _refresh_nav_status(self):
+        if not hasattr(self, "nav_conn"):
+            return
+        active = self.b.tunnel_active()
+        connected = bool(self.b.client and self.b.client.connected)
+        text = "已连接" if connected else ("隧道已建立" if active else "未连接")
+        self.nav_conn.setText(f"云端: {text}")
+        self.conn_pill_text.setText(text)
+        t = getattr(self, "_tokens", tokens_for("dark"))
+        color = t["green"] if connected else t["amber"] if active else t["red"]
+        self.conn_dot.setStyleSheet(f"color: {color};")
+        entry = self._selected_model_entry()
+        self.nav_model.setText(
+            f"模型: {entry['name']}" if entry else "模型: 未选择")
+        mic = self.s["mic_device"]
+        self.nav_device.setText(
+            f"麦克风: {mic[:28]}…" if len(mic) > 28 else f"麦克风: {mic or '—'}")
+
+    def _toggle_token(self):
+        visible = self.token_entry.echoMode() == QLineEdit.EchoMode.Password
+        self.token_entry.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible
+            else QLineEdit.EchoMode.Password)
+        self.token_toggle.setText("隐藏" if visible else "显示")
+
+    # ---------------------------------------------------------------- devices
+    def _device_changed(self, key, text):
+        if text:
+            self.s[key] = text
+            self._refresh_nav_status()
+
+    def refresh_devices(self, silent=False):
+        note = self.b.refresh_devices()
+        for combo, devices, key in (
+                (self.mic_combo, self.b.input_devices, "mic_device"),
+                (self.output_combo, self.b.output_devices, "output_device")):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems([d["label"] for d in devices])
+            if self.s[key]:
+                combo.setCurrentText(self.s[key])
+            combo.blockSignals(False)
+        self.device_note.setText(note)
+        if not silent:
+            self.set_status(note if "失败" in note or "未安装" in note
+                            else "设备已刷新")
+        self._refresh_nav_status()
+
+    def show_device_list(self):
+        self.refresh_devices(silent=True)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("音频设备列表")
+        dialog.resize(640, 420)
+        lay = QVBoxLayout(dialog)
+        text = QPlainTextEdit(); text.setReadOnly(True)
+        if adapter.sd is None:
+            text.setPlainText("未安装 sounddevice, 无法枚举设备。\n"
+                              "请执行: pip install sounddevice\n")
+        else:
+            lines = ["== 输入设备 (麦克风) =="]
+            lines += [f"{d['label']}  默认采样率 {d['default_samplerate']} Hz"
+                      for d in self.b.input_devices]
+            lines += ["", "== 输出设备 =="]
+            lines += [f"{d['label']}  默认采样率 {d['default_samplerate']} Hz"
+                      for d in self.b.output_devices]
+            if not self.b.input_devices and not self.b.output_devices:
+                lines.append("未发现任何音频设备。")
+            text.setPlainText("\n".join(lines))
+        lay.addWidget(text)
+        dialog.exec()
+
+    # ----------------------------------------------------------------- models
+    def refresh_model_list(self):
+        while self.model_list_layout.count():
+            item = self.model_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._model_rows = {}
+        rows = self.b.local_models() + list(self.b.remote_models)
+        if not rows:
+            self.model_list_layout.addWidget(_label(
+                "暂无模型, 点「导入模型」添加 .pth / .index 文件", muted=True))
+            self._refresh_nav_status()
+            return
+        for entry in rows:
+            key = (entry.get("name"), entry.get("source"))
+            self._model_rows[key] = entry
+            selected = key == self._selected_model_key
+            row = QFrame(); row.setObjectName("InnerCard")
+            row.setProperty("selected", "true" if selected else "false")
+            row.setCursor(Qt.PointingHandCursor)
+            rlay = QHBoxLayout(row)
+            rlay.setContentsMargins(16, 10, 16, 10); rlay.setSpacing(12)
+            rlay.addWidget(_label("🎵", size=14))
+            name_box = QVBoxLayout(); name_box.setSpacing(0)
+            name_box.addWidget(_label(str(entry.get("name", "?")), bold=True))
+            name_box.addWidget(_label(
+                f"{entry.get('source', '?')} · "
+                f"{self.b.format_size(int(entry.get('size', 0)))}",
+                muted=True))
+            rlay.addLayout(name_box, 1)
+            state = str(entry.get("state", "?"))
+            in_use = "已加载" in state or "使用中" in state
+            badge = QLabel("● 使用中" if in_use else state)
+            badge.setObjectName("BadgeInUse" if in_use else "Badge")
+            rlay.addWidget(badge)
+            row.mousePressEvent = (
+                lambda _e, k=key: self._select_model(k))
+            row.mouseDoubleClickEvent = (
+                lambda _e, k=key: (self._select_model(k),
+                                   self.use_selected_model()))
+            self.model_list_layout.addWidget(row)
+        self._refresh_nav_status()
+
+    def _select_model(self, key):
+        self._selected_model_key = key
+        self.refresh_model_list()
+
+    def _selected_model_entry(self):
+        if self._selected_model_key is None:
+            return None
+        return self._model_rows.get(self._selected_model_key)
+
+    def import_model(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入模型 (.pth / .index)", "",
+            "RVC 模型 (*.pth *.index);;所有文件 (*)")
+        if not paths:
+            return
+        copied = self.b.import_models(paths)
+        self.refresh_model_list()
+        self.set_status(f"已导入本地模型目录: {', '.join(copied)}")
+
+    def open_models_dir(self):
+        try:
+            self.b.open_models_dir()
+        except OSError as exc:
+            self._error("打开目录失败", str(exc))
+
+    def _set_remote_models(self, models):
+        self.b.remote_models = list(models)
+        self.refresh_model_list()
+
+    def refresh_remote_models(self):
+        def work():
+            return self.b.ensure_client().request_models()
+
+        def done(models):
+            self._set_remote_models(models)
+            self.set_status(f"云端模型 {len(models)} 个")
+
+        self.ensure_tunnel_then(
+            "刷新云端模型",
+            lambda: self.run_cloud_action("刷新云端模型", work, on_done=done))
+
+    def upload_selected_model(self):
+        entry = self._selected_model_entry()
+        if entry is None:
+            self._info("上传到云端", "请先在模型列表中选择一个本地模型")
+            return
+        if entry.get("source") != "本地":
+            self._info("上传到云端", "该模型已在云端, 无需上传")
+            return
+        self._upload_entry(entry)
+
+    def _upload_entry(self, entry, then_use=False):
+        files = [Path(p) for p in entry.get("files", [])]
+        files.sort(key=lambda p: 0 if p.suffix.lower() == ".pth" else 1)
+
+        def work():
+            client = self.b.ensure_client()
+            for path in files:
+                def progress(sent, total, name=path.name):
+                    pct = sent * 100 // max(total, 1)
+                    self.b.status.emit(f"上传 {name}: {pct}%")
+                client.upload_model(path, progress=progress)
+            models = client.request_models()
+            state = client.set_model(entry["name"]) if then_use else None
+            return models, state
+
+        def done(result):
+            models, state = result
+            self._set_remote_models(models)
+            if state is not None:
+                self.set_status(state.get("message", "已切换模型"))
+                self.warn_if_passthrough(state)
+            else:
+                self.set_status(f"模型 {entry['name']} 已上传到云端")
+
+        label = f"上传模型 {entry['name']}"
+        self.ensure_tunnel_then(
+            label, lambda: self.run_cloud_action(label, work, on_done=done))
+
+    def use_selected_model(self):
+        entry = self._selected_model_entry()
+        if entry is None:
+            self._info("使用模型", "请先选择一个模型")
+            return
+        if entry.get("source") == "本地":
+            if self._ask("使用模型",
+                         f"本地模型 {entry['name']} 需要先上传到云端才能使用。"
+                         "是否上传并使用?"):
+                self._upload_entry(entry, then_use=True)
+            return
+
+        def work():
+            client = self.b.ensure_client()
+            state = client.set_model(entry["name"])
+            return state, client.request_models()
+
+        def done(result):
+            state, models = result
+            self._set_remote_models(models)
+            if state.get("ok"):
+                self.set_status(state.get("message", "已切换模型"))
+                self.warn_if_passthrough(state)
+            else:
+                self._error("使用模型失败", state.get("message", "未知错误"))
+
+        label = f"切换模型 {entry['name']}"
+        self.ensure_tunnel_then(
+            label, lambda: self.run_cloud_action(label, work, on_done=done))
+
+    def delete_selected_model(self):
+        entry = self._selected_model_entry()
+        if entry is None:
+            self._info("删除模型", "请先选择一个模型")
+            return
+        if not self._ask("删除模型",
+                         f"确定删除{entry.get('source')}模型 {entry['name']} "
+                         "吗? 此操作不可恢复。"):
+            return
+        if entry.get("source") == "本地":
+            for path in entry.get("files", []):
+                Path(path).unlink(missing_ok=True)
+            self.refresh_model_list()
+            self.set_status(f"已删除本地模型 {entry['name']}")
+            return
+
+        def work():
+            client = self.b.ensure_client()
+            state = client.delete_model(entry["name"])
+            return state, client.request_models()
+
+        def done(result):
+            state, models = result
+            self._set_remote_models(models)
+            self.set_status(state.get("message", "已删除"))
+
+        label = f"删除云端模型 {entry['name']}"
+        self.ensure_tunnel_then(
+            label, lambda: self.run_cloud_action(label, work, on_done=done))
+
+    def warn_if_passthrough(self, meta) -> bool:
+        if not isinstance(meta, dict):
+            return False
+        warning = cloud_mod.passthrough_warning(
+            meta.get("engine_status"), str(meta.get("engine") or ""))
+        if not warning:
+            return False
+        self.set_status("警告: RVC 引擎未加载, 当前是直通假变声")
+        self.append_cloud_log("警告: " + warning.replace("\n", " "))
+        self._warn("RVC 引擎未加载 (直通假变声)", warning)
+        return True
+
+    # ------------------------------------------------------------- connection
+    def require_ssh_info(self):
+        try:
+            kwargs = self.b.cloud_kwargs()
+        except cloud_mod.CloudError as exc:
+            self._error("SSH 信息有误", str(exc))
+            return None
+        # cloud_kwargs may have auto-filled fields from 登录指令.
+        self._sync_cloud_fields()
+        missing = self.b.ssh_missing(kwargs)
+        if not missing:
+            return kwargs
+        if self._ask("还缺少 SSH 信息",
+                     f"建立隧道/连接云端需要先补齐: {missing}。\n\n"
+                     "这些在「云端」页填写 (密码只保存在本次会话内存中)。"
+                     "现在去云端页填写吗?"):
+            self.show_page("cloud")
+        return None
+
+    def _sync_tunnel_ui(self, message=None):
+        active = self.b.tunnel_active()
+        self.voice_tunnel_button.setText("断开隧道" if active else "一键建立隧道")
+        if self.cloud_tunnel_button is not None:
+            self.cloud_tunnel_button.setText("断开隧道" if active else "建立隧道")
+        if message is not None:
+            self.tunnel_label.setText(f"SSH 隧道: {message}")
+        elif active:
+            self.tunnel_label.setText(f"SSH 隧道: {self.b.tunnel.describe()}")
+        else:
+            self.tunnel_label.setText(
+                "SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
+                "开始变声时会自动建立)")
+        self._refresh_nav_status()
+
+    def start_tunnel_async(self, on_ready=None, on_failed=None):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        try:
+            local_port = int(self.s["server_port"] or 8765)
+        except ValueError:
+            local_port = 8765
+        install_dir = self.s["cloud_install_dir"]
+        fetch = not self.s["server_token"].strip()
+        if self.b.tunnel_active():
+            self.b.tunnel.stop(); self.b.tunnel = None
+            self._sync_tunnel_ui()
+        tunnel = cloud_mod.SSHTunnel(
+            local_port=local_port, remote_port=8765, **kwargs)
+
+        def work():
+            message = tunnel.start()
+            token, warning = "", ""
+            if fetch:
+                try:
+                    token = cloud_mod.fetch_token(install_dir, **kwargs)
+                except Exception as exc:
+                    warning = (f"自动读取云端令牌失败: {exc} "
+                               "(可手动填写令牌, 或重新一键部署)")
+            return message, token, warning
+
+        def done(result):
+            message, token, warning = result
+            self.b.tunnel = tunnel
+            self._set_field("server_host", "127.0.0.1")
+            self._set_field("server_port", str(local_port))
+            if token:
+                self._set_field("server_token", token)
+                self.append_cloud_log(
+                    "已自动读取云端令牌并填入变声页 (仅本次会话, 不写入日志)")
+            if warning:
+                self.append_cloud_log(warning)
+                self.set_status(warning)
+            self._sync_tunnel_ui(message)
+            self.append_cloud_log(message)
+            if not warning:
+                self.set_status(message)
+            if on_ready is not None:
+                on_ready()
+
+        def failed(exc):
+            self._sync_tunnel_ui()
+            if on_failed is not None:
+                on_failed(exc)
+            else:
+                self._error("建立隧道失败",
+                            f"SSH 隧道建立失败:\n{exc}\n\n请检查云端页的"
+                            "主机/端口/密码 (或私钥), 确认实例正在运行后"
+                            "点「一键建立隧道」重试。")
+
+        self.run_async("建立 SSH 隧道", work, on_done=done, on_error=failed)
+
+    def fetch_token_then(self, continue_fn):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"]
+
+        def done(token):
+            if token:
+                self._set_field("server_token", token)
+                self.append_cloud_log(
+                    "已自动读取云端令牌并填入变声页 (仅本次会话, 不写入日志)")
+            continue_fn()
+
+        def failed(exc):
+            warning = (f"自动读取云端令牌失败: {exc} "
+                       "(可手动填写令牌, 或重新一键部署)")
+            self.append_cloud_log(warning)
+            self.set_status(warning)
+            continue_fn()
+
+        self.run_async("读取云端令牌",
+                       lambda: cloud_mod.fetch_token(install_dir, **kwargs),
+                       on_done=done, on_error=failed)
+
+    def ensure_tunnel_then(self, label, continue_fn):
+        try:
+            host, _port = self.b.server_address()
+        except adapter.ClientError as exc:
+            self._error(label, str(exc))
+            return
+        if cloud_mod.needs_tunnel(host, self.b.tunnel_active()):
+            self.start_tunnel_async(on_ready=continue_fn)
+        elif (cloud_mod.is_loopback_host(host)
+              and not self.s["server_token"].strip()):
+            self.fetch_token_then(continue_fn)
+        else:
+            continue_fn()
+
+    def run_cloud_action(self, label, work, on_done=None,
+                         on_error_extra=None, _retried=False):
+        def handle_error(exc):
+            try:
+                host, port = self.b.server_address()
+            except adapter.ClientError:
+                host, port = "127.0.0.1", 8765
+            if (not _retried and cloud_mod.is_connection_refused(exc)
+                    and cloud_mod.needs_tunnel(host, self.b.tunnel_active())):
+                message = cloud_mod.friendly_connection_error(
+                    host, port, exc, tunnel_active=False)
+                if self._ask("连接失败",
+                             message + "\n\n是否现在建立隧道并重试?"):
+                    self.ensure_tunnel_then(
+                        label,
+                        lambda: self.run_cloud_action(
+                            label, work, on_done, on_error_extra,
+                            _retried=True))
+                    return
+            if on_error_extra is not None:
+                on_error_extra()
+            if cloud_mod.is_connection_refused(exc):
+                self._error(f"{label}失败",
+                            cloud_mod.friendly_connection_error(
+                                host, port, exc,
+                                tunnel_active=self.b.tunnel_active()))
+            else:
+                self._error(f"{label}失败", f"{label}失败:\n{exc}")
+
+        self.run_async(label, work, on_done=on_done, on_error=handle_error)
+
+    def test_connection(self):
+        def work():
+            host, port = self.b.server_address()
+            tcp_ms = adapter.test_tcp_connection(host, port)
+            probe = self.b.make_client()
+            try:
+                ready = probe.connect(timeout=8.0)
+            finally:
+                probe.disconnect()
+            return tcp_ms, ready
+
+        def done(result):
+            tcp_ms, ready = result
+            self.set_status(
+                f"连接成功: TCP {tcp_ms:.0f} ms, 引擎 {ready.get('engine', '?')}, "
+                f"云端模型 {len(ready.get('models', []))} 个")
+            if self.warn_if_passthrough(ready):
+                return
+            self._info("测试连接",
+                       f"连接成功!\nTCP 建连: {tcp_ms:.0f} ms\n"
+                       f"服务端版本: {ready.get('server_version', '?')}\n"
+                       f"引擎: {ready.get('engine', '?')}\n"
+                       f"云端模型: {len(ready.get('models', []))} 个")
+
+        self.ensure_tunnel_then(
+            "测试连接",
+            lambda: self.run_cloud_action("测试连接", work, on_done=done))
+
+    def _on_disconnected(self, reason):
+        if self.b.streaming:
+            self.set_status(f"连接已断开: {reason}")
+            self._stop_streaming_ui()
+
+    def _on_stats(self, meta):
+        if isinstance(meta, dict) and meta.get("inference_ms") is not None:
+            self.b.last_inference_ms = float(meta["inference_ms"])
+        self._update_latency_panel()
+        if self.b.streaming and not self.b.passthrough_warned:
+            if self.warn_if_passthrough(meta):
+                self.b.passthrough_warned = True
+
+    # ------------------------------------------------------------------ config
+    def save_config_ui(self, path=None):
+        try:
+            saved = self.b.save_config_file(path)
+        except (OSError, ValueError) as exc:
+            self._error("保存配置失败", str(exc))
+            return
+        self.set_status(f"配置已保存到 {saved} (不含令牌/密码)")
+
+    def load_config_ui(self, path=None):
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "载入配置",
+                str(adapter.default_config_path().parent),
+                "JSON 配置 (*.json);;所有文件 (*)")
+            if not path:
+                return
+        cfg = adapter.load_config(Path(path))
+        self.b.config_data = cfg
+        self.b.apply_loaded_config(cfg)
+        self._sync_all_fields()
+        self.refresh_devices(silent=True)
+        self.refresh_model_list()
+        self.set_status(f"配置已载入: {path} (令牌/密码需重新填写)")
+
+    def _sync_all_fields(self):
+        for key in list(self._fields):
+            self._set_field(key, str(self.s.get(key, "")))
+        self.wasapi_check.setChecked(bool(self.s["wasapi_exclusive"]))
+        self.articulation_check.blockSignals(True)
+        self.articulation_check.setChecked(bool(self.s["articulation_enabled"]))
+        self.articulation_check.blockSignals(False)
+        for key, value in self.s["params"].items():
+            if key in self._param_widgets:
+                self._set_param_widget(key, float(value))
+        self.f0_combo.blockSignals(True)
+        self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
+        self.f0_combo.blockSignals(False)
+        self._sync_cloud_fields()
+        self._update_gpu_info()
+
+    def _sync_cloud_fields(self):
+        for key in ("cloud_host", "cloud_port", "cloud_user",
+                    "cloud_key_path", "cloud_install_dir", "ssh_command"):
+            if key in self._fields:
+                self._set_field(key, str(self.s.get(key, "")))
+        self.cloud_preset_hint_label.setText(self.b.cloud_preset_hint)
+        for name, btn in self.preset_seg_buttons.items():
+            btn.setChecked(name == self.s["cloud_preset"])
+        for name, btn in self.gpu_seg_buttons.items():
+            btn.setChecked(name == self.s["gpu_type"])
+
+    # ------------------------------------------------------------ latency/ping
+    def _ping_tick(self):
+        client = self.b.client
+        if client is not None and client.connected and not self._ping_inflight:
+            self._ping_inflight = True
+
+            def work():
+                try:
+                    client.ping()
+                except Exception:
+                    return None
+                finally:
+                    self._ping_inflight = False
+                return None
+
+            worker = adapter.Worker(work, self)
+            worker.succeeded.connect(lambda _r: self._update_latency_panel())
+            worker.failed.connect(lambda _e: self._update_latency_panel())
+            worker.start()
+            self._ping_worker = worker
+
+    def _update_latency_panel(self):
+        if not hasattr(self, "latency_labels"):
+            return
+        audio = self.b.audio
+        rtt = self.b.client.last_rtt_ms if self.b.client else None
+        inference = self.b.last_inference_ms
+        buffer_ms = audio.buffer_ms
+        sample_ms = float(self.s["params"]["sample_length"]) * 1000.0
+        now = time.monotonic()
+        recent = (audio.recent_drops.count(now)
+                  + audio.recent_underruns.count(now))
+        values = {
+            "rtt": f"{rtt:.0f} ms" if rtt is not None else "—",
+            "inference": f"{inference:.1f} ms" if inference is not None else "—",
+            "buffer": f"{buffer_ms:.0f} ms" if audio.active else "—",
+            "drops": (f"{audio.dropped_blocks}/{audio.underruns}"
+                      f"（近1分钟 {audio.recent_drops.count(now)}"
+                      f"/{audio.recent_underruns.count(now)}）"),
+            "e2e": (f"≈{sample_ms + rtt + inference + buffer_ms:.0f} ms"
+                    if rtt is not None and inference is not None else "—"),
+        }
+        t = getattr(self, "_tokens", tokens_for("dark"))
+        colors = {
+            "rtt": t["red"] if (rtt or 0) > 300 else
+                   t["amber"] if (rtt or 0) > 150 else t["text"],
+            "drops": t["red"] if recent > 10 else
+                     t["amber"] if recent > 0 else t["text"],
+            "e2e": t["amber"] if (rtt is not None and inference is not None
+                                  and sample_ms + rtt + inference
+                                  + buffer_ms > 1000) else t["text"],
+        }
+        for key, label in self.latency_labels.items():
+            label.setText(values[key])
+            if key in colors:
+                label.setStyleSheet(f"color: {colors[key]};")
+            else:
+                label.setStyleSheet("")
+
+    # --------------------------------------------------------------- streaming
+    def toggle_streaming(self):
+        if self.b.streaming:
+            self._stop_streaming()
+            return
+        self.ensure_tunnel_then("开始变声", self._start_streaming)
+
+    def _start_streaming(self):
+        self.start_button.setEnabled(False)
+
+        def work():
+            client = self.b.ensure_client()
+            models = client.request_models()
+            return client.ready_info, models
+
+        def done(result):
+            ready, models = result
+            self._set_remote_models(models)
+            self.b.streaming = True
+            self.b.passthrough_warned = self.warn_if_passthrough(ready)
+            self.start_button.setEnabled(True)
+            self.start_button.setText("■  停止变声")
+            self.refresh_devices(silent=True)
+            audio = self.b.audio
+            audio.mic = self.b.selected_device(
+                self.b.input_devices, self.s["mic_device"])
+            audio.out = self.b.selected_device(
+                self.b.output_devices, self.s["output_device"])
+            audio.wasapi_exclusive = bool(self.s["wasapi_exclusive"])
+            audio.sample_length = float(self.s["params"]["sample_length"])
+            audio.volume = float(self.s["params"]["local_output_volume"])
+            missing = audio.start()
+            if missing:
+                self.set_status(
+                    f"已连接云端 (引擎 {ready.get('engine', '?')}), "
+                    f"但音频未启动: {missing}")
+                self._warn("已连接, 音频未启动",
+                           "与云端的连接和参数下发已成功, 但本地音频无法启动:"
+                           f"\n\n{missing}\n\n连接保持中, 可继续测试延迟/模型; "
+                           "修复后停止并重新开始变声。")
+            else:
+                self.set_status("变声中… 麦克风音频正在经云端处理后播放")
+            self._refresh_nav_status()
+            self._update_latency_panel()
+
+        def failed():
+            self.start_button.setEnabled(True)
+
+        self.run_cloud_action("开始变声 (连接云端)", work, on_done=done,
+                              on_error_extra=failed)
+
+    def _stop_streaming_ui(self):
+        self.b.streaming = False
+        self.b.audio.stop()
+        self.start_button.setEnabled(True)
+        self.start_button.setText("▶  开始变声")
+        self._refresh_nav_status()
+
+    def _stop_streaming(self):
+        self._stop_streaming_ui()
+        if self.b.client is not None:
+            client, self.b.client = self.b.client, None
+            threading.Thread(target=client.disconnect, daemon=True).start()
+        self.set_status("已停止变声并断开连接")
+
+    # ------------------------------------------------------------------ params
+    def apply_preset_ui(self, name):
+        rtt = self.b.client.last_rtt_ms if self.b.client else None
+        params = adapter.apply_preset(
+            self.b.current_params(), name, rtt_ms=rtt)
+        for key, value in params.items():
+            if key in self._param_widgets:
+                self.s["params"][key] = float(value)
+                self._set_param_widget(key, float(value))
+        for preset_name, btn in self.preset_buttons.items():
+            btn.setChecked(preset_name == name)
+        chosen = adapter.preset_for_latency(rtt) if name == "自动调优" else name
+        self.set_status(f"已应用预设「{chosen}」" +
+                        (f" (往返 {rtt:.0f} ms)"
+                         if name == "自动调优" and rtt else ""))
+        self._on_param_changed()
+
+    def _on_param_changed(self):
+        self.b.audio.volume = float(
+            self.s["params"].get("local_output_volume", 1.0))
+        self._debounce.start(400)
+
+    def _flush_param_change(self):
+        try:
+            self.b.save_config_file()
+        except (OSError, ValueError):
+            pass
+        client = self.b.client
+        if client is not None and client.connected:
+            config = self.b.current_server_config()
+
+            def work():
+                client.send_config(config)
+                return None
+
+            worker = adapter.Worker(work, self)
+            worker.succeeded.connect(
+                lambda _r: self.set_status("参数已下发云端"))
+            worker.failed.connect(
+                lambda exc: self.set_status(f"参数下发失败: {exc}"))
+            worker.start()
+            self._config_worker = worker
+
+    # ------------------------------------------------------------- articulation
+    def record_articulation_pad(self):
+        if self.b.streaming or self.b.audio.active:
+            self._warn("录制干声", "变声进行中不能录制干声, 请先停止变声。")
+            return
+        if self._articulation_recording:
+            return
+        if adapter.sd is None:
+            self._error("录制干声", "未安装 sounddevice, 无法录制本地麦克风。")
+            return
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"].strip()
+        self.refresh_devices(silent=True)
+        mic = self.b.selected_device(self.b.input_devices, self.s["mic_device"])
+        if mic is None:
+            self._error("录制干声",
+                        "未发现麦克风输入设备, 请检查后点「刷新设备」。")
+            return
+        try:
+            default_index = adapter.sd.default.device[0]
+        except Exception:
+            default_index = None
+        candidates = legacy.record_stream_candidates(
+            mic, self.b.input_devices,
+            float(self.s["params"]["sample_length"]),
+            default_index=default_index)
+        rate = candidates[0]["samplerate"]
+        total_frames = int(rate * legacy.ARTICULATION_RECORD_SECONDS)
+        used, chunks, recorded = {}, [], [0]
+        cancel, done_evt, error_box = (threading.Event(), threading.Event(), {})
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("录制干声")
+        dlay = QVBoxLayout(dialog)
+        dlay.addWidget(_label("请对着麦克风连续说话 (清唱或朗读均可)", bold=True))
+        dlay.addWidget(_label(f"设备:  {mic['label']}", muted=True))
+        progress_text = _label("已录制 0.0 秒   剩余 5 秒")
+        dlay.addWidget(progress_text)
+        bar = QProgressBar(); bar.setRange(0, 100); bar.setValue(0)
+        bar.setMinimumWidth(420)
+        dlay.addWidget(bar)
+        cancel_btn = _btn("取消", lambda: cancel.set())
+        dlay.addWidget(cancel_btn)
+
+        def _callback(data, frames, _time, _status):
+            if cancel.is_set():
+                return
+            chunks.append(bytes(data))
+            recorded[0] += frames
+            if recorded[0] >= used.get("total_frames", total_frames):
+                done_evt.set()
+
+        def _record_thread():
+            stream = None
+            try:
+                stream, cand, errors = legacy.open_record_stream(
+                    adapter.sd, candidates, _callback,
+                    wasapi_exclusive=bool(self.s["wasapi_exclusive"]))
+                used.update(cand)
+                used["total_frames"] = int(
+                    cand["samplerate"] * legacy.ARTICULATION_RECORD_SECONDS)
+                used["errors"] = errors
+                deadline = (time.monotonic()
+                            + legacy.ARTICULATION_RECORD_SECONDS + 2)
+                while (not done_evt.is_set() and not cancel.is_set()
+                       and time.monotonic() < deadline):
+                    done_evt.wait(timeout=0.1)
+            except Exception as exc:
+                error_box["error"] = exc
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop(); stream.close()
+                    except Exception:
+                        pass
+                # Marshal back to the UI thread via a queued signal.
+                self.b.status.emit("__articulation_done__")
+
+        def _finish():
+            self._articulation_recording = False
+            self.articulation_record_button.setEnabled(True)
+            dialog.close()
+            if cancel.is_set():
+                self.articulation_status.setText("录制已取消")
+                self.set_status("干声录制已取消")
+                return
+            if "error" in error_box:
+                self.articulation_status.setText("录制失败")
+                self._error("录制干声失败",
+                            f"麦克风录制失败: {error_box['error']}")
+                return
+            cur_rate = used.get("samplerate", rate)
+            cur_total = used.get("total_frames", total_frames)
+            if used:
+                note = (f"干声录制设备: {used['note']} {used['label']} "
+                        f"{cur_rate}Hz")
+                if used.get("errors"):
+                    note += f" (回退, 前序失败: {used['errors'][0]})"
+                self.set_status(note)
+            pcm = b"".join(chunks)[:cur_total * 2]
+            peak_db = legacy.pcm16_peak_dbfs(pcm)
+            if peak_db < legacy.ARTICULATION_QUIET_PEAK_DBFS:
+                if not self._ask(
+                        "干声太安静",
+                        f"录到的声音很小 (峰值 {peak_db:.0f} dBFS), "
+                        "咬字效果会很差。建议靠近麦克风大声连续说话重录。\n\n"
+                        "仍要上传这段干声吗?"):
+                    self.articulation_status.setText(
+                        "干声太安静, 未上传 (请重录)")
+                    return
+            local_path = (adapter.default_config_path().parent
+                          / "articulation_pad.wav")
+            try:
+                legacy.write_wav_pcm16(local_path, pcm, cur_rate)
+            except OSError as exc:
+                self._error("录制干声失败", f"保存干声失败: {exc}")
+                return
+            self.articulation_status.setText("录制完成, 正在上传云端…")
+
+            def _uploaded(remote):
+                self.articulation_status.setText("干声已上传云端 ✓")
+                self._info("录制干声",
+                           f"干声已上传到云端:\n{remote}\n\n"
+                           "勾选「启用咬字算法」后开始变声即可生效。")
+
+            def _upload_failed(_exc):
+                self.articulation_status.setText("干声上传失败 (本地已保存)")
+
+            self.run_async(
+                "上传咬字干声",
+                lambda: cloud_mod.upload_articulation_pad(
+                    local_path, install_dir, **kwargs),
+                on_done=_uploaded, on_error=_upload_failed)
+
+        def _on_status(text):
+            if text == "__articulation_done__":
+                try:
+                    self.b.status.disconnect(_on_status)
+                except Exception:
+                    pass
+                _finish()
+
+        self.b.status.connect(_on_status)
+        tick = QTimer(dialog)
+
+        def _tick():
+            cur_rate = used.get("samplerate", rate)
+            cur_total = used.get("total_frames", total_frames)
+            elapsed = min(recorded[0] / cur_rate,
+                          legacy.ARTICULATION_RECORD_SECONDS)
+            progress_text.setText(
+                f"已录制 {elapsed:.1f} 秒   剩余 "
+                f"{max(0, int(round(legacy.ARTICULATION_RECORD_SECONDS - elapsed)))} 秒")
+            bar.setValue(int(min(recorded[0], cur_total)
+                             / max(cur_total, 1) * 100))
+
+        tick.timeout.connect(_tick)
+        tick.start(100)
+        dialog.rejected.connect(lambda: cancel.set())
+        self._articulation_recording = True
+        self.articulation_record_button.setEnabled(False)
+        self.articulation_status.setText("录制中… 请连续说话约 5 秒")
+        threading.Thread(target=_record_thread, daemon=True,
+                         name="articulation-record").start()
+        dialog.exec()
+
+    # -------------------------------------------------------------------- cloud
+    def _update_gpu_info(self):
+        self.gpu_info_label.setText(self.b.gpu_package_info())
+
+    def _gpu_type_selected(self, gpu_type):
+        self.s["gpu_type"] = gpu_type
+        self.b.on_gpu_type_changed()
+        self._update_gpu_info()
+
+    def apply_cloud_preset_ui(self, preset):
+        if self._deploy_running:
+            for name, btn in self.preset_seg_buttons.items():
+                btn.setChecked(name == self.b.last_cloud_preset)
+            self.set_status("正在一键部署, 部署期间不能切换预设")
+            return
+        merged = self.b.apply_cloud_preset(preset)
+        self._sync_cloud_fields()
+        self._update_gpu_info()
+        self.append_cloud_log(
+            f"已切换云端预设: {merged['preset']} "
+            "(已填 SSH 信息保留, 仅更新提示/默认目录)")
+        self.set_status(f"云端预设: {merged['preset']} (已填 SSH 信息保留)")
+
+    def append_cloud_log(self, text):
+        if text == "__articulation_done__":
+            return
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self.cloud_log.appendPlainText(line)
+        if self._deploy_running:
+            self._deploy_step = str(text)
+            self.deploy_status_label.setText(f"正在一键部署… {text}")
+            self.deploy_log.appendPlainText(line)
+            self._refresh_deploy_corner()
+
+    def _deploy_elapsed(self):
+        if not self._deploy_started_at:
+            return ""
+        secs = max(0, int(time.monotonic() - self._deploy_started_at))
+        return f"已用 {secs // 60:02d}:{secs % 60:02d}"
+
+    def _refresh_deploy_corner(self):
+        if self._deploy_running:
+            step = self._deploy_step or "准备中"
+            self.set_status(
+                f"正在一键部署… {self._deploy_elapsed()} | {step}"[:160])
+
+    def _deploy_tick(self):
+        if not self._deploy_running:
+            self._deploy_timer.stop()
+            return
+        self.deploy_elapsed_label.setText(self._deploy_elapsed())
+        self._refresh_deploy_corner()
+
+    def _set_deploy_controls(self, enabled):
+        for btn in self.preset_seg_buttons.values():
+            btn.setEnabled(enabled)
+        if self.cloud_deploy_button is not None:
+            self.cloud_deploy_button.setEnabled(enabled)
+
+    def _deploy_start_ui(self):
+        self._deploy_running = True
+        self._deploy_started_at = time.monotonic()
+        self._deploy_step = "连接 SSH 并准备部署"
+        self.deploy_status_label.setText("正在一键部署… 连接 SSH 并准备部署")
+        self.deploy_elapsed_label.setText(self._deploy_elapsed())
+        self.deploy_log.clear()
+        self.deploy_log.appendPlainText(
+            f"{time.strftime('%H:%M:%S')} 开始一键部署")
+        self.deploy_bar.setRange(0, 0)  # indeterminate while deploying
+        self._set_deploy_controls(False)
+        self._refresh_deploy_corner()
+        self._deploy_timer.start(500)
+
+    def _deploy_step_ui(self, text):
+        self._deploy_step = text
+        self.deploy_status_label.setText(f"正在一键部署… {text}")
+        self.append_cloud_log(text)
+
+    def _deploy_finish_ui(self, ok, text):
+        elapsed = self._deploy_elapsed()
+        self._deploy_running = False
+        self._deploy_step = text
+        self._deploy_timer.stop()
+        self.deploy_bar.setRange(0, 100)
+        self.deploy_bar.setValue(100 if ok else 0)
+        mark = "✅ 部署成功" if ok else "❌ 部署失败"
+        self.deploy_status_label.setText(f"{mark}: {text}")
+        self.deploy_elapsed_label.setText(
+            f"{elapsed} (总耗时)" if elapsed else "")
+        self.deploy_log.appendPlainText(
+            f"{time.strftime('%H:%M:%S')} {mark}: {text}")
+        self._set_deploy_controls(True)
+        self.set_status(f"{mark}: {text}"[:160])
+
+    def _browse_key(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择 SSH 私钥文件")
+        if path:
+            self._set_field("cloud_key_path", path)
+
+    def recognize_ssh_command(self):
+        try:
+            parsed = adapter.parse_ssh_command(self.s["ssh_command"])
+        except ValueError as exc:
+            self._error("识别登录指令失败", str(exc))
+            return
+        self.b.apply_parsed_ssh(parsed)
+        self._sync_cloud_fields()
+        self.set_status(f"已识别: {self.s['cloud_user']}@{parsed['host']}"
+                        f":{self.s['cloud_port']}")
+        self.append_cloud_log(f"识别登录指令: {parsed}")
+
+    def cloud_test(self):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        self.run_async(
+            "SSH 测试连接", lambda: cloud_mod.test_ssh(**kwargs),
+            on_done=lambda msg: (self.append_cloud_log(msg),
+                                 self.set_status(msg)))
+
+    def cloud_detect_gpu(self):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+
+        def done(result):
+            name = result.get("gpu_name") or "(未检测到)"
+            recommended = result.get("recommended_gpu_type", "")
+            if recommended:
+                self._gpu_type_selected(recommended)
+                for n, btn in self.gpu_seg_buttons.items():
+                    btn.setChecked(n == recommended)
+            self.append_cloud_log(
+                f"显卡检测: {name}, 推荐包类型: {recommended} "
+                "(已自动选中, 可手动改选)")
+            self.set_status(f"显卡: {name} -> {recommended}")
+
+        self.run_async("检测显卡",
+                       lambda: cloud_mod.detect_gpu_remote(**kwargs),
+                       on_done=done)
+
+    def cloud_probe_dir(self):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+
+        def done(result):
+            self._set_field("cloud_install_dir", result["install_dir"])
+            self.append_cloud_log(result["message"] + " (可手动修改)")
+            self.set_status(result["message"])
+
+        def failed(exc):
+            self.append_cloud_log(f"探测目录失败: {exc}")
+            self._warn("探测目录失败",
+                       f"{exc}\n\n请手动填写「远程工作目录」后继续。")
+
+        self.run_async("测试连接并探测目录",
+                       lambda: cloud_mod.probe_remote_work_dir(**kwargs),
+                       on_done=done, on_error=failed)
+
+    def cloud_deploy(self):
+        if self._deploy_running:
+            self.set_status("正在一键部署, 请等待部署完成")
+            return
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"].strip()
+        if not install_dir:
+            self._warn("缺少远程工作目录",
+                       "请先填写「远程工作目录」: 选 AutoDL/优云智算预设会"
+                       "自动预填, 自定义配置可点「测试连接并探测目录」自动"
+                       "探测, 也可手动填写。")
+            return
+        gpu_type = adapter.normalize_gpu_type(self.s["gpu_type"])
+        package_url = cloud_mod.migrate_package_url(
+            self.s["cloud_package_url"], gpu_type)
+        env_pack_url = self.s["cloud_env_pack_url"].strip()
+        try:
+            cloud_mod.env_pack_from_url(env_pack_url)
+        except cloud_mod.CloudError as exc:
+            self._warn("环境包链接配置有误", str(exc))
+            return
+
+        def work():
+            return cloud_mod.deploy_and_start(
+                install_dir=install_dir, gpu_type=gpu_type,
+                package_url=package_url, env_pack_url=env_pack_url,
+                log=lambda text: self.b.log.emit(text), **kwargs)
+
+        def done(result):
+            self._set_field("server_token", result["token"])
+            self._set_field("server_host", "127.0.0.1")
+            self._set_field("server_port", str(result.get("port") or "8765"))
+            self.append_cloud_log(f"部署完成, 状态: {result['status']}")
+            if result.get("gpu_name"):
+                self.append_cloud_log(
+                    f"显卡: {result['gpu_name']} (部署包类型: "
+                    f"{result.get('gpu_type')}, {result.get('package_file')})")
+            if result.get("rvc_root"):
+                self.append_cloud_log(f"RVC 根目录: {result['rvc_root']}")
+            if result.get("deps_status"):
+                self.append_cloud_log(f"依赖状态: {result['deps_status']}")
+            self._deploy_step_ui(
+                "云端服务已启动, 令牌与端口已填入变声页, "
+                "正在自动建立 SSH 隧道…")
+            if self.b.client is not None:
+                self.b.client.disconnect()
+                self.b.client = None
+            deps_ok = result.get("deps_ok", True)
+            deps_warning = (
+                "" if deps_ok else
+                "\n\n警告: RVC 依赖未就绪, 引擎将直通假变声。\n"
+                f"{result.get('deps_status', '')}\n"
+                "请点云端页「环境修复」或重新一键部署, 修好前不要开始变声。")
+            if not deps_ok:
+                self._deploy_step_ui(
+                    "警告: 部署完成但 RVC 依赖未就绪, 当前只能直通假变声, "
+                    "正在自动建立 SSH 隧道…")
+
+            def tunnel_ready():
+                self._deploy_finish_ui(
+                    True, "云端服务已部署并启动, SSH 隧道已自动建立"
+                    + ("" if deps_ok else " (警告: RVC 依赖未就绪)"))
+                if deps_ok:
+                    self._info("部署完成",
+                               "云端服务已部署并启动, SSH 隧道已自动建立, "
+                               "令牌与端口已填入变声页。\n回变声页上传模型 / "
+                               "测试连接 / 开始变声即可。")
+                else:
+                    self._warn("部署完成, 但 RVC 依赖未就绪",
+                               "云端服务已启动, SSH 隧道已自动建立, "
+                               "令牌与端口已填入变声页。" + deps_warning)
+
+            def tunnel_failed(exc):
+                self._deploy_finish_ui(
+                    True, f"云端已部署并启动, 但 SSH 隧道建立失败: {exc}")
+                self._warn("部署成功, 隧道建立失败",
+                           "云端服务已部署并启动, 令牌与端口已填入变声页, "
+                           f"但 SSH 隧道建立失败:\n{exc}\n\n请检查云端页 SSH "
+                           "信息后, 点变声页「一键建立隧道」或云端页"
+                           "「建立隧道」重试。" + deps_warning)
+
+            if (not self.s["cloud_host"].strip()
+                    and not self.s["ssh_command"].strip()):
+                tunnel_failed(cloud_mod.CloudError(
+                    "SSH 地址为空, 无法自动建立隧道"))
+            else:
+                self.start_tunnel_async(on_ready=tunnel_ready,
+                                        on_failed=tunnel_failed)
+
+        def failed(exc):
+            self._deploy_finish_ui(False, str(exc))
+            self._error("一键部署失败",
+                        f"部署失败:\n{exc}\n\n云端页「一键部署进度」面板保留了"
+                        "完整日志, 可据此排查后重试。")
+
+        self._deploy_start_ui()
+        self.run_async("一键部署并启动云端", work, on_done=done,
+                       on_error=failed)
+
+    def cloud_service(self, action):
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"]
+        labels = {"start": "启动服务", "stop": "停止服务",
+                  "restart": "重启服务", "status": "刷新状态"}
+        self.run_async(
+            labels[action],
+            lambda: cloud_mod.service_action(
+                action, install_dir=install_dir, **kwargs),
+            on_done=lambda msg: (self.append_cloud_log(msg),
+                                 self.set_status(msg)))
+
+    def cloud_repair(self):
+        if not self._ask("环境修复",
+                         "将删除云端 venv 并重新安装依赖, 然后重启服务。继续?"):
+            return
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"]
+
+        def done(msg):
+            self.append_cloud_log(msg)
+            if "依赖验证失败" in msg or "未完全成功" in msg:
+                self.set_status("警告: 环境修复后依赖仍未就绪, "
+                                "引擎仍是直通假变声")
+                self._warn("环境修复未完全成功", msg)
+            else:
+                self.set_status("环境修复完成")
+                self._info("环境修复完成", msg)
+
+        self.run_async(
+            "环境修复",
+            lambda: cloud_mod.repair_environment(
+                install_dir=install_dir,
+                env_pack_url=self.s["cloud_env_pack_url"].strip(),
+                log=lambda text: self.b.log.emit(text), **kwargs),
+            on_done=done)
+
+    def cloud_download_log(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存云端日志", "rvclink-server.log", "日志 (*.log)")
+        if not path:
+            return
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.s["cloud_install_dir"]
+        self.run_async(
+            "下载日志",
+            lambda: cloud_mod.download_log(
+                path, install_dir=install_dir, **kwargs),
+            on_done=lambda saved: self.set_status(f"日志已保存到 {saved}"))
+
+    def cloud_toggle_tunnel(self):
+        if self.b.tunnel_active():
+            self.b.tunnel.stop(); self.b.tunnel = None
+            self._sync_tunnel_ui()
+            self.set_status("隧道已断开")
+            return
+        self.start_tunnel_async()
+
+    def cloud_delete(self):
+        install_dir = self.s["cloud_install_dir"]
+        if not self._ask("删除部署",
+                         f"将停止云端服务并删除整个安装目录:\n{install_dir}\n\n"
+                         "其中的云端模型也会一并删除且不可恢复。确定继续?"):
+            return
+        kwargs = self.require_ssh_info()
+        if kwargs is None:
+            return
+        self.run_async(
+            "删除部署",
+            lambda: cloud_mod.delete_deployment(
+                install_dir=install_dir, **kwargs),
+            on_done=lambda msg: (self.append_cloud_log(msg),
+                                 self.set_status(msg)))
+
+    def cloud_balance(self):
+        token = self.s["autodl_token"]
+        endpoint = self.s["autodl_endpoint"].strip()
+        self.run_async(
+            "查询 AutoDL 余额",
+            lambda: cloud_mod.autodl_balance(token, endpoint),
+            on_done=lambda msg: self.autodl_result_label.setText(msg))
+
+    # -------------------------------------------------------------------- misc
+    def closeEvent(self, event):
+        try:
+            self.b.save_config_file()
+        except (OSError, ValueError):
+            pass
+        self.b.shutdown()
+        super().closeEvent(event)
