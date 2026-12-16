@@ -85,20 +85,20 @@ def register_extension(name: str, settings: dict) -> None:
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
-BG = "#0f0f1a"
-PANEL = "#1e1e2f"
-PANEL_ALT = "#26263a"
+BG = "#080812"
+PANEL = "#23233c"
+PANEL_ALT = "#303052"
 FG = "#f5f5fa"
 MUTED = "#9a9ab0"
 PINK = "#ff5c9e"
 PINK_DARK = "#d63d7e"
 PINK_HOVER = "#ff7ab0"
-BORDER = "#33334d"
+BORDER = "#4a4a72"
 AMBER = "#ffb84d"
 RED = "#ff5c5c"
 GREEN = "#4ade80"
-FONT = ("Microsoft YaHei UI", 10)
-FONT_BOLD = ("Microsoft YaHei UI", 10, "bold")
+FONT = ("Microsoft YaHei UI", 11)
+FONT_BOLD = ("Microsoft YaHei UI", 11, "bold")
 SAMPLE_RATE = 48000  # device-rate fallback only; wire rates below
 # Mic audio crosses the SSH tunnel at 16 kHz (HuBERT input rate) and
 # converted audio returns at 24 kHz: 32+48 KB/s instead of 96+96,
@@ -973,26 +973,26 @@ class RVCLinkApp(tk.Tk):
         style.configure("Muted.TLabel", background=BG, foreground=MUTED)
         style.configure("PanelMuted.TLabel", background=PANEL, foreground=MUTED)
         style.configure("Title.TLabel", background=BG, foreground=PINK,
-                        font=("Microsoft YaHei UI", 18, "bold"))
+                        font=("Microsoft YaHei UI", 24, "bold"))
         style.configure("Section.TLabel", background=PANEL, foreground=PINK,
-                        font=("Microsoft YaHei UI", 11, "bold"))
+                        font=("Microsoft YaHei UI", 15, "bold"))
         style.configure("TButton", background=PANEL_ALT, foreground=FG,
-                        bordercolor=BORDER, padding=(10, 5))
+                        bordercolor=BORDER, padding=(8, 10), font=("Microsoft YaHei UI", 11))
         style.map("TButton", background=[("active", "#343450"), ("disabled", PANEL)],
                   foreground=[("disabled", "#66667a")])
         style.configure("Accent.TButton", background=PINK, foreground="#ffffff",
-                        font=("Microsoft YaHei UI", 11, "bold"), padding=(14, 8))
+                        font=("Microsoft YaHei UI", 13, "bold"), padding=(20, 14))
         style.map("Accent.TButton", background=[("active", PINK_HOVER), ("pressed", PINK_DARK), ("disabled", "#5a3a4a")],
                   foreground=[("disabled", "#9a8a94")])
         style.configure("Nav.TButton", background=BG, foreground=MUTED, borderwidth=0,
-                        padding=(12, 12), font=("Microsoft YaHei UI", 12))
+                        padding=(18, 18), font=("Microsoft YaHei UI", 14))
         style.configure("NavActive.TButton", background=PINK, foreground="#ffffff",
-                        padding=(12, 12), font=("Microsoft YaHei UI", 12, "bold"))
+                        padding=(18, 18), font=("Microsoft YaHei UI", 14, "bold"))
         style.configure("TEntry", fieldbackground=PANEL_ALT, foreground=FG,
-                        insertcolor=PINK, bordercolor=BORDER, padding=(8, 5))
+                        insertcolor=PINK, bordercolor=BORDER, padding=(12, 10), font=("Microsoft YaHei UI", 11))
         style.map("TEntry", bordercolor=[("focus", PINK)], lightcolor=[("focus", PINK)])
         style.configure("TCombobox", fieldbackground=PANEL_ALT, foreground=FG,
-                        arrowcolor=PINK, bordercolor=BORDER, padding=(8, 5))
+                        arrowcolor=PINK, bordercolor=BORDER, padding=(12, 10), font=("Microsoft YaHei UI", 11))
         style.map("TCombobox", bordercolor=[("focus", PINK)],
                   fieldbackground=[("readonly", PANEL_ALT)])
         style.configure("TCheckbutton", background=PANEL, foreground=FG, font=FONT)
@@ -1005,7 +1005,7 @@ class RVCLinkApp(tk.Tk):
         style.map("TNotebook.Tab", background=[("selected", PINK)],
                   foreground=[("selected", "#ffffff")])
         style.configure("Treeview", background=PANEL_ALT, foreground=FG,
-                        fieldbackground=PANEL_ALT, rowheight=24)
+                        fieldbackground=PANEL_ALT, rowheight=32)
         style.configure("Treeview.Heading", background=PANEL, foreground=PINK)
         style.map("Treeview", background=[("selected", PINK_DARK)])
         style.configure("Horizontal.TScale", background=PANEL, troughcolor=PANEL_ALT)
@@ -1018,20 +1018,21 @@ class RVCLinkApp(tk.Tk):
         # (the old pack order let a long status line compress pages).
         self.grid_rowconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=0, minsize=30)
-        self.grid_columnconfigure(0, weight=0, minsize=168)
+        self.grid_columnconfigure(0, weight=0, minsize=220)
         self.grid_columnconfigure(1, weight=1)
-        nav = tk.Frame(self, bg="#141422", width=168)
+        nav = tk.Frame(self, bg="#121226", width=220)
         nav.grid(row=0, column=0, sticky="nsew")
         nav.pack_propagate(False)
         ttk.Label(nav, text="RVC Cloud", style="Title.TLabel",
-                  background="#141422").pack(pady=(22, 2), padx=14, anchor="w")
+                  background="#121226").pack(pady=(28, 2), padx=20, anchor="w")
         ttk.Label(nav, text="云端实时变声", style="PanelMuted.TLabel",
-                  background="#141422").pack(pady=(0, 22), padx=14, anchor="w")
+                  background="#121226", font=("Microsoft YaHei UI", 12)).pack(pady=(0, 10), padx=20, anchor="w")
+        tk.Frame(nav, bg=PINK, height=4).pack(fill="x", padx=20, pady=(0, 20))
         self.nav_buttons = {}
         for key, label in (("voice", "🎙  变声"), ("params", "🎚  参数"), ("cloud", "☁  云端")):
             btn = ttk.Button(nav, text=label, style="Nav.TButton",
                              command=lambda k=key: self.show_page(k))
-            btn.pack(fill="x", padx=12, pady=4)
+            btn.pack(fill="x", padx=16, pady=6)
             self.nav_buttons[key] = btn
         ttk.Label(nav, text="令牌/密码仅存会话内存",
                   style="PanelMuted.TLabel", background="#141422",
@@ -1053,7 +1054,7 @@ class RVCLinkApp(tk.Tk):
             win = canvas.create_window((0, 0), window=inner, anchor="nw")
             inner.bind("<Configure>", lambda _e, c=canvas: c.configure(
                 scrollregion=c.bbox("all")))
-            canvas.bind("<Configure>", lambda e, c=canvas, w=win: c.itemconfigure(w, width=e.width))
+            canvas.bind("<Configure>", lambda e, c=canvas, w=win, i=inner: self._on_canvas_configure(c, w, i, e.width))
             canvas.bind("<Enter>", lambda _e, c=canvas: c.bind_all(
                 "<MouseWheel>", lambda ev, cc=c: cc.yview_scroll(
                     int(-ev.delta / 120) if ev.delta else 0, "units")))
@@ -1075,6 +1076,25 @@ class RVCLinkApp(tk.Tk):
         self._status_label.pack(side="left", fill="x", expand=True, padx=12)
         self.show_page("voice")
 
+    def _on_canvas_configure(self, canvas, win, inner, width) -> None:
+        # Inner frame must always match canvas width (Windows DPI /
+        # maximised window left a fixed ~900px column otherwise),
+        # and wrapped labels follow the real width.
+        try:
+            canvas.itemconfigure(win, width=max(width, 1))
+            wrap = max(width - 80, 200)
+            stack = list(inner.winfo_children())
+            while stack:
+                w = stack.pop()
+                stack.extend(w.winfo_children())
+                try:
+                    if int(w.cget("wraplength") or 0) > 0:
+                        w.configure(wraplength=wrap)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def show_page(self, key: str) -> None:
         self.pages[key].tkraise()
         try:
@@ -1090,9 +1110,11 @@ class RVCLinkApp(tk.Tk):
     def _section(self, parent, title: str) -> tk.Frame:
         frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER,
                          highlightthickness=1)
-        frame.pack(fill="x", padx=16, pady=8)
-        ttk.Label(frame, text=title, style="Section.TLabel").pack(
-            anchor="w", padx=10, pady=(8, 4))
+        frame.pack(fill="x", expand=True, padx=22, pady=12)
+        head = tk.Frame(frame, bg=PANEL)
+        head.pack(fill="x", padx=14, pady=(14, 8))
+        tk.Frame(head, bg=PINK, width=5).pack(side="left", fill="y", padx=(0, 10))
+        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left", anchor="w")
         return frame
 
     def _field(self, parent, label: str, var, width: int = 22,
@@ -1299,7 +1321,7 @@ class RVCLinkApp(tk.Tk):
                       background=PANEL_ALT).pack(pady=(6, 0))
             value = ttk.Label(cell, textvariable=self.latency_vars[key],
                               style="Panel.TLabel", background=PANEL_ALT,
-                              font=("Microsoft YaHei UI", 13, "bold"))
+                              font=("Microsoft YaHei UI", 20, "bold"))
             value.pack(pady=(0, 6))
             self._latency_value_labels[key] = value
 
@@ -2901,7 +2923,7 @@ class RVCLinkApp(tk.Tk):
             if text == "一键部署并启动云端":
                 self.cloud_deploy_button = btn
         for col in range(5):
-            grid.columnconfigure(col, weight=1)
+            grid.columnconfigure(col, weight=1, minsize=150)
 
         autodl = self._section(page, "AutoDL")
         self._field(autodl, "AutoDL Token", self.autodl_token, show="*")
