@@ -772,6 +772,94 @@ def fetch_token(install_dir: str,
         client.close()
 
 
+# ---------------------------------------------------------------------------
+# 咬字干声 (articulation pad) upload
+# ---------------------------------------------------------------------------
+# The pad is recorded on the LOCAL mic (cloud mic latency would eat
+# into the ~5 s) and uploaded over SSH to
+# <RVC root>/rvc_articulation/articulation_pad.wav, where the server
+# adapter reads it when CONFIG articulation_enabled is on.  The RVC
+# root comes from the deployment record (.rvc_package.json rvc_root);
+# older deployments without that record fall back to scanning
+# <install_dir>/rvc-package with find_rvc_root.
+ARTICULATION_PAD_REMOTE_NAME = "articulation_pad.wav"
+
+
+def articulation_remote_path(rvc_root: str) -> str:
+    """Remote pad path for a resolved RVC root (pure, unit-tested)."""
+    root = str(rvc_root or "").strip().rstrip("/")
+    if not root.startswith("/") or ".." in root.split("/"):
+        raise CloudError(f"RVC 根目录不合法: {rvc_root!r}")
+    return f"{root}/rvc_articulation/{ARTICULATION_PAD_REMOTE_NAME}"
+
+
+def parse_rvc_root_from_package_json(text: str) -> Optional[str]:
+    """Extract rvc_root from .rvc_package.json content (pure)."""
+    try:
+        data = json.loads(text or "")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    root = str(data.get("rvc_root") or "").strip().rstrip("/")
+    if root.startswith("/") and ".." not in root.split("/"):
+        return root
+    return None
+
+
+def _resolve_rvc_root_on_client(client, install_dir: str) -> str:
+    sftp = client.open_sftp()
+    try:
+        try:
+            with sftp.open(f"{install_dir}/.rvc_package.json", "r") as fh:
+                root = parse_rvc_root_from_package_json(
+                    fh.read().decode("utf-8", "replace"))
+        except OSError:
+            root = None
+    finally:
+        sftp.close()
+    if root:
+        return root
+    # Fallback: scan the extracted package tree for the real root.
+    code, out, _err = _run(
+        client,
+        f"find {shlex.quote(install_dir + '/rvc-package')} -maxdepth 5 "
+        r"\( -name infer -o -name configs -o -name realtime_gui.py "
+        r"-o -name webui.py \) 2>/dev/null",
+        timeout=60.0)
+    root = find_rvc_root(out.splitlines()) if code == 0 else None
+    if not root:
+        raise CloudError(
+            "未找到云端 RVC 根目录 (部署记录缺失且扫描无结果), "
+            "请先一键部署后再录制干声")
+    return root
+
+
+def upload_articulation_pad(local_path, install_dir: str,
+                            **connect_kwargs) -> str:
+    """Upload the locally recorded dry voice to the cloud RVC root.
+
+    Returns the remote path.  Creates rvc_articulation/ if missing.
+    """
+    install_dir = _validate_install_dir(install_dir)
+    local = Path(local_path)
+    if not local.is_file() or local.stat().st_size == 0:
+        raise CloudError(f"本地干声文件不存在或为空: {local}")
+    client = ssh_connect(**connect_kwargs)
+    try:
+        rvc_root = _resolve_rvc_root_on_client(client, install_dir)
+        remote = articulation_remote_path(rvc_root)
+        sftp = client.open_sftp()
+        try:
+            _sftp_makedirs(sftp, remote.rsplit("/", 1)[0])
+            sftp.put(str(local), remote)
+        finally:
+            sftp.close()
+        return remote
+    finally:
+        client.close()
+
+
 def _upload_tree(sftp, local_dir: Path, remote_dir: str, log: Callable[[str], None]) -> int:
     count = 0
     _sftp_makedirs(sftp, remote_dir)

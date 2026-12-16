@@ -174,12 +174,14 @@ def clamp_params(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_server_config(params: Dict[str, Any],
-                        extensions: Dict[str, Any] | None = None) -> dict:
+                        extensions: Dict[str, Any] | None = None,
+                        articulation_enabled: bool | None = None) -> dict:
     """Build the CONFIG dict sent to the server.
 
-    ``extensions`` is the reserved extension hook: it is forwarded
-    untouched.  The 咬字 algorithm is not implemented in this rebuild;
-    this dict is where a future extension would put its settings.
+    ``articulation_enabled`` is the 变声页「启用咬字算法」switch
+    (persisted top-level in the client config, not a slider param);
+    it is sent as a top-level CONFIG key the server adapter reads.
+    ``extensions`` remains a reserved hook forwarded untouched.
     """
     config = clamp_params(params)
     # Request reduced-rate downlink; old servers ignore unknown keys
@@ -193,6 +195,9 @@ def build_server_config(params: Dict[str, Any],
     config["output_sample_rate"] = (
         out_rate if 8000 <= out_rate <= 48000
         else WIRE_OUTPUT_SAMPLE_RATE)
+    if articulation_enabled is None:
+        articulation_enabled = params.get("articulation_enabled", False)
+    config["articulation_enabled"] = bool(articulation_enabled)
     config["extensions"] = dict(extensions or {})
     return config
 
@@ -247,6 +252,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mic_device": "",
     "output_device": "",
     "wasapi_exclusive": False,
+    # 咬字算法 switch （变声页）; persisted, sent in CONFIG.
+    "articulation_enabled": False,
     "local_models_dir": str(Path.home() / "RVCLinkModels"),
     "cloud_host": "",
     "cloud_port": 22,
@@ -292,6 +299,8 @@ def save_config(config: Dict[str, Any], path: Path | None = None) -> Path:
     clean = _strip_secrets(dict(config))
     if "gpu_type" in clean:
         clean["gpu_type"] = normalize_gpu_type(clean["gpu_type"])
+    if "articulation_enabled" in clean:
+        clean["articulation_enabled"] = bool(clean["articulation_enabled"])
     if isinstance(clean.get("params"), dict):
         clean["params"] = clamp_params(clean["params"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,5 +327,7 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
             if isinstance(params, dict):
                 merged["params"].update(params)
     merged["params"] = clamp_params(merged["params"])
+    merged["articulation_enabled"] = bool(
+        merged.get("articulation_enabled", False))
     merged["gpu_type"] = normalize_gpu_type(merged.get("gpu_type"))
     return merged

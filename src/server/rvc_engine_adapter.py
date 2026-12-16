@@ -26,8 +26,9 @@ swallows its own exceptions) *and* a model was accepted;
 finite audio.  Any failure falls back to :class:`PassthroughEngine`
 with the precise reason in :meth:`RVCPackageEngine.status`, which the
 server includes in READY / STATS / MODEL_STATE.  The
-``config["extensions"]`` hook is forwarded untouched; the 咬字
-algorithm is not implemented here (reserved extension point only).
+``config["articulation_enabled"]`` enables the 咬字 pad (see
+ArticulationPad semantics below); ``config["extensions"]`` is still
+forwarded untouched.
 """
 
 from __future__ import annotations
@@ -366,6 +367,104 @@ class DeEsser:
         return (x - hf * (1.0 - gain)).astype(np.float32)
 
 
+# ---------------------------------------------------------------------------
+# 咬字算法 (articulation pad), mirroring rvc_articulation/core.py
+# ---------------------------------------------------------------------------
+# Semantics of the package's ArticulationPad, at 16 kHz: the recorded
+# dry voice fills the extra-context window (tile if short, keep the
+# last extra_frame samples, normalise peak to 0.35); on the first
+# frame the whole context is the pad (apply_initial), and every
+# following frame pins the resident first half of the context to the
+# pad (pin_resident) so the model always conditions on the user's
+# dry voice.  Local GUI requires extra_time > 0; same here.
+ARTICULATION_PAD_PEAK = 0.35
+ARTICULATION_PAD_RELATIVE = ("rvc_articulation", "articulation_pad.wav")
+
+
+def prepare_articulation_pad(wave16k: np.ndarray,
+                             context_samples: int) -> np.ndarray:
+    """Tile/trim + peak-normalise a 16 kHz pad to the context length.
+
+    Pure helper (unit-tested).  Raises ValueError on empty context or
+    a pad shorter than one 10 ms frame, mirroring core.load().
+    """
+    context_samples = int(context_samples)
+    if context_samples <= 0:
+        raise ValueError(
+            "咬字算法需要非零的实时上下文: 请把额外推理时长调到 0 秒以上")
+    wave = np.asarray(wave16k, dtype=np.float32).reshape(-1)
+    if wave.size < 160:
+        raise ValueError("咬字干声太短: 请录制约 5 秒的连续干声后重试")
+    if wave.size < context_samples:
+        wave = np.tile(
+            wave, int(np.ceil(context_samples / wave.size)))
+    wave = np.ascontiguousarray(wave[-context_samples:])
+    peak = float(np.max(np.abs(wave))) if wave.size else 0.0
+    if peak > 1e-6:
+        wave = wave * (ARTICULATION_PAD_PEAK / peak)
+    return wave.astype(np.float32)
+
+
+def articulation_resident_samples(context_samples: int) -> int:
+    """Resident (pinned) length: first half, 10 ms-frame aligned."""
+    return (int(context_samples) // 2 // 160) * 160
+
+
+def apply_articulation_pad(window: np.ndarray, pad: np.ndarray,
+                           context_samples: int, *,
+                           initial: bool) -> np.ndarray:
+    """Pin pad into the context head of a 16 kHz input window.
+
+    ``initial`` fills the whole context (first frame after reset);
+    otherwise only the resident first half is pinned.  Returns a
+    copy; the rolling buffer itself is never mutated by the pad.
+    """
+    out = np.array(window, dtype=np.float32, copy=True)
+    context_samples = min(int(context_samples), out.size, pad.size)
+    if context_samples <= 0:
+        return out
+    count = (context_samples if initial
+             else articulation_resident_samples(context_samples))
+    if count > 0:
+        out[:count] = pad[:count]
+    return out
+
+
+def load_articulation_wave16k(path: Path) -> np.ndarray:
+    """Load a pad wav as mono float32 at 16 kHz (soundfile/librosa)."""
+    wave = None
+    rate = 16000
+    try:
+        import soundfile as sf
+        data, rate = sf.read(str(path), always_2d=False)
+        wave = np.asarray(data, dtype=np.float32)
+        if wave.ndim > 1:
+            wave = wave.mean(axis=1)
+    except Exception:  # noqa: BLE001 - try librosa next
+        wave = None
+    if wave is None:
+        try:
+            import librosa
+            wave, rate = librosa.load(str(path), sr=16000, mono=True)
+            wave = np.asarray(wave, dtype=np.float32).reshape(-1)
+            rate = 16000
+        except Exception:  # noqa: BLE001 - stdlib wav last resort
+            import wave as wave_mod
+            with wave_mod.open(str(path), "rb") as wav:
+                rate = wav.getframerate()
+                channels = wav.getnchannels()
+                width = wav.getsampwidth()
+                raw = wav.readframes(wav.getnframes())
+            if width != 2:
+                raise ValueError(f"不支持的干声采样位宽: {width * 8} bit")
+            wave = (np.frombuffer(raw, dtype="<i2")
+                    .astype(np.float32) / 32768.0)
+            if channels > 1:
+                wave = wave.reshape(-1, channels).mean(axis=1)
+    return _resample(np.asarray(wave, dtype=np.float32).reshape(-1),
+                     int(rate), 16000)
+
+
 class RVCPackageEngine:
     """RVC-package-backed engine with passthrough fallback + status."""
 
@@ -392,6 +491,15 @@ class RVCPackageEngine:
         self._sola_key: Optional[tuple] = None
         self._gate = NoiseGate()
         self._deesser = DeEsser()
+        # 咬字 pad state; active only when a pad was really pinned
+        # into the last inferred window (never faked in stats).
+        self._articulation_enabled = False
+        self._articulation_active = False
+        self._articulation_reason = "咬字未启用"
+        self._articulation_pad = None        # prepared 16 kHz pad
+        self._articulation_pad_key = None    # (path, mtime, context)
+        self._articulation_primed = False    # initial fill done
+        self._articulation_logged_key = None
         self.model_path: Optional[str] = None
         self.index_path: Optional[str] = None
         self._model_loaded = False
@@ -416,6 +524,12 @@ class RVCPackageEngine:
             "inference_verified": self._inference_verified,
             "pipeline": self._pipeline_kind or None,
             "tgt_sr": getattr(self._pipeline, "tgt_sr", None),
+            "articulation_enabled": bool(
+                getattr(self, "_articulation_enabled", False)),
+            "articulation_active": bool(
+                getattr(self, "_articulation_active", False)),
+            "articulation_reason": getattr(
+                self, "_articulation_reason", "咬字未启用"),
         }
 
     # -- lazy loading --------------------------------------------------------
@@ -501,6 +615,8 @@ class RVCPackageEngine:
             self._sola_key = None
             self._gate.reset()
             self._deesser.reset()
+            self._articulation_primed = False
+            self._articulation_active = False
             self._fallback.set_model(model_path, index_path)
             self._ensure_loaded()
             if self._pipeline_cls is None or not model_path:
@@ -529,6 +645,8 @@ class RVCPackageEngine:
                 self._sola_key = None
                 self._gate.reset()
                 self._deesser.reset()
+                self._articulation_primed = False
+                self._articulation_active = False
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
             except Exception as exc:  # noqa: BLE001
@@ -630,6 +748,8 @@ class RVCPackageEngine:
                 "input_rms_db": round(float(level_db), 2),
                 "gate_gain": round(float(self._gate.gain), 3),
                 "deesser_gain": round(float(self._deesser.last_gain), 3),
+                "articulation_enabled": bool(self._articulation_enabled),
+                "articulation_active": bool(self._articulation_active),
                 "extensions_seen": sorted(
                     (config.get("extensions") or {}).keys()),
             }
@@ -642,6 +762,75 @@ class RVCPackageEngine:
             stats["engine"] = self.name
             stats["engine_status"] = self.status()
             return out, stats
+
+
+    def _articulation_state(self, config: dict, context_frames: int):
+        """Resolve the 咬字 pad for this chunk.
+
+        Returns the prepared pad (or None).  Updates
+        _articulation_enabled/_active/_reason and logs loudly once
+        per state change: enabled-but-missing-pad must never look
+        like articulation is working.
+        """
+        enabled = bool(config.get("articulation_enabled", False))
+        self._articulation_enabled = enabled
+        if not enabled:
+            self._articulation_active = False
+            self._articulation_reason = "咬字未启用"
+            self._articulation_primed = False
+            return None
+        context_samples = int(context_frames) * 160
+        if context_samples <= 0:
+            reason = ("咬字已启用但额外推理时长为 0, 未生效: "
+                      "请把额外推理时长调到 0 秒以上")
+            self._articulation_active = False
+            self._articulation_reason = reason
+            self._log_articulation_once(("no-context",), reason)
+            return None
+        if not self.package_root:
+            reason = "咬字已启用但未设置 RVC 包目录, 未生效"
+            self._articulation_active = False
+            self._articulation_reason = reason
+            self._log_articulation_once(("no-root",), reason)
+            return None
+        path = Path(self.package_root).joinpath(*ARTICULATION_PAD_RELATIVE)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            reason = (f"咬字已启用但干声文件不存在, 未生效: {path} "
+                      "(请在客户端点「录制干声」录制并上传)")
+            self._articulation_active = False
+            self._articulation_reason = reason
+            self._log_articulation_once(("missing", str(path)), reason)
+            return None
+        key = (str(path), mtime, context_samples)
+        if key != self._articulation_pad_key:
+            try:
+                pad = prepare_articulation_pad(
+                    load_articulation_wave16k(path), context_samples)
+            except Exception as exc:  # noqa: BLE001 - report, don't fake
+                reason = f"咬字干声加载失败, 未生效: {exc}"
+                self._articulation_active = False
+                self._articulation_reason = reason
+                self._log_articulation_once(("load-failed", key), reason)
+                return None
+            self._articulation_pad = pad
+            self._articulation_pad_key = key
+            # New/changed pad or context: re-prime like a reset.
+            self._articulation_primed = False
+            self._buffer_16k = np.zeros(0, dtype=np.float32)
+            self._sola_buffer = None
+            log.info("咬字干声已加载: %s (上下文 %.2f 秒, 常驻 %.2f 秒)",
+                     path, context_samples / 16000.0,
+                     articulation_resident_samples(context_samples)
+                     / 16000.0)
+        self._articulation_reason = f"咬字已生效 (干声 {path.name})"
+        return self._articulation_pad
+
+    def _log_articulation_once(self, key, reason: str) -> None:
+        if key != self._articulation_logged_key:
+            self._articulation_logged_key = key
+            log.warning(reason)
 
     def _infer_chunk(self, pcm: bytes, config: dict,
                      sample_rate: int, out_rate: int) -> np.ndarray:
@@ -694,14 +883,21 @@ class RVCPackageEngine:
         context_frames = max(0, min(context_frames, 200))
         # SOLA/rolling state is only valid for one framing; reset on
         # change (model switches reset in set_model).
+        articulation_enabled = bool(
+            config.get("articulation_enabled", False))
         sola_key = (cf, search, context_frames, int(sample_rate),
-                    samples.size, out_rate, block_len_out)
+                    samples.size, out_rate, block_len_out,
+                    articulation_enabled)
         if sola_key != self._sola_key:
             self._sola_key = sola_key
             self._sola_buffer = None
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             if getattr(self, '_deesser', None) is not None:
                 self._deesser.reset()
+            self._articulation_primed = False
+        # Resolve the pad before building the window: a new pad
+        # resets the rolling buffer (re-prime), like a model switch.
+        pad = self._articulation_state(config, context_frames)
         future_frames = cf_frames + search_frames
         total = (context_frames + block_frames + future_frames) * 160
         combined = np.concatenate([self._buffer_16k, samples16])
@@ -719,6 +915,16 @@ class RVCPackageEngine:
         keep = (context_frames + future_frames) * 160
         self._buffer_16k = window[block_16k:] if keep \
             else np.zeros(0, dtype=np.float32)
+        if pad is not None:
+            # Pin into the inferred window only; the rolling buffer
+            # above keeps real mic history for the unpinned half.
+            window = apply_articulation_pad(
+                window, pad, context_frames * 160,
+                initial=not self._articulation_primed)
+            self._articulation_primed = True
+            self._articulation_active = True
+        else:
+            self._articulation_active = False
 
         device = getattr(pipeline, "device", "cpu")
         input_wav = torch.from_numpy(np.ascontiguousarray(window)).to(device)

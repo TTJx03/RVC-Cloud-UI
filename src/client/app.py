@@ -70,10 +70,10 @@ else:
 # ---------------------------------------------------------------------------
 # Extension hook (reserved, intentionally empty)
 # ---------------------------------------------------------------------------
-# The 咬字 (articulation) algorithm is out of scope for this rebuild.
-# A future extension registers itself here; its settings dict is merged
-# into CONFIG["extensions"] and forwarded to the server engine untouched.
-# No articulation logic exists in this file.
+# 咬字 (articulation) is implemented natively: the 变声页 records the
+# dry voice locally, uploads it to the cloud RVC root, and the
+# persisted checkbox rides CONFIG["articulation_enabled"].  This
+# registry remains for other future extensions.
 EXTENSIONS: dict = {}
 
 
@@ -316,6 +316,44 @@ def put_drop_oldest(send_queue: "queue.Queue", item) -> int:
                 dropped += 1
             except queue.Empty:  # consumer drained it meanwhile
                 continue
+
+
+# ---------------------------------------------------------------------------
+# 咬字干声 recording helpers (pure, unit-tested)
+# ---------------------------------------------------------------------------
+ARTICULATION_RECORD_SECONDS = 5.0
+ARTICULATION_QUIET_PEAK_DBFS = -40.0
+
+
+def pcm16_peak_dbfs(pcm: bytes) -> float:
+    """Peak level of mono int16 PCM in dBFS (-120 for silence)."""
+    import math
+    if np is not None:
+        samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2],
+                                dtype="<i2")
+        peak = int(np.max(np.abs(samples.astype(np.int32)))) \
+            if samples.size else 0
+    else:  # pragma: no cover - numpy ships with the client
+        import struct
+        count = len(pcm) // 2
+        peak = max((abs(v) for v in struct.unpack(f"<{count}h", pcm[:count * 2])),
+                   default=0)
+    if peak <= 0:
+        return -120.0
+    return 20.0 * math.log10(peak / 32768.0)
+
+
+def write_wav_pcm16(path, pcm: bytes, sample_rate: int) -> Path:
+    """Write mono int16 PCM as a WAV file; returns the path."""
+    import wave
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(int(sample_rate))
+        wav.writeframes(pcm[:len(pcm) - len(pcm) % 2])
+    return path
 
 
 class RollingCounter:
@@ -702,6 +740,7 @@ class RVCLinkApp(tk.Tk):
         self._audio_generation = 0
         self.last_inference_ms: float | None = None
         self._passthrough_warned = False
+        self._articulation_recording = False
 
         self._init_vars()
         self._init_styles()
@@ -722,6 +761,10 @@ class RVCLinkApp(tk.Tk):
         self.mic_choice = tk.StringVar(value=str(cfg.get("mic_device", "")))
         self.output_choice = tk.StringVar(value=str(cfg.get("output_device", "")))
         self.wasapi_exclusive = tk.BooleanVar(value=bool(cfg.get("wasapi_exclusive", False)))
+        self.articulation_enabled = tk.BooleanVar(
+            value=bool(cfg.get("articulation_enabled", False)))
+        self.articulation_status = tk.StringVar(
+            value="未录制干声 (录制后自动上传云端)")
         self.local_models_dir = tk.StringVar(
             value=str(cfg.get("local_models_dir") or Path.home() / "RVCLinkModels"))
         self.tunnel_info = tk.StringVar(
@@ -739,6 +782,8 @@ class RVCLinkApp(tk.Tk):
         self.f0_method = tk.StringVar(value=params["f0_method"])
         for var in list(self.param_vars.values()) + [self.f0_method]:
             var.trace_add("write", lambda *_a: self._on_param_changed())
+        self.articulation_enabled.trace_add(
+            "write", lambda *_a: self._on_param_changed())
 
         self.cloud_host = tk.StringVar(value=str(cfg.get("cloud_host", "")))
         self.cloud_port = tk.StringVar(value=str(cfg.get("cloud_port", 22)))
@@ -1072,6 +1117,26 @@ class RVCLinkApp(tk.Tk):
         ttk.Label(devices, textvariable=self.device_note,
                   style="PanelMuted.TLabel").pack(anchor="w", padx=10, pady=(0, 6))
 
+        artic = self._section(page, "咬字算法")
+        row = tk.Frame(artic, bg=PANEL)
+        row.pack(fill="x", padx=10, pady=2)
+        ttk.Checkbutton(row, text="启用咬字算法",
+                        variable=self.articulation_enabled).pack(side="left")
+        self.articulation_record_button = ttk.Button(
+            row, text="录制干声", command=self.record_articulation_pad)
+        self.articulation_record_button.pack(side="left", padx=10)
+        ttk.Label(row, textvariable=self.articulation_status,
+                  style="PanelMuted.TLabel").pack(side="left")
+        ttk.Label(
+            artic,
+            text=("使用步骤: 1) 确保已连接云端并建立隧道; "
+                  "2) 点「录制干声」, 对着本地麦克风连续说话约 5 秒"
+                  "(清唱或朗读均可), 录完自动上传云端; "
+                  "3) 勾选「启用咬字算法」(需额外推理时长 > 0); "
+                  "4) 选择模型, 点击「开始变声」。"),
+            style="PanelMuted.TLabel", wraplength=900,
+            justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+
         latency = self._section(page, "实时延迟")
         row = tk.Frame(latency, bg=PANEL)
         row.pack(fill="x", padx=10, pady=(2, 8))
@@ -1144,6 +1209,171 @@ class RVCLinkApp(tk.Tk):
             if dev["label"] == label:
                 return dev
         return devices[0] if devices else None
+
+    # ------------------------------------------------------ 咬字干声录制
+    def record_articulation_pad(self) -> None:
+        """Record ~5 s dry voice locally, then upload it to the cloud.
+
+        Local recording is deliberate: through the cloud tunnel the
+        mic latency would eat into the 5 s and hurt the pad quality.
+        """
+        if self.streaming or self.audio_active:
+            messagebox.showwarning(
+                "录制干声", "变声进行中不能录制干声, 请先停止变声。")
+            return
+        if self._articulation_recording:
+            return
+        if sd is None:
+            messagebox.showerror(
+                "录制干声", "未安装 sounddevice, 无法录制本地麦克风。")
+            return
+        kwargs = self._require_ssh_info()
+        if kwargs is None:
+            return
+        install_dir = self.cloud_install_dir.get().strip()
+        self.refresh_devices(silent=True)
+        mic = self._selected_device(self.input_devices, self.mic_choice.get())
+        if mic is None:
+            messagebox.showerror(
+                "录制干声", "未发现麦克风输入设备, 请检查后点「刷新设备」。")
+            return
+        rate = int(mic["default_samplerate"] or SAMPLE_RATE)
+        extra = None
+        if (self.wasapi_exclusive.get()
+                and "WASAPI" in str(mic.get("hostapi", "")).upper()
+                and hasattr(sd, "WasapiSettings")):
+            extra = sd.WasapiSettings(exclusive=True)
+        total_frames = int(rate * ARTICULATION_RECORD_SECONDS)
+        chunks: list = []
+        recorded = [0]
+        cancel = threading.Event()
+        done = threading.Event()
+        error_box: dict = {}
+
+        dialog = tk.Toplevel(self)
+        dialog.title("录制干声")
+        dialog.configure(bg=PANEL)
+        dialog.transient(self)
+        dialog.grab_set()
+        ttk.Label(dialog, text="请对着麦克风连续说话 (清唱或朗读均可)",
+                  style="Panel.TLabel").pack(
+                      anchor="w", padx=14, pady=(12, 4))
+        ttk.Label(dialog, text=f"设备:  {mic['label']}",
+                  style="PanelMuted.TLabel").pack(anchor="w", padx=14)
+        progress_text = tk.StringVar(value="已录制 0.0 秒   剩余 5 秒")
+        ttk.Label(dialog, textvariable=progress_text,
+                  style="Panel.TLabel").pack(anchor="w", padx=14, pady=6)
+        bar = ttk.Progressbar(dialog, maximum=total_frames, length=420)
+        bar.pack(fill="x", padx=14, pady=(0, 10))
+
+        def _cancel():
+            cancel.set()
+
+        ttk.Button(dialog, text="取消", command=_cancel).pack(
+            anchor="w", padx=14, pady=(0, 12))
+        dialog.protocol("WM_DELETE_WINDOW", _cancel)
+
+        def _callback(data, frames, _time, _status):
+            if cancel.is_set():
+                return
+            chunks.append(bytes(data))
+            recorded[0] += frames
+            if recorded[0] >= total_frames:
+                done.set()
+
+        def _record_thread():
+            stream = None
+            try:
+                stream = sd.RawInputStream(
+                    samplerate=rate, blocksize=1024, device=mic["index"],
+                    channels=1, dtype="int16", callback=_callback,
+                    extra_settings=extra)
+                stream.start()
+                deadline = time.monotonic() + ARTICULATION_RECORD_SECONDS + 2
+                while not done.is_set() and not cancel.is_set() \
+                        and time.monotonic() < deadline:
+                    done.wait(timeout=0.1)
+            except Exception as exc:  # noqa: BLE001 - shown to user
+                error_box["error"] = exc
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
+                self.ui_queue.put(("call", _finish))
+
+        def _tick():
+            if not dialog.winfo_exists():
+                return
+            elapsed = min(recorded[0] / rate,
+                          ARTICULATION_RECORD_SECONDS)
+            progress_text.set(
+                f"已录制 {elapsed:.1f} 秒   "
+                f"剩余 {max(0, int(round(ARTICULATION_RECORD_SECONDS - elapsed)))} 秒")
+            bar.configure(value=min(recorded[0], total_frames))
+            if not done.is_set() and not cancel.is_set() \
+                    and "error" not in error_box:
+                dialog.after(100, _tick)
+
+        def _finish():
+            self._articulation_recording = False
+            self.articulation_record_button.configure(state="normal")
+            if dialog.winfo_exists():
+                dialog.grab_release()
+                dialog.destroy()
+            if cancel.is_set():
+                self.articulation_status.set("录制已取消")
+                self.set_status("干声录制已取消")
+                return
+            if "error" in error_box:
+                self.articulation_status.set("录制失败")
+                messagebox.showerror(
+                    "录制干声失败", f"麦克风录制失败: {error_box['error']}")
+                return
+            pcm = b"".join(chunks)[:total_frames * 2]
+            peak_db = pcm16_peak_dbfs(pcm)
+            if peak_db < ARTICULATION_QUIET_PEAK_DBFS:
+                if not messagebox.askyesno(
+                        "干声太安静",
+                        f"录到的声音很小 (峰值 {peak_db:.0f} dBFS), "
+                        "咬字效果会很差。建议靠近麦克风大声连续说话重录。\n\n"
+                        "仍要上传这段干声吗?"):
+                    self.articulation_status.set(
+                        "干声太安静, 未上传 (请重录)")
+                    return
+            local_path = default_config_path().parent / \
+                "articulation_pad.wav"
+            try:
+                write_wav_pcm16(local_path, pcm, rate)
+            except OSError as exc:
+                messagebox.showerror("录制干声失败", f"保存干声失败: {exc}")
+                return
+            self.articulation_status.set("录制完成, 正在上传云端…")
+
+            def _uploaded(remote):
+                self.articulation_status.set("干声已上传云端 ✓")
+                messagebox.showinfo(
+                    "录制干声",
+                    f"干声已上传到云端:\n{remote}\n\n"
+                    "勾选「启用咬字算法」后开始变声即可生效。")
+
+            def _upload_failed(exc):
+                self.articulation_status.set("干声上传失败 (本地已保存)")
+
+            self.run_async(
+                "上传咬字干声",
+                lambda: cloud_mod.upload_articulation_pad(
+                    local_path, install_dir, **kwargs),
+                on_done=_uploaded, on_error=_upload_failed)
+
+        self._articulation_recording = True
+        self.articulation_record_button.configure(state="disabled")
+        self.articulation_status.set("录制中… 请连续说话约 5 秒")
+        threading.Thread(target=_record_thread, daemon=True,
+                         name="articulation-record").start()
+        dialog.after(100, _tick)
 
     # -------------------------------------------------------------- models
     def _local_models(self) -> list:
@@ -1649,7 +1879,9 @@ class RVCLinkApp(tk.Tk):
         return clamp_params(params)
 
     def current_server_config(self) -> dict:
-        return build_server_config(self.current_params(), extensions=dict(EXTENSIONS))
+        return build_server_config(
+            self.current_params(), extensions=dict(EXTENSIONS),
+            articulation_enabled=bool(self.articulation_enabled.get()))
 
     def _gather_config(self) -> dict:
         # NOTE: server_token / cloud_password / autodl_token are session
@@ -1660,6 +1892,7 @@ class RVCLinkApp(tk.Tk):
             "mic_device": self.mic_choice.get(),
             "output_device": self.output_choice.get(),
             "wasapi_exclusive": bool(self.wasapi_exclusive.get()),
+            "articulation_enabled": bool(self.articulation_enabled.get()),
             "local_models_dir": self.local_models_dir.get(),
             "cloud_host": self.cloud_host.get(),
             "cloud_port": int(self.cloud_port.get() or 22),
@@ -1698,6 +1931,8 @@ class RVCLinkApp(tk.Tk):
         self.mic_choice.set(str(cfg.get("mic_device", "")))
         self.output_choice.set(str(cfg.get("output_device", "")))
         self.wasapi_exclusive.set(bool(cfg.get("wasapi_exclusive", False)))
+        self.articulation_enabled.set(
+            bool(cfg.get("articulation_enabled", False)))
         self.local_models_dir.set(str(cfg.get("local_models_dir", "")))
         self.cloud_host.set(str(cfg.get("cloud_host", "")))
         self.cloud_port.set(str(cfg.get("cloud_port", 22)))
@@ -3029,6 +3264,14 @@ def smoke_test() -> int:
     _labels = _label_texts(app)
     assert "RVC 包下载链接" not in _labels
     assert "环境包下载链接" not in _labels
+    # 咬字 section on the voice page + persisted switch in CONFIG.
+    assert "启用咬字算法" in _labels
+    assert "录制干声" in _labels
+    app.articulation_enabled.set(True)
+    assert app.current_server_config()["articulation_enabled"] is True
+    assert app._gather_config()["articulation_enabled"] is True
+    app.articulation_enabled.set(False)
+    assert app.current_server_config()["articulation_enabled"] is False
     # Deploy progress panel: visible state, controls disabled while
     # running, preset switch blocked, state survives page switches.
     app.show_page("cloud")
