@@ -531,6 +531,22 @@ class MainWindow(QMainWindow):
         flay.addWidget(self.f0_combo)
         idx = counts["basic"]
         tabs["basic"].addWidget(f0_cell, idx // 3, idx % 3)
+        # Precision tier: auto follows the official GPU rule.
+        prec_cell = QWidget(); play2 = QVBoxLayout(prec_cell)
+        play2.setContentsMargins(0, 0, 0, 0); play2.setSpacing(4)
+        play2.addWidget(_label("推理精度", bold=True))
+        self.precision_combo = QComboBox()
+        self.precision_combo.addItems(adapter.PRECISION_MODES)
+        self.precision_combo.setCurrentText(
+            self.s["params"].get("precision_mode", "auto"))
+        self.precision_combo.setToolTip(
+            "auto 按官方显卡规则 / fp16 快 / fp32 音质优先, "
+            "切换会重载云端模型")
+        self.precision_combo.currentTextChanged.connect(
+            self._precision_changed)
+        play2.addWidget(self.precision_combo)
+        idx = counts["basic"] + 1
+        tabs["basic"].addWidget(prec_cell, idx // 3, idx % 3)
         for play in tabs.values():
             play.setRowStretch(play.rowCount(), 1)
         body.addWidget(self.param_tabs)
@@ -595,6 +611,10 @@ class MainWindow(QMainWindow):
 
     def _f0_changed(self, text):
         self.s["params"]["f0_method"] = text
+        self._on_param_changed()
+
+    def _precision_changed(self, text):
+        self.s["params"]["precision_mode"] = text
         self._on_param_changed()
 
     def _articulation_toggled(self, value):
@@ -1377,9 +1397,10 @@ class MainWindow(QMainWindow):
         self.accel_labels["prewarm"].setText(
             "● 已完成" if prewarm else
             "○ 未完成" if model_loaded else "等待选模型")
+        mode = status.get("precision_mode", "auto")
         self.accel_labels["precision"].setText(
             {"fp16": "● FP16", "fp32": "● FP32", "cpu": "○ CPU"}.get(
-                precision, "未检测"))
+                precision, "未检测") + f" ({mode})")
         if "articulation_pad_cloud" in status:
             self.articulation_status.setText(
                 "云端干声: ✓ 有效" if status["articulation_pad_cloud"]
@@ -1391,6 +1412,15 @@ class MainWindow(QMainWindow):
             problems.append("CUDA Graph 预热未完成, 首块可能卡顿")
         if precision_ok is False:
             problems.append("云端显卡不符合官方精度规则, 已回退 CPU 推理")
+        graph_stats = status.get("cuda_graph_stats") or {}
+        fallbacks = int(graph_stats.get("fallbacks", 0) or 0)
+        if fallbacks > getattr(self, "_graph_fallbacks_seen", 0):
+            self._graph_fallbacks_seen = fallbacks
+            if model_loaded:
+                problems.append(
+                    f"CUDA Graph 中途回退 {fallbacks} 次, "
+                    "部分推理已无加速, 延迟可能变大")
+                self._accel_warned = False  # allow this warning once
         if problems and not getattr(self, "_accel_warned", False):
             self._accel_warned = True
             self._warn("云端加速状态异常", "\n".join(problems))

@@ -87,6 +87,8 @@ WIRE_INPUT_SAMPLE_RATE = 16000
 WIRE_OUTPUT_SAMPLE_RATE = 32000
 
 F0_METHODS = ["pm", "rmvpe", "fcpe"]
+PRECISION_MODES = ["auto", "fp16", "fp32"]
+DEFAULT_PRECISION_MODE = "auto"
 DEFAULT_F0_METHOD = "rmvpe"
 
 # Integer-valued parameters are sent to the server as ints.
@@ -177,6 +179,10 @@ def clamp_params(params: Dict[str, Any]) -> Dict[str, Any]:
         out[key] = int(round(value)) if key in INT_PARAMS else value
     f0 = str(params.get("f0_method", DEFAULT_F0_METHOD)).lower()
     out["f0_method"] = f0 if f0 in F0_METHODS else DEFAULT_F0_METHOD
+    mode = str(params.get("precision_mode",
+                          DEFAULT_PRECISION_MODE)).lower()
+    out["precision_mode"] = (mode if mode in PRECISION_MODES
+                             else DEFAULT_PRECISION_MODE)
     return out
 
 
@@ -280,7 +286,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "gpu_type": DEFAULT_GPU_TYPE,
     "tunnel_local_port": 8765,
     "autodl_endpoint": "",
-    "params": dict(DEFAULT_PARAMS, f0_method=DEFAULT_F0_METHOD),
+    "params": dict(DEFAULT_PARAMS, f0_method=DEFAULT_F0_METHOD,
+                       precision_mode=DEFAULT_PRECISION_MODE),
 }
 
 

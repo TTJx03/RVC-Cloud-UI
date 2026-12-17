@@ -507,6 +507,7 @@ class RVCPackageEngine:
         self._cuda_graph_prewarm = False
         self._precision = ""        # fp16 / fp32 / cpu, official rule
         self._precision_ok = True   # False: GPU present but unusable
+        self._precision_mode = "auto"  # auto / fp16 / fp32 (client)
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -538,9 +539,46 @@ class RVCPackageEngine:
             "cuda_graph_prewarm": bool(
                 getattr(self, "_cuda_graph_prewarm", False)),
             "precision": getattr(self, "_precision", "") or None,
+            "precision_mode": getattr(self, "_precision_mode", "auto"),
+            "cuda_graph_stats": self._cuda_graph_stats(),
             "precision_ok": bool(getattr(self, "_precision_ok", True)),
             "articulation_pad_cloud": self._articulation_pad_cloud(),
         }
+
+    def _cuda_graph_stats(self) -> dict:
+        """Aggregate capture/replay/fallback counters from graph caches.
+
+        A capture failure marks that shape failed and silently runs
+        eager forever (tools/cuda_graph _GraphCache); counting
+        fallbacks makes a mid-stream acceleration loss visible.
+        """
+        totals = {"captures": 0, "replays": 0, "fallbacks": 0,
+                  "evictions": 0, "failed_shapes": 0}
+        seen = set()
+        stack = [getattr(self, "_pipeline", None)]
+        depth = 0
+        while stack and depth < 3:
+            nxt = []
+            for obj in stack:
+                if obj is None or id(obj) in seen:
+                    continue
+                seen.add(id(obj))
+                cache = getattr(obj, "_rvc_cuda_graph_cache", None)
+                if cache is not None:
+                    totals["captures"] += getattr(cache, "capture_count", 0)
+                    totals["replays"] += getattr(cache, "replay_count", 0)
+                    totals["fallbacks"] += getattr(
+                        cache, "fallback_count", 0)
+                    totals["evictions"] += getattr(
+                        cache, "eviction_count", 0)
+                    totals["failed_shapes"] += len(
+                        getattr(cache, "failures", ()))
+                for value in vars(obj).values() if hasattr(
+                        obj, "__dict__") else ():
+                    if hasattr(value, "__dict__"):
+                        nxt.append(value)
+            stack, depth = nxt, depth + 1
+        return totals
 
     def _articulation_pad_cloud(self) -> bool:
         """True when a usable dry-voice pad exists on the server.
@@ -664,6 +702,10 @@ class RVCPackageEngine:
     def set_model(self, model_path: Optional[str],
                   index_path: Optional[str] = None) -> None:
         with self._lock:
+            self._set_model_locked(model_path, index_path)
+
+    def _set_model_locked(self, model_path, index_path) -> None:
+        if True:
             self.model_path = model_path
             self.index_path = index_path
             self._model_loaded = False
@@ -764,6 +806,13 @@ class RVCPackageEngine:
                             index_path: Optional[str]):
         """Construct infer.rtrvc.RVC (verified API) or a generic fork."""
         device, is_half = self._device_and_half()
+        # Client precision tier: auto = official rule; fp16/fp32
+        # force the dtype on CUDA (cpu fallback stays cpu).
+        if device.startswith("cuda"):
+            if self._precision_mode == "fp16":
+                is_half = True
+            elif self._precision_mode == "fp32":
+                is_half = False
         self._precision = ("fp16" if is_half else
                            "fp32" if device.startswith("cuda") else "cpu")
         # A present-but-unusable GPU (official rule sends it to CPU)
@@ -777,6 +826,10 @@ class RVCPackageEngine:
         config = SimpleNamespace(device=device, is_half=is_half)
         index = index_path if (index_path and os.path.isfile(index_path)) else ""
         last = self._pipeline  # reuse HuBERT/RMVPE across model switches
+        if last is not None and bool(getattr(last, "is_half", is_half)) != is_half:
+            # Precision tier changed: reused HuBERT weights keep the
+            # old dtype and inference dies on a dtype mismatch.
+            last = None
         try:
             pipeline = self._pipeline_cls(
                 0,          # key (pitch shift semitones, updated per config)
@@ -821,6 +874,14 @@ class RVCPackageEngine:
             return self._process_locked(pcm, config, sample_rate)
 
     def _process_locked(self, pcm, config, sample_rate):
+        mode = str(config.get("precision_mode", "auto") or "auto").lower()
+        if mode not in ("auto", "fp16", "fp32"):
+            mode = "auto"
+        if mode != self._precision_mode:
+            self._precision_mode = mode
+            log.info("precision_mode -> %s, reloading pipeline", mode)
+            if self.model_path:
+                self._set_model_locked(self.model_path, self.index_path)
         self._ensure_loaded()
         if self._mode != "rvc" or self._pipeline is None:
             out, stats = self._fallback.process_audio(pcm, config, sample_rate)

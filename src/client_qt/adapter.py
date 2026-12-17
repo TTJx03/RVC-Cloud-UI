@@ -68,7 +68,8 @@ _stub_missing_tk()
 from client import app as legacy  # noqa: E402  (helpers only, no UI created)
 from client import cloud as cloud_mod  # noqa: E402
 from client.config import (  # noqa: E402
-    F0_METHODS, GPU_TYPES, PARAM_DEFS, PRESET_NAMES, apply_preset,
+    F0_METHODS, GPU_TYPES, PARAM_DEFS, PRECISION_MODES,
+    PRESET_NAMES, apply_preset,
     build_server_config, clamp_params, default_config_path, load_config,
     normalize_gpu_type, preset_for_latency, save_config,
 )
