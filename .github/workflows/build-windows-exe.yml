@@ -1,10 +1,12 @@
 name: Build Windows EXE
 
-# Builds dist/RVCLink-win64.zip on a real Windows runner (PyInstaller
-# cannot cross-build a Windows exe from Linux). Runs automatically on
-# pushes to main, on version tags, or manually from the Actions tab.
-# The built zip is uploaded as a workflow artifact and attached to a
-# GitHub Release (build-<run number>) for easy download.
+# Builds BOTH Windows clients on a real Windows runner (PyInstaller
+# cannot cross-build a Windows exe from Linux):
+#   - RVCLink-win64.zip    Tkinter/CustomTkinter client (retained)
+#   - RVCLinkQt-win64.zip  PySide6/Qt client
+# Runs automatically on pushes to main, on version tags, or manually
+# from the Actions tab. Both zips are uploaded as workflow artifacts
+# and attached to a GitHub Release (build-<run number>).
 on:
   workflow_dispatch:
   push:
@@ -19,6 +21,20 @@ permissions:
 jobs:
   build-windows-exe:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: RVCLink
+            requirements: requirements-client.txt
+            build_args: --skip-install
+            exe_path: dist\RVCLink\RVCLink.exe
+            zip_path: dist/RVCLink-win64.zip
+          - name: RVCLinkQt
+            requirements: requirements-qt.txt
+            build_args: --qt --skip-install
+            exe_path: dist\RVCLinkQt\RVCLinkQt.exe
+            zip_path: dist/RVCLinkQt-win64.zip
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -31,38 +47,39 @@ jobs:
       - name: Install client + build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-client.txt
+          python -m pip install -r ${{ matrix.requirements }}
 
       - name: Run unit tests
         continue-on-error: true
         run: python -m unittest discover -s tests -v
 
-      - name: Build RVCLink.exe (PyInstaller)
-        run: python packaging/build_exe.py --skip-install
+      - name: Build ${{ matrix.name }}.exe (PyInstaller)
+        run: python packaging/build_exe.py ${{ matrix.build_args }}
 
       - name: Smoke-test the built exe
         shell: pwsh
         run: |
-          $proc = Start-Process -FilePath "dist\RVCLink\RVCLink.exe" `
+          $proc = Start-Process -FilePath "${{ matrix.exe_path }}" `
             -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
           if ($proc.ExitCode -ne 0) {
-            throw "RVCLink.exe --smoke-test exited with $($proc.ExitCode)"
+            throw "${{ matrix.name }}.exe --smoke-test exited with $($proc.ExitCode)"
           }
 
-      - name: Upload RVCLink-win64.zip artifact
+      - name: Upload ${{ matrix.name }}-win64.zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RVCLink-win64
-          path: dist/RVCLink-win64.zip
+          name: ${{ matrix.name }}-win64
+          path: ${{ matrix.zip_path }}
           if-no-files-found: error
 
-      - name: Publish RVCLink-win64.zip to a GitHub Release
+      - name: Publish ${{ matrix.name }}-win64.zip to a GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: RVCLink Windows build ${{ github.run_number }}
           body: |
-            Windows client build from commit ${{ github.sha }}.
-            Download RVCLink-win64.zip, unzip, and run RVCLink.exe.
-          files: dist/RVCLink-win64.zip
+            Windows client builds from commit ${{ github.sha }}.
+            RVCLinkQt-win64.zip = PySide6 client, unzip and run RVCLinkQt.exe.
+            RVCLink-win64.zip = Tkinter client (retained), unzip and run RVCLink.exe.
+          files: ${{ matrix.zip_path }}
           fail_on_unmatched_files: true
