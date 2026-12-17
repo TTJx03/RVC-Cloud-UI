@@ -27,10 +27,25 @@ OUTPUT_ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 SRC_DIR = os.path.join(OUTPUT_ROOT, "src")
 
 _icon_candidates = [
+    os.path.join(OUTPUT_ROOT, "assets", "app.ico"),
     os.path.join(SPECPATH, "icon.ico"),
     os.path.join(OUTPUT_ROOT, "icon.ico"),
 ]
 ICON = next((p for p in _icon_candidates if os.path.isfile(p)), None)
+if ICON is None:
+    # Binary files cannot be pushed via the GitHub connector; the icon is
+    # embedded base64 in src/client_qt/app_icon.py. Materialize it here.
+    try:
+        import base64 as _b64
+        import sys as _sys
+        _sys.path.insert(0, SRC_DIR)
+        from client_qt.app_icon import ICON_ICO_B64
+        _gen = os.path.join(SPECPATH, "icon.ico")
+        with open(_gen, "wb") as _f:
+            _f.write(_b64.b64decode(ICON_ICO_B64))
+        ICON = _gen
+    except Exception:
+        ICON = None
 
 # CustomTkinter ships theme JSON assets that must be collected.
 from PyInstaller.utils.hooks import collect_data_files

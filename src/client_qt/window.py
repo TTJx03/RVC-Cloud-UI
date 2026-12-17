@@ -173,6 +173,13 @@ class MainWindow(QMainWindow):
         self.b = self.backend
         self.s = self.b.state
         self.setWindowTitle("RVC Cloud — 云端实时变声")
+        try:
+            from client_qt.app_icon import icon_png_bytes
+            _pix = QPixmap(); _pix.loadFromData(icon_png_bytes())
+            if not _pix.isNull():
+                self.setWindowIcon(QIcon(_pix))
+        except Exception:
+            pass
         self.resize(1220, 780)
         self.setMinimumSize(1020, 640)
         self._theme_mode = "dark"
@@ -269,10 +276,20 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(nav)
         lay.setContentsMargins(12, 14, 12, 12); lay.setSpacing(3)
         logo_row = QHBoxLayout(); logo_row.setSpacing(8)
-        # Brand mark placeholder (pink dot); swap for the user .ico later.
-        mark = QLabel("◉"); mark.setObjectName("LogoMark")
+        mark = QLabel(); mark.setObjectName("LogoMark")
         mark.setFixedSize(32, 32)
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        try:
+            from client_qt.app_icon import icon_png_bytes
+            _pix = QPixmap(); _pix.loadFromData(icon_png_bytes())
+            if not _pix.isNull():
+                mark.setPixmap(_pix.scaled(
+                    32, 32, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+            else:
+                mark.setText("◉")
+        except Exception:
+            mark.setText("◉")
         logo_row.addWidget(mark)
         titles = QVBoxLayout(); titles.setSpacing(0)
         logo = QLabel("RVC Cloud"); logo.setObjectName("Logo")
