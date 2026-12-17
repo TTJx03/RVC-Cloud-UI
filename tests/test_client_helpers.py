@@ -60,6 +60,15 @@ class TestPresetsAndParams(unittest.TestCase):
                     "extra_frame", "crossfade", "sola_search_window"):
             self.assertIn(key, keys)
 
+    def test_preset_extra_context_generous_everywhere(self):
+        # Extra context drives clarity at ~no latency cost, so no
+        # preset may starve it (本地同款 1.4 s is the reference).
+        expected = {"极低延迟": 0.5, "低延迟": 0.8, "平衡": 1.0,
+                    "本地同款": 1.4, "抗抖动": 1.4, "音质优先": 1.5}
+        for name, extra in expected.items():
+            self.assertEqual(
+                PRESETS[name]["extra_inference_time"], extra, name)
+
     def test_presets_apply_and_keep_voice_params(self):
         params = dict(DEFAULT_PARAMS, pitch_semitones=12.0, index_rate=0.5)
         for name, values in PRESETS.items():
@@ -79,6 +88,11 @@ class TestPresetsAndParams(unittest.TestCase):
         applied = apply_preset(dict(DEFAULT_PARAMS), "自动调优", rtt_ms=10)
         self.assertEqual(applied["sample_length"],
                          PRESETS["极低延迟"]["sample_length"])
+        # Small-block presets keep a wide SOLA crossfade/search:
+        # narrow values sounded effect-like live (2026-12-17).
+        for name in ("极低延迟", "低延迟"):
+            self.assertGreaterEqual(PRESETS[name]["crossfade"], 0.05)
+            self.assertGreaterEqual(PRESETS[name]["sola_search_window"], 20.0)
 
     def test_clamp_and_f0(self):
         clamped = clamp_params({"pitch_semitones": 999, "index_rate": -1,

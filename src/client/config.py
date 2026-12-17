@@ -104,12 +104,17 @@ DEFAULT_PARAMS: Dict[str, float] = {p["key"]: p["default"] for p in PARAM_DEFS}
 # So every preset carries generous context; presets differ mainly
 # in sample_length (block latency), not in clarity.
 PRESETS: Dict[str, Dict[str, float]] = {
+    # crossfade/search stay wide even for small blocks: live
+    # 2026-12-17, 极低延迟 with crossfade 0.01/search 5 ms sounded
+    # effect-like, widening to 0.05/20 ms fixed it at the same
+    # 0.05 s sample length.  The wider future window costs ~55 ms
+    # emission delay, still far below the 平衡 block latency.
     "极低延迟": {"sample_length": 0.05, "extra_inference_time": 0.5,
-                 "fade_in_out": 5.0, "extra_frame": 0.0,
-                 "crossfade": 0.01, "sola_search_window": 5.0},
+                 "fade_in_out": 20.0, "extra_frame": 0.0,
+                 "crossfade": 0.05, "sola_search_window": 20.0},
     "低延迟": {"sample_length": 0.1, "extra_inference_time": 0.8,
-               "fade_in_out": 10.0, "extra_frame": 1.0,
-               "crossfade": 0.02, "sola_search_window": 10.0},
+               "fade_in_out": 20.0, "extra_frame": 1.0,
+               "crossfade": 0.05, "sola_search_window": 20.0},
     "平衡": {"sample_length": 0.25, "extra_inference_time": 1.0,
              "fade_in_out": 20.0, "extra_frame": 2.0,
              "crossfade": 0.05, "sola_search_window": 20.0},

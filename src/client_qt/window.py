@@ -466,7 +466,12 @@ class MainWindow(QMainWindow):
         self.articulation_record_button.setToolTip(
             "连接云端后点此对本地麦克风说话约 5 秒, 录完自动上传云端; "
             "打开「启用咬字算法」(需额外推理时长 > 0) 后选择模型开始变声")
-        self.articulation_status = _label("未录制干声", muted=True)
+        # Reflect a previously recorded pad instead of always
+        # claiming none exists after a restart.
+        _pad = adapter.default_config_path().parent / "articulation_pad.wav"
+        self.articulation_status = _label(
+            "已录制干声 (本地)" if _pad.is_file() else "未录制干声",
+            muted=True)
         body.addWidget(_row(self.wasapi_check,
                             _btn("刷新设备", lambda: self.refresh_devices()),
                             self.articulation_check,
@@ -593,6 +598,12 @@ class MainWindow(QMainWindow):
 
     def _articulation_toggled(self, value):
         self.s["articulation_enabled"] = bool(value)
+        # Persist immediately: saving only on close lost the switch
+        # when the PC restarted with the client open (2026-12-17).
+        try:
+            self.b.save_config_file()
+        except (OSError, ValueError):
+            pass
         self._on_param_changed()
 
     # ------------------------------------------------------------- cloud page
