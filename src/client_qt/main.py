@@ -50,6 +50,16 @@ def smoke_test() -> int:
     assert window.s["cloud_package_url"].endswith("RVC20260718NvidiaEA.7z")
     assert window.s["cloud_host"] == "connect.example.com"
     assert window.s["cloud_password"] == "session-secret"
+    # Articulation switch defaults OFF on first run (user opt-in).
+    assert window.articulation_check.isChecked() is False
+    assert window.b.current_server_config()["articulation_enabled"] is False
+    # Model upload progress bar parses progress status messages.
+    window.set_status("__upload_progress__:42:22.1:52.7:SuanNai.pth")
+    assert window.upload_progress_bar.value() == 42
+    assert not window.upload_progress_bar.isHidden()
+    assert "22.1 / 52.7 MB" in window.upload_progress_label.text()
+    window._hide_upload_progress()
+    assert window.upload_progress_bar.isHidden()
     # Articulation switch rides CONFIG + persisted config.
     window.articulation_check.setChecked(True)
     assert window.b.current_server_config()["articulation_enabled"] is True

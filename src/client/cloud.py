@@ -80,15 +80,21 @@ MODELSCOPE_PACKAGES: Dict[str, Dict[str, str]] = {
 }
 
 
-# Prebuilt environment pack: tarball of a verified .venv (234 MB for
-# py3.10/cu118) so a fresh deploy skips the pip phase entirely.  Only
-# the normal-Nvidia (cu118) pack exists so far; the 50-series image
-# (cu128/py312) needs its own pack, so its default is empty (= pip).
+# Prebuilt environment pack: tarball of a verified .venv (282.7 MB
+# for py3.10/cu118, includes av + ffmpeg) so a fresh deploy skips
+# the pip phase entirely.  Only the normal-Nvidia (cu118) pack
+# exists so far; the 50-series image (cu128/py312) needs its own
+# pack, so its default is empty (= pip).  The expected SHA256 is
+# checked after download: on 2026-12-17 ModelScope still served the
+# previous pack without av, which silently cost a ~2 min pip补装.
 ENV_PACK_URL_NORMAL = (
     "https://www.modelscope.cn/models/TTJX03/rvc-windows-packages"
     "/resolve/master/rvc-env-py310-cu118.tar.gz"
 )
 ENV_PACK_FILENAME_NORMAL = "rvc-env-py310-cu118.tar.gz"
+ENV_PACK_SHA256_NORMAL = (
+    "56ae08e4f7551a28045b92dcc212c7d33c71ee3b712686474f3548775e97fdda"
+)
 
 # Defaults shipped by earlier builds.  A saved config holding one of
 # these is NOT a user edit: the EA packages were re-uploaded as .7z
@@ -1788,6 +1794,18 @@ def _try_env_pack(client, install_dir: str, env_pack: Dict[str, str],
             log(f"警告: 环境包下载失败 (退出码 {code}), 回退 pip 安装依赖。"
                 f"\n{tail[-800:]}")
             return False
+        if env_pack["url"] == ENV_PACK_URL_NORMAL:
+            # A stale pack on the host must be loud, not a silent
+            # pip补装 minutes later.  Mismatch still proceeds: the
+            # import check + pip fallback below repair it.
+            code, out, _err = _run(
+                client, f"sha256sum {shlex.quote(archive)}", timeout=300)
+            digest = out.split()[0] if code == 0 and out.split() else ""
+            if digest != ENV_PACK_SHA256_NORMAL:
+                log("警告: 环境包哈希与预期不一致, 托管站上的环境包"
+                    "可能不是最新版 (缺模块时将自动 pip 补装, "
+                    f"部署会变慢)。实际 {digest[:16] or '未知'}…, "
+                    f"预期 {ENV_PACK_SHA256_NORMAL[:16]}…")
         log(f"解压环境包 {filename} -> {install_dir}/.venv …")
         code, tail = _run_streaming(
             client, build_env_pack_extract_command(install_dir, archive),

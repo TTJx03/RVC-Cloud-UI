@@ -2563,10 +2563,17 @@ class RVCLinkApp(ctk.CTk):
             self._jitter.set_block_ms(
                 len(pcm) / 2 / self._out_rate * 1000.0)
         with self._out_lock:
+            buffered_ahead_ms = (
+                len(self._out_buffer) / 2 / self._out_rate * 1000.0
+                if self._out_rate > 0 else 0.0)
             # Jitter buffer: adaptive target (300-500 ms, at least
             # one block), hard-trim oldest audio beyond the
             # block-aware ceiling rather than playing seconds late.
             self._out_buffer.extend(pcm)
+            # Phase-1 timing only; playback behaviour unchanged.
+            note = getattr(self.client, "note_playback_enqueue", None)
+            if callable(note):
+                note(meta.get("seq"), buffered_ahead_ms)
             if trim_playback_buffer(self._out_buffer, self._out_rate,
                                     target_ms=self._jitter.target_ms,
                                     max_ms=self._jitter.max_ms):

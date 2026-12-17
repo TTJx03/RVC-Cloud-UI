@@ -428,6 +428,16 @@ class MainWindow(QMainWindow):
             _btn("删除", self.delete_selected_model, "danger"),
             _btn("打开目录", self.open_models_dir),
             _btn("刷新云端模型", self.refresh_remote_models)))
+        # Visible upload progress (was status-bar text only, easy to
+        # miss during a multi-minute model upload).
+        self.upload_progress_label = _label("", muted=True)
+        self.upload_progress_bar = QProgressBar()
+        self.upload_progress_bar.setRange(0, 100)
+        self.upload_progress_bar.setValue(0)
+        self.upload_progress_label.hide()
+        self.upload_progress_bar.hide()
+        body.addWidget(self.upload_progress_label)
+        body.addWidget(self.upload_progress_bar)
         lay.addWidget(card)
 
         card, body = _card("音频设备与咬字")
@@ -701,7 +711,25 @@ class MainWindow(QMainWindow):
         self._debounce.timeout.connect(self._flush_param_change)
 
     def set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        if text.startswith("__upload_progress__:"):
+            # __upload_progress__:<pct>:<sent_mb>:<total_mb>:<name>
+            parts = text.split(":", 4)
+            if len(parts) == 5:
+                _tag, pct, sent_mb, total_mb, name = parts
+                self.upload_progress_label.setText(
+                    f"正在上传 {name}   {sent_mb} / {total_mb} MB   {pct}%")
+                self.upload_progress_bar.setValue(int(pct))
+                self.upload_progress_label.show()
+                self.upload_progress_bar.show()
+                self.status_label.setText(f"上传 {name}: {pct}%")
+                return
+        self.status_label.setText(text)
+
+    def _hide_upload_progress(self):
+        self.upload_progress_label.hide()
+        self.upload_progress_bar.hide()
+        self.upload_progress_bar.setValue(0)
 
     def _info(self, title, text):
         QMessageBox.information(self, title, text)
@@ -1007,13 +1035,16 @@ class MainWindow(QMainWindow):
             for path in files:
                 def progress(sent, total, name=path.name):
                     pct = sent * 100 // max(total, 1)
-                    self.b.status.emit(f"上传 {name}: {pct}%")
+                    self.b.status.emit(
+                        f"__upload_progress__:{pct}:"
+                        f"{sent / 1048576:.1f}:{total / 1048576:.1f}:{name}")
                 client.upload_model(path, progress=progress)
             models = client.request_models()
             state = client.set_model(entry["name"]) if then_use else None
             return models, state
 
         def done(result):
+            self._hide_upload_progress()
             models, state = result
             self._set_remote_models(models)
             if state is not None:
@@ -1024,7 +1055,9 @@ class MainWindow(QMainWindow):
 
         label = f"上传模型 {entry['name']}"
         self.ensure_tunnel_then(
-            label, lambda: self.run_cloud_action(label, work, on_done=done))
+            label, lambda: self.run_cloud_action(
+                label, work, on_done=done,
+                on_error_extra=self._hide_upload_progress))
 
     def use_selected_model(self):
         entry = self._selected_model_entry()
@@ -1607,8 +1640,18 @@ class MainWindow(QMainWindow):
         def _finish():
             self._articulation_recording = False
             self.articulation_record_button.setEnabled(True)
+            # Capture cancel BEFORE closing: QDialog.close() emits
+            # rejected, which sets cancel — checking afterwards made
+            # every completed recording report "录制已取消" (live
+            # 2026-12-17).  Only the 取消 button / window X (before
+            # recording completes) counts as a user cancel.
+            cancelled = cancel.is_set()
+            try:
+                dialog.rejected.disconnect()
+            except Exception:
+                pass
             dialog.close()
-            if cancel.is_set():
+            if cancelled:
                 self.articulation_status.setText("录制已取消")
                 self.set_status("干声录制已取消")
                 return
@@ -1627,6 +1670,27 @@ class MainWindow(QMainWindow):
                 self.set_status(note)
             pcm = b"".join(chunks)[:cur_total * 2]
             peak_db = legacy.pcm16_peak_dbfs(pcm)
+            seconds = len(pcm) / 2 / max(cur_rate, 1)
+            # Detection before upload: an incomplete take or silence
+            # must never reach the cloud as a valid pad.
+            if seconds < legacy.ARTICULATION_RECORD_SECONDS - 1.0:
+                self.articulation_status.setText(
+                    f"录制不完整 (仅 {seconds:.1f} 秒), 未上传, 请重录")
+                self._warn("录制干声",
+                           f"只录到 {seconds:.1f} 秒 (需要约 "
+                           f"{legacy.ARTICULATION_RECORD_SECONDS:.0f} 秒), "
+                           "未上传云端。\n请检查麦克风后重新录制。")
+                return
+            if peak_db < -50.0:
+                self.articulation_status.setText(
+                    f"没录到声音 ({seconds:.1f} 秒, 峰值 {peak_db:.0f} dBFS), "
+                    "未上传")
+                self._warn("录制干声",
+                           f"录了 {seconds:.1f} 秒但几乎没有声音 "
+                           f"(峰值 {peak_db:.0f} dBFS), 未上传云端。\n"
+                           "请确认选对麦克风、没有静音, 靠近麦克风"
+                           "连续说话重录。")
+                return
             if peak_db < legacy.ARTICULATION_QUIET_PEAK_DBFS:
                 if not self._ask(
                         "干声太安静",
@@ -1643,10 +1707,14 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 self._error("录制干声失败", f"保存干声失败: {exc}")
                 return
-            self.articulation_status.setText("录制完成, 正在上传云端…")
+            self.articulation_status.setText(
+                f"录制完成 ({seconds:.1f} 秒, 峰值 {peak_db:.0f} dBFS), "
+                "正在上传云端…")
 
             def _uploaded(remote):
-                self.articulation_status.setText("干声已上传云端 ✓")
+                self.articulation_status.setText(
+                    f"干声已上传云端 ✓ ({seconds:.1f} 秒, "
+                    f"峰值 {peak_db:.0f} dBFS)")
                 self._info("录制干声",
                            f"干声已上传到云端:\n{remote}\n\n"
                            "勾选「启用咬字算法」后开始变声即可生效。")
@@ -1676,9 +1744,14 @@ class MainWindow(QMainWindow):
             cur_total = used.get("total_frames", total_frames)
             elapsed = min(recorded[0] / cur_rate,
                           legacy.ARTICULATION_RECORD_SECONDS)
+            live_peak = (legacy.pcm16_peak_dbfs(chunks[-1])
+                         if chunks else -120.0)
             progress_text.setText(
                 f"已录制 {elapsed:.1f} 秒   剩余 "
-                f"{max(0, int(round(legacy.ARTICULATION_RECORD_SECONDS - elapsed)))} 秒")
+                f"{max(0, int(round(legacy.ARTICULATION_RECORD_SECONDS - elapsed)))} 秒"
+                f"   当前峰值 {live_peak:.0f} dBFS"
+                + ("   (没声音? 检查麦克风)" if elapsed > 1.0
+                   and live_peak < -50.0 else ""))
             bar.setValue(int(min(recorded[0], cur_total)
                              / max(cur_total, 1) * 100))
 

@@ -170,7 +170,7 @@ class TestInstallFlow(unittest.TestCase):
     def _run_install(self, probe, requirements, pip_results,
                      import_outputs, venv_exists=False,
                      fcpe_results=None, env_pack_url="",
-                     env_results=None):
+                     env_results=None, env_sha=None):
         client = _FakeClient()
         logs = []
         fcpe_iter = iter(fcpe_results or [])
@@ -187,6 +187,9 @@ class TestInstallFlow(unittest.TestCase):
                 return 0, requirements, ""
             if "MISSING" in command:  # import check script
                 return 0, import_outputs.pop(0), ""
+            if command.startswith("sha256sum "):
+                digest = env_sha or cloud.ENV_PACK_SHA256_NORMAL
+                return 0, f"{digest}  archive.tar.gz\n", ""
             raise AssertionError(command)
 
         pip_iter = iter(pip_results)
@@ -321,6 +324,21 @@ class TestInstallFlow(unittest.TestCase):
         self.assertTrue(any("环境包" in line and "跳过 pip" in line
                             for line in logs))
         self.assertTrue(any("环境包阶段结束" in line for line in logs))
+
+    def test_env_pack_stale_hash_warns_loudly(self):
+        # 2026-12-17: ModelScope served the old pack without av;
+        # deploy silently spent ~2 min on pip补装.
+        ok, _status, _client, logs = self._run_install(
+            probe="3.10.8 2.1.2+cu118",
+            requirements="faiss-cpu==1.16.1\n",
+            pip_results=[],
+            import_outputs=["OK faiss\nOK torchfcpe\n"],
+            env_pack_url=cloud.ENV_PACK_URL_NORMAL,
+            env_results=[(0, "downloaded"), (0, "extracted")],
+            env_sha="1ffc61fdaa231de29b455f83d6b5f622be86634e2e87c447e32fc61fc73dc579")
+        self.assertTrue(ok)
+        self.assertTrue(any("环境包哈希与预期不一致" in line
+                            for line in logs))
 
     def test_env_pack_download_failure_falls_back_to_pip(self):
         ok, _status, client, logs = self._run_install(

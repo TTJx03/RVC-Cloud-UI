@@ -208,6 +208,12 @@ class PassthroughEngine:
             return shifted[:n]
         return np.pad(shifted, (0, n - shifted.size))
 
+    def preload(self) -> None:
+        """Nothing to preload (stateless passthrough)."""
+
+    def reset_stream(self) -> None:
+        """No streaming state to reset (stateless passthrough)."""
+
     def close(self) -> None:
         pass
 

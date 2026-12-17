@@ -959,6 +959,37 @@ class RVCPackageEngine:
         loudness = float(config.get("loudness_factor", 1.0) or 1.0)
         return (out * loudness).astype(np.float32)
 
+    def preload(self) -> None:
+        """Import the pipeline class ahead of the first audio block.
+
+        First-block lazy import took ~4 s live (torch/faiss/infer),
+        during which realtime blocks filled the bounded input queue
+        and the oldest were dropped.  The package ships no model, so
+        model selection cannot be relied on to warm this up first;
+        the server calls this in a background thread at startup.
+        Model construction/warmup still happens in set_model.
+        """
+        with self._lock:
+            self._ensure_loaded()
+
+    def reset_stream(self) -> None:
+        """Clear per-stream state for a new session (phase 1).
+
+        Rolling context, SOLA buffer, gate/de-esser envelopes and
+        articulation priming belong to one realtime stream; a
+        reconnected session must re-prime instead of concatenating
+        onto the previous session's audio.  Model, pipeline and all
+        inference parameters are untouched.
+        """
+        with self._lock:
+            self._buffer_16k = np.zeros(0, dtype=np.float32)
+            self._sola_buffer = None
+            self._sola_key = None
+            self._gate.reset()
+            self._deesser.reset()
+            self._articulation_primed = False
+            self._articulation_active = False
+
     def close(self) -> None:
         close = getattr(self._pipeline, "close", None)
         if callable(close):

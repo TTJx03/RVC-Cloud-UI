@@ -1,0 +1,118 @@
+{
+  "label": "baseline-pre-phase1",
+  "synthetic": true,
+  "note": "fake engine sleep; architecture only, not real RVC inference or audio quality",
+  "results": [
+    {
+      "scenario": "normal",
+      "engine_delay_ms": 20.0,
+      "blocks_sent": 20,
+      "blocks_out": 20,
+      "seqs_out": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20
+      ],
+      "ordered": true,
+      "ping_rtt_ms": 20.821,
+      "block_latency_ms": {
+        "p50": 20.775,
+        "p95": 20.973,
+        "max": 21.045
+      },
+      "drain_after_last_send_ms": 20.973,
+      "last_stats_pipeline": null
+    },
+    {
+      "scenario": "burst_then_ping",
+      "engine_delay_ms": 50.0,
+      "blocks_sent": 10,
+      "blocks_out": 10,
+      "seqs_out": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "ordered": true,
+      "ping_rtt_ms": 504.413,
+      "block_latency_ms": {
+        "p50": 252.557,
+        "p95": 504.402,
+        "max": 504.402
+      },
+      "drain_after_last_send_ms": 504.402,
+      "last_stats_pipeline": null
+    },
+    {
+      "scenario": "sustained_overload",
+      "engine_delay_ms": 80.0,
+      "blocks_sent": 30,
+      "blocks_out": 30,
+      "seqs_out": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30
+      ],
+      "ordered": true,
+      "ping_rtt_ms": null,
+      "block_latency_ms": {
+        "p50": 923.329,
+        "p95": 1765.951,
+        "max": 1826.312
+      },
+      "drain_after_last_send_ms": 1826.312,
+      "last_stats_pipeline": null
+    }
+  ]
+}

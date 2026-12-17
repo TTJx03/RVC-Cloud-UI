@@ -87,6 +87,11 @@ class RVCClient:
         self._waiters: Dict[int, list] = {}
         self._waiters_lock = threading.Lock()
         self._ping_seq = 0
+        # Phase-1 per-block timing (client monotonic clock only; the
+        # server reports its own durations, clocks are never mixed).
+        self._audio_send_mono: Dict[int, float] = {}
+        self.last_audio_timing: dict = {}
+        self.audio_timing_history: list = []
 
     # -- lifecycle -----------------------------------------------------------
     @property
@@ -236,10 +241,30 @@ class RVCClient:
 
     def send_audio(self, pcm: bytes, seq: int, sample_rate: int = 48000) -> None:
         self._require_connected()
+        # Stamp before the send so the round trip includes socket write.
+        self._audio_send_mono[int(seq)] = time.perf_counter()
+        if len(self._audio_send_mono) > 512:
+            for old in sorted(self._audio_send_mono)[:-512]:
+                del self._audio_send_mono[old]
         self._send(proto.AUDIO_IN, {
             "seq": seq, "sample_rate": sample_rate, "channels": 1,
             "client_ts": time.time(),
         }, pcm)
+
+    def note_playback_enqueue(self, seq, buffered_ms: float) -> None:
+        """Record jitter-buffer enqueue for one block (app callback).
+
+        ``buffered_ms`` is audio already queued ahead of this block, so
+        the estimated wait before its first sample plays is that much
+        (exact per-sample playback start is not reliably measurable
+        once blocks merge in the byte buffer, and is not claimed).
+        """
+        timing = self.last_audio_timing
+        if timing.get("seq") != seq:
+            return
+        timing["playback_enqueue_mono"] = time.perf_counter()
+        timing["buffered_ahead_ms"] = round(float(buffered_ms), 3)
+        timing["estimated_playback_wait_ms"] = round(float(buffered_ms), 3)
 
     # -- internals -------------------------------------------------------------
     def _require_connected(self) -> None:
@@ -335,6 +360,21 @@ class RVCClient:
 
     def _dispatch(self, msg_type: int, meta: dict, binary: bytes) -> None:
         if msg_type == proto.AUDIO_OUT:
+            recv_mono = time.perf_counter()
+            seq = meta.get("seq")
+            sent_mono = (self._audio_send_mono.pop(int(seq), None)
+                         if isinstance(seq, int) else None)
+            self.last_audio_timing = {
+                "seq": seq,
+                "session_id": meta.get("session_id"),
+                "client_roundtrip_ms": (
+                    round((recv_mono - sent_mono) * 1000.0, 3)
+                    if sent_mono is not None else None),
+                "client_receive_mono": recv_mono,
+                "server_timing": meta.get("timing") or {},
+            }
+            self.audio_timing_history.append(self.last_audio_timing)
+            del self.audio_timing_history[:-512]
             if self.on_audio:
                 self.on_audio(meta, binary)
             return

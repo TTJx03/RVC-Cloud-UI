@@ -25,6 +25,7 @@ NumPy passthrough so the streaming chain is testable anywhere.
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import hmac
 import logging
@@ -55,6 +56,239 @@ DEFAULT_SAMPLE_RATE = 48000
 MODEL_EXTENSIONS = {".pth", ".index"}
 MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024  # 2 GiB ceiling for one model file
 STATS_EVERY_N_FRAMES = 50
+# Phase-1 producer/consumer decoupling.  One cloud instance serves one
+# user / one realtime stream, so each connection gets exactly one
+# inference worker.  Queues are bounded in *blocks*; at the 本地同款
+# 0.26 s block, 12 blocks ≈ 3.1 s of audio — far beyond normal jitter
+# (inference ~21 ms vs a 260 ms block), so dropping only ever triggers
+# under sustained overload, where the queued audio is already stale
+# beyond the client's jitter buffer.  Drops are counted, logged and
+# reported in STATS, never silent.
+DEFAULT_AUDIO_QUEUE_BLOCKS = 12
+TIMING_HISTORY = 512
+
+
+def _percentile(values, pct: float):
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1,
+              max(0, int(round(pct / 100.0 * (len(ordered) - 1)))))
+    return round(float(ordered[idx]), 3)
+
+
+def _summarise(values) -> dict:
+    vals = list(values)
+    if not vals:
+        return {"count": 0, "p50": None, "p95": None, "p99": None,
+                "max": None}
+    return {
+        "count": len(vals),
+        "p50": _percentile(vals, 50),
+        "p95": _percentile(vals, 95),
+        "p99": _percentile(vals, 99),
+        "max": round(float(max(vals)), 3),
+    }
+
+
+class _JobQueue:
+    """Bounded FIFO for audio jobs + control jobs (phase 1).
+
+    Audio jobs are droppable oldest-first when the queue is full so a
+    producer never blocks on a slow consumer; control jobs (model
+    switch/delete) are never dropped and keep their FIFO position
+    relative to audio, which preserves ordering semantics.  Backlog is
+    tracked in blocks *and* milliseconds of audio.
+    """
+
+    def __init__(self, capacity: int):
+        self.capacity = max(1, int(capacity))
+        self._items = collections.deque()
+        self._cond = threading.Condition()
+        self.peak_depth = 0
+        self.dropped = 0
+
+    def put_audio(self, job: dict) -> list:
+        """Enqueue an audio job; return dropped oldest audio jobs."""
+        dropped = []
+        with self._cond:
+            while self._audio_depth_locked() >= self.capacity:
+                victim = next((j for j in self._items
+                               if j.get("kind") == "audio"), None)
+                if victim is None:
+                    break
+                self._items.remove(victim)
+                dropped.append(victim)
+            self._items.append(job)
+            self.dropped += len(dropped)
+            self.peak_depth = max(self.peak_depth, len(self._items))
+            self._cond.notify()
+        return dropped
+
+    def put_control(self, job: dict) -> None:
+        with self._cond:
+            self._items.append(job)
+            self.peak_depth = max(self.peak_depth, len(self._items))
+            self._cond.notify()
+
+    def get(self, timeout: float = 0.2):
+        with self._cond:
+            if not self._items:
+                self._cond.wait(timeout)
+            if self._items:
+                return self._items.popleft()
+            return None
+
+    def discard_all(self) -> list:
+        with self._cond:
+            items = list(self._items)
+            self._items.clear()
+            return items
+
+    def _audio_depth_locked(self) -> int:
+        return sum(1 for j in self._items if j.get("kind") == "audio")
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            audio = [j for j in self._items if j.get("kind") == "audio"]
+            return {
+                "depth": len(self._items),
+                "audio_depth": len(audio),
+                "capacity_blocks": self.capacity,
+                "backlog_ms": round(
+                    sum(j.get("duration_ms", 0.0) for j in audio), 1),
+                "peak_depth": self.peak_depth,
+                "dropped": self.dropped,
+            }
+
+
+class _OutQueue:
+    """Bounded audio lane + priority control lane for the sender.
+
+    Control frames (PONG/STATS/MODEL_STATE/ERROR…) overtake queued
+    audio so RTT measurement and state replies are not stuck behind a
+    backlog; audio frames keep strict FIFO order among themselves.
+    The audio lane drops oldest when full so the inference worker
+    never blocks on a slow TCP send.
+    """
+
+    def __init__(self, capacity: int):
+        self.capacity = max(1, int(capacity))
+        self._audio = collections.deque()
+        self._control = collections.deque()
+        self._cond = threading.Condition()
+        self.peak_depth = 0
+        self.dropped = 0
+
+    def put_audio(self, frame: dict) -> list:
+        dropped = []
+        with self._cond:
+            while len(self._audio) >= self.capacity:
+                dropped.append(self._audio.popleft())
+            self._audio.append(frame)
+            self.dropped += len(dropped)
+            self.peak_depth = max(self.peak_depth, len(self._audio))
+            self._cond.notify()
+        return dropped
+
+    def put_control(self, frame: dict) -> None:
+        with self._cond:
+            self._control.append(frame)
+            self._cond.notify()
+
+    def get(self, timeout: float = 0.2):
+        with self._cond:
+            if not self._control and not self._audio:
+                self._cond.wait(timeout)
+            if self._control:
+                return self._control.popleft()
+            if self._audio:
+                return self._audio.popleft()
+            return None
+
+    def discard_all(self) -> list:
+        with self._cond:
+            items = list(self._control) + list(self._audio)
+            self._control.clear()
+            self._audio.clear()
+            return items
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            return {
+                "depth": len(self._audio),
+                "control_depth": len(self._control),
+                "capacity_blocks": self.capacity,
+                "backlog_ms": round(
+                    sum(f.get("duration_ms", 0.0) for f in self._audio), 1),
+                "peak_depth": self.peak_depth,
+                "dropped": self.dropped,
+            }
+
+
+class _PipelineStats:
+    """Per-session counters + per-block server-side timing history.
+
+    All durations are server-monotonic milliseconds.  Client and server
+    monotonic clocks are never subtracted from each other; the client
+    measures its own round trip and the server reports only durations
+    measured inside the server.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.received = 0
+        self.processed = 0
+        self.sent = 0
+        self.dropped_input = 0
+        self.dropped_output = 0
+        self.discarded_on_stop = 0
+        self.inference_errors = 0
+        self.send_errors = 0
+        self.seq_gap_blocks = 0
+        self.seq_duplicates = 0
+        self.seq_out_of_order = 0
+        self.overload_events = 0
+        self._queue_wait_ms = collections.deque(maxlen=TIMING_HISTORY)
+        self._inference_ms = collections.deque(maxlen=TIMING_HISTORY)
+        self._output_wait_ms = collections.deque(maxlen=TIMING_HISTORY)
+        self._send_ms = collections.deque(maxlen=TIMING_HISTORY)
+        self._server_total_ms = collections.deque(maxlen=TIMING_HISTORY)
+        self.last_block = None
+
+    def record_block(self, timing: dict) -> None:
+        with self._lock:
+            self._queue_wait_ms.append(timing["queue_wait_ms"])
+            self._inference_ms.append(timing["inference_ms"])
+            self._output_wait_ms.append(timing["output_wait_ms"])
+            self._send_ms.append(timing["send_ms"])
+            self._server_total_ms.append(timing["server_total_ms"])
+            self.last_block = dict(timing)
+
+    def snapshot(self, input_q: _JobQueue, output_q: _OutQueue) -> dict:
+        with self._lock:
+            return {
+                "received_blocks": self.received,
+                "processed_blocks": self.processed,
+                "sent_blocks": self.sent,
+                "dropped_input_blocks": self.dropped_input,
+                "dropped_output_blocks": self.dropped_output,
+                "discarded_on_stop_blocks": self.discarded_on_stop,
+                "inference_errors": self.inference_errors,
+                "send_errors": self.send_errors,
+                "seq_gap_blocks": self.seq_gap_blocks,
+                "seq_duplicates": self.seq_duplicates,
+                "seq_out_of_order": self.seq_out_of_order,
+                "overload_events": self.overload_events,
+                "input_queue": input_q.snapshot(),
+                "output_queue": output_q.snapshot(),
+                "queue_wait_ms": _summarise(self._queue_wait_ms),
+                "inference_ms": _summarise(self._inference_ms),
+                "output_wait_ms": _summarise(self._output_wait_ms),
+                "send_ms": _summarise(self._send_ms),
+                "server_total_ms": _summarise(self._server_total_ms),
+                "last_block": self.last_block,
+            }
 
 
 def safe_model_filename(name: str) -> Optional[str]:
@@ -170,12 +404,24 @@ class _Upload:
 
 
 class RVCRequestHandler(socketserver.BaseRequestHandler):
-    """One client connection."""
+    """One client connection = one realtime session (phase 1 pipeline).
+
+    Three threads with strict roles:
+
+    * receiver (this handler thread): TCP recv + protocol parse only.
+      AUDIO_IN is enqueued and the loop immediately continues, so
+      inference can never block network reception.
+    * inference worker (one per session): consumes the bounded input
+      queue in FIFO order; the single stateful engine instance is only
+      ever operated by this thread (plus engine-internal locking for
+      model switches routed through the same queue).
+    * sender: sole socket writer; consumes the bounded output queue.
+      A blocked TCP send stalls only this thread, never inference.
+    """
 
     def setup(self) -> None:
         super().setup()
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._send_lock = threading.Lock()
         self.authenticated = False
         self.config: dict = {}
         self.current_model: Optional[str] = None
@@ -184,15 +430,42 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         self.last_inference_ms = 0.0
         self.last_output_sample_rate = DEFAULT_SAMPLE_RATE
         self.peer = f"{self.client_address[0]}:{self.client_address[1]}"
+        # Phase-1 pipeline state.
+        capacity = getattr(self.server, "audio_queue_blocks",
+                           DEFAULT_AUDIO_QUEUE_BLOCKS)
+        self._in_q = _JobQueue(capacity)
+        self._out_q = _OutQueue(capacity)
+        self._pipe = _PipelineStats()
+        self._stop = threading.Event()
+        self.session_id: Optional[int] = None
+        self._last_seq: Optional[int] = None
+        self._worker = threading.Thread(
+            target=self._worker_loop, name=f"rvc-infer-{self.peer}",
+            daemon=True)
+        self._sender = threading.Thread(
+            target=self._sender_loop, name=f"rvc-send-{self.peer}",
+            daemon=True)
+        self._worker.start()
+        self._sender.start()
 
     # -- helpers -----------------------------------------------------------
     @property
     def server_cfg(self) -> "RVCServer":
         return self.server  # type: ignore[return-value]
 
+    @property
+    def _active(self) -> bool:
+        """True while this session is the server's current session."""
+        return (not self._stop.is_set()
+                and self.session_id is not None
+                and self.server_cfg.is_current_session(self))
+
     def send(self, msg_type: int, meta: Optional[dict] = None, binary: bytes = b"") -> None:
-        with self._send_lock:
-            proto.send_message(self.request, msg_type, meta or {}, binary)
+        """Enqueue a control frame; the sender thread owns the socket."""
+        self._out_q.put_control({
+            "kind": "control", "type": msg_type,
+            "meta": meta or {}, "binary": binary,
+        })
 
     def send_error(self, code: str, message: str) -> None:
         try:
@@ -227,10 +500,172 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             "engine": getattr(self.server_cfg.engine, "name", "unknown"),
             "engine_status": self._engine_status(),
             "server_ts": time.time(),
+            "session_id": self.session_id,
+            "pipeline": self._pipe.snapshot(self._in_q, self._out_q),
         }
         if extra:
             meta.update(extra)
         self.send(proto.STATS, meta)
+
+    # -- pipeline threads ----------------------------------------------------
+    def _worker_loop(self) -> None:
+        """Sole consumer of the input queue; sole engine operator."""
+        while not self._stop.is_set():
+            job = self._in_q.get(timeout=0.2)
+            if job is None:
+                continue
+            if self._stop.is_set() or (
+                    self.session_id is not None and not self._active):
+                # Superseded / closing: old-session work must never run
+                # into the new session's engine state.
+                if job.get("kind") == "audio":
+                    self._pipe.discarded_on_stop += 1
+                continue
+            if job.get("kind") == "control":
+                try:
+                    job["fn"]()
+                except Exception:  # noqa: BLE001 - worker must survive
+                    log.exception("control job failed (%s)", self.peer)
+                continue
+            self._process_audio_job(job)
+
+    def _process_audio_job(self, job: dict) -> None:
+        meta, binary = job["meta"], job["binary"]
+        sample_rate = job["sample_rate"]
+        infer_start = time.perf_counter()
+        try:
+            pcm_out, stats = run_engine(
+                self.server_cfg.engine, binary, job["config"], sample_rate
+            )
+        except Exception as exc:
+            self._pipe.inference_errors += 1
+            log.exception("engine processing failed")
+            self.send_error("engine_error", f"音频处理失败: {exc}")
+            return
+        infer_end = time.perf_counter()
+        if self._stop.is_set() or not self._active:
+            self._pipe.discarded_on_stop += 1
+            return
+        self.audio_frames += 1
+        self._pipe.processed += 1
+        self.last_inference_ms = float(stats.get("inference_ms", 0.0))
+        try:
+            out_rate = int(stats.get("sample_rate") or sample_rate)
+        except (TypeError, ValueError):
+            out_rate = sample_rate
+        self.last_output_sample_rate = out_rate
+        timing = {
+            "seq": meta.get("seq"),
+            "session_id": self.session_id,
+            "queue_wait_ms": round(
+                (infer_start - job["queue_enter_mono"]) * 1000.0, 3),
+            "inference_ms": round(self.last_inference_ms, 3),
+            "engine_wall_ms": round((infer_end - infer_start) * 1000.0, 3),
+        }
+        out_meta = {
+            "seq": meta.get("seq"),
+            "sample_rate": out_rate,
+            "input_sample_rate": sample_rate,
+            "channels": 1,
+            "inference_ms": self.last_inference_ms,
+            "server_ts": time.time(),
+            "client_ts": meta.get("client_ts"),
+            "session_id": self.session_id,
+            "timing": timing,
+        }
+        # Forward engine stats the client already displays (input level
+        # meter, articulation honesty) without changing their meaning.
+        for key in ("input_rms_db", "gate_gain", "deesser_gain",
+                    "articulation_enabled", "articulation_active"):
+            if key in stats:
+                out_meta[key] = stats[key]
+        frame = {
+            "kind": "audio", "type": proto.AUDIO_OUT, "meta": out_meta,
+            "binary": pcm_out, "duration_ms": job["duration_ms"],
+            "receive_mono": job["receive_mono"],
+            "output_queue_enter_mono": time.perf_counter(),
+            "timing": timing,
+        }
+        dropped = self._out_q.put_audio(frame)
+        if dropped:
+            self._pipe.dropped_output += len(dropped)
+            self._pipe.overload_events += 1
+            log.warning(
+                "output queue full (%s): dropped %d oldest block(s) "
+                "seq=%s, sender/network is behind inference",
+                self.peer, len(dropped),
+                [d["meta"].get("seq") for d in dropped])
+        if self.audio_frames % STATS_EVERY_N_FRAMES == 0:
+            self.send_stats()
+
+    def _sender_loop(self) -> None:
+        """Sole socket writer; a blocked send stalls only this thread."""
+        while not self._stop.is_set():
+            frame = self._out_q.get(timeout=0.2)
+            if frame is None:
+                continue
+            send_start = time.perf_counter()
+            if frame.get("kind") == "audio":
+                timing = frame["timing"]
+                timing["output_wait_ms"] = round(
+                    (send_start - frame["output_queue_enter_mono"]) * 1000.0,
+                    3)
+                frame["meta"]["timing"] = timing
+            try:
+                proto.send_message(self.request, frame["type"],
+                                   frame["meta"], frame["binary"])
+            except (OSError, proto.ProtocolError) as exc:
+                self._pipe.send_errors += 1
+                log.warning("send failed (%s): %s", self.peer, exc)
+                self._shutdown_socket()
+                return
+            send_end = time.perf_counter()
+            if frame.get("kind") == "audio":
+                self._pipe.sent += 1
+                timing = frame["timing"]
+                self._pipe.record_block({
+                    "seq": timing.get("seq"),
+                    "queue_wait_ms": timing["queue_wait_ms"],
+                    "inference_ms": timing["inference_ms"],
+                    "output_wait_ms": timing["output_wait_ms"],
+                    "send_ms": round((send_end - send_start) * 1000.0, 3),
+                    "server_total_ms": round(
+                        (send_end - frame["receive_mono"]) * 1000.0, 3),
+                })
+
+    def _shutdown_socket(self) -> None:
+        try:
+            self.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def supersede(self) -> None:
+        """A newer authenticated session replaces this one."""
+        log.info("session superseded: %s (session_id=%s)",
+                 self.peer, self.session_id)
+        self._stop.set()
+        self._shutdown_socket()
+
+    def _stop_pipeline(self) -> None:
+        # Let the sender flush pending control frames first (e.g. the
+        # auth_failed ERROR) instead of discarding them unsent.
+        deadline = time.perf_counter() + 0.3
+        while (time.perf_counter() < deadline
+               and self._sender.is_alive()
+               and self._out_q.snapshot()["control_depth"] > 0):
+            time.sleep(0.005)
+        self._stop.set()
+        discarded = self._in_q.discard_all() + self._out_q.discard_all()
+        audio_discarded = sum(1 for j in discarded
+                              if j.get("kind") == "audio")
+        if audio_discarded:
+            self._pipe.discarded_on_stop += audio_discarded
+            log.info("session %s closed, discarded %d queued block(s)",
+                     self.peer, audio_discarded)
+        self._shutdown_socket()
+        for thread in (self._worker, self._sender):
+            if thread is not threading.current_thread():
+                thread.join(timeout=2.0)
 
     # -- main loop -----------------------------------------------------------
     def handle(self) -> None:
@@ -238,10 +673,11 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         try:
             while True:
                 frame = proto.recv_message(self.request)
+                receive_mono = time.perf_counter()
                 if frame is None:
                     break
                 msg_type, meta, binary = frame
-                if not self.dispatch(msg_type, meta, binary):
+                if not self.dispatch(msg_type, meta, binary, receive_mono):
                     break
         except (proto.ProtocolError, ConnectionError, OSError) as exc:
             log.warning("connection %s ended: %s", self.peer, exc)
@@ -249,26 +685,46 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             if self.upload is not None:
                 self.upload.abort()
                 self.upload = None
+            self.server_cfg.unregister_session(self)
+            self._stop_pipeline()
             log.info("connection closed: %s", self.peer)
 
-    def dispatch(self, msg_type: int, meta: dict, binary: bytes) -> bool:
-        """Handle one frame.  Returns False when the connection should close."""
+    def dispatch(self, msg_type: int, meta: dict, binary: bytes,
+                 receive_mono: Optional[float] = None) -> bool:
+        """Handle one frame.  Returns False when the connection should close.
+
+        Receiver-thread work only: parse + enqueue.  Inference and model
+        switches run on the worker; socket writes run on the sender.
+        """
         if msg_type == proto.HELLO:
             return self._on_hello(meta)
         if not self.authenticated:
             self.send_error("auth_required", "请先发送 HELLO 并通过令牌认证")
             return False
 
+        if msg_type == proto.AUDIO_IN:
+            return self._on_audio(meta, binary,
+                                  receive_mono or time.perf_counter())
+        if msg_type == proto.SET_MODEL:
+            # FIFO control job: queued audio keeps the old model, audio
+            # after the switch uses the new one; never concurrent with
+            # inference on the stateful engine.
+            self._in_q.put_control(
+                {"kind": "control",
+                 "fn": lambda m=dict(meta): self._do_set_model(m)})
+            return True
+        if msg_type == proto.MODEL_DELETE:
+            self._in_q.put_control(
+                {"kind": "control",
+                 "fn": lambda m=dict(meta): self._do_model_delete(m)})
+            return True
         handler = {
             proto.CONFIG: self._on_config,
             proto.PING: self._on_ping,
             proto.MODELS_REQ: lambda m, b: self.send_models() or True,
-            proto.SET_MODEL: self._on_set_model,
             proto.UPLOAD_BEGIN: self._on_upload_begin,
             proto.UPLOAD_CHUNK: self._on_upload_chunk,
             proto.UPLOAD_END: self._on_upload_end,
-            proto.MODEL_DELETE: self._on_model_delete,
-            proto.AUDIO_IN: self._on_audio,
             proto.BYE: lambda m, b: False,
         }.get(msg_type)
         if handler is None:
@@ -289,6 +745,22 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         self.authenticated = True
         if isinstance(meta.get("config"), dict):
             self.config = dict(meta["config"])
+        # One instance = one user = one active session.  Registering
+        # supersedes any previous session (its queues are discarded,
+        # its threads stop) and resets streaming state so reconnect
+        # audio never concatenates onto the old session's context.
+        self.session_id = self.server_cfg.register_session(self)
+        # Reset as the worker's first FIFO job: it serialises against
+        # any in-flight inference from the superseded session via the
+        # engine lock, without delaying READY on the receiver thread.
+        def _reset_stream():
+            reset = getattr(self.server_cfg.engine, "reset_stream", None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:  # noqa: BLE001 - never kill worker
+                    log.exception("engine reset_stream failed")
+        self._in_q.put_control({"kind": "control", "fn": _reset_stream})
         self.send(
             proto.READY,
             {
@@ -297,6 +769,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
                 "sample_rate": self.server_cfg.sample_rate,
                 "channels": 1,
                 "sample_format": "int16",
+                "session_id": self.session_id,
                 "engine": getattr(self.server_cfg.engine, "name", "unknown"),
                 "engine_status": self._engine_status(),
                 "models": scan_models(self.server_cfg.models_dir, self.current_model),
@@ -304,6 +777,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
                     "config", "models", "upload", "model_delete",
                     "audio_stream", "ping", "extensions",
                     "output_sample_rate",
+                    "cloud_pipeline_v1", "block_timing",
                 ],
             },
         )
@@ -332,7 +806,8 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         )
         return True
 
-    def _on_set_model(self, meta: dict, _binary: bytes) -> bool:
+    def _do_set_model(self, meta: dict) -> bool:
+        """Worker-thread model switch (FIFO with audio jobs)."""
         name = str(meta.get("name", "")).strip()
         pth, index = find_model_files(self.server_cfg.models_dir, name)
         if pth is None:
@@ -441,7 +916,8 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             self.send_models()
         return True
 
-    def _on_model_delete(self, meta: dict, _binary: bytes) -> bool:
+    def _do_model_delete(self, meta: dict) -> bool:
+        """Worker-thread model delete (FIFO with audio jobs)."""
         name = str(meta.get("name", "")).strip()
         pth, index = find_model_files(self.server_cfg.models_dir, name)
         if pth is None and index is None:
@@ -470,40 +946,52 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         log.info("model deleted %s by %s", removed, self.peer)
         return True
 
-    def _on_audio(self, meta: dict, binary: bytes) -> bool:
-        sample_rate = int(meta.get("sample_rate") or self.server_cfg.sample_rate)
+    def _on_audio(self, meta: dict, binary: bytes,
+                  receive_mono: float) -> bool:
+        """Receiver thread: stamp, sequence-check, enqueue, return.
+
+        Never waits for inference.  Config is snapshotted per block so
+        a CONFIG arriving later cannot retroactively change queued
+        blocks.  On a full input queue the oldest (stalest) audio job
+        is dropped with counter + log + STATS visibility.
+        """
         try:
-            pcm_out, stats = run_engine(
-                self.server_cfg.engine, binary, self.config, sample_rate
-            )
-        except Exception as exc:
-            log.exception("engine processing failed")
-            self.send_error("engine_error", f"音频处理失败: {exc}")
-            return True
-        self.audio_frames += 1
-        self.last_inference_ms = float(stats.get("inference_ms", 0.0))
-        # Actual downlink rate (config output_sample_rate if the
-        # client requested one, else the input rate for old clients).
-        try:
-            out_rate = int(stats.get("sample_rate") or sample_rate)
+            sample_rate = int(meta.get("sample_rate")
+                              or self.server_cfg.sample_rate)
         except (TypeError, ValueError):
-            out_rate = sample_rate
-        self.last_output_sample_rate = out_rate
-        self.send(
-            proto.AUDIO_OUT,
-            {
-                "seq": meta.get("seq"),
-                "sample_rate": out_rate,
-                "input_sample_rate": sample_rate,
-                "channels": 1,
-                "inference_ms": self.last_inference_ms,
-                "server_ts": time.time(),
-                "client_ts": meta.get("client_ts"),
-            },
-            pcm_out,
-        )
-        if self.audio_frames % STATS_EVERY_N_FRAMES == 0:
-            self.send_stats()
+            sample_rate = self.server_cfg.sample_rate
+        seq = meta.get("seq")
+        if isinstance(seq, int):
+            if self._last_seq is not None:
+                if seq == self._last_seq:
+                    self._pipe.seq_duplicates += 1
+                elif seq < self._last_seq:
+                    self._pipe.seq_out_of_order += 1
+                elif seq > self._last_seq + 1:
+                    self._pipe.seq_gap_blocks += seq - self._last_seq - 1
+            self._last_seq = max(seq, self._last_seq or seq)
+        self._pipe.received += 1
+        job = {
+            "kind": "audio",
+            "meta": dict(meta),
+            "binary": binary,
+            "config": dict(self.config),
+            "sample_rate": sample_rate,
+            "receive_mono": receive_mono,
+            "queue_enter_mono": time.perf_counter(),
+            "duration_ms": (len(binary) / 2.0 / sample_rate * 1000.0
+                            if sample_rate > 0 else 0.0),
+        }
+        dropped = self._in_q.put_audio(job)
+        if dropped:
+            self._pipe.dropped_input += len(dropped)
+            self._pipe.overload_events += 1
+            log.warning(
+                "input queue full (%s): dropped %d oldest block(s) "
+                "seq=%s, inference is behind realtime; backlog is "
+                "bounded instead of growing latency without limit",
+                self.peer, len(dropped),
+                [d["meta"].get("seq") for d in dropped])
         return True
 
 
@@ -518,13 +1006,56 @@ class RVCServer(socketserver.ThreadingTCPServer):
         models_dir: Path = Path("models"),
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         engine=None,
+        audio_queue_blocks: int = DEFAULT_AUDIO_QUEUE_BLOCKS,
     ):
         self.token = token
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.sample_rate = sample_rate
         self.engine = engine if engine is not None else create_engine()
+        self.audio_queue_blocks = max(1, int(audio_queue_blocks))
+        # Single active session (one user / one instance / one stream).
+        self._session_lock = threading.Lock()
+        self._session_generation = 0
+        self._active_handler: Optional[RVCRequestHandler] = None
         super().__init__(address, RVCRequestHandler)
+        # Warm the engine's lazy pipeline import in the background so
+        # the first realtime blocks are not queued behind a multi-
+        # second import (the package ships no model, so SET_MODEL
+        # cannot be relied on to happen before streaming).  Failure
+        # is logged, never fatal: inference surfaces it per-block.
+        preload = getattr(self.engine, "preload", None)
+        if callable(preload):
+            threading.Thread(target=self._preload_engine,
+                             name="engine-preload", daemon=True).start()
+
+    def _preload_engine(self) -> None:
+        try:
+            self.engine.preload()
+            log.info("engine preload done")
+        except Exception:
+            log.exception("engine preload failed (will retry on "
+                          "first use)")
+
+    def register_session(self, handler: RVCRequestHandler) -> int:
+        """Make ``handler`` the current session, superseding the old."""
+        with self._session_lock:
+            self._session_generation += 1
+            generation = self._session_generation
+            previous = self._active_handler
+            self._active_handler = handler
+        if previous is not None and previous is not handler:
+            previous.supersede()
+        return generation
+
+    def unregister_session(self, handler: RVCRequestHandler) -> None:
+        with self._session_lock:
+            if self._active_handler is handler:
+                self._active_handler = None
+
+    def is_current_session(self, handler: RVCRequestHandler) -> bool:
+        with self._session_lock:
+            return self._active_handler is handler
 
 
 def create_server(
@@ -534,10 +1065,12 @@ def create_server(
     models_dir: Path = Path("models"),
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     engine=None,
+    audio_queue_blocks: int = DEFAULT_AUDIO_QUEUE_BLOCKS,
 ) -> RVCServer:
     """Build (but do not start) a server; used by tests and main()."""
     return RVCServer((host, port), token=token, models_dir=models_dir,
-                     sample_rate=sample_rate, engine=engine)
+                     sample_rate=sample_rate, engine=engine,
+                     audio_queue_blocks=audio_queue_blocks)
 
 
 def _read_token(args) -> str:
@@ -572,6 +1105,13 @@ def main(argv=None) -> int:
                              "RVC_PACKAGE_ROOT); the package adapter lazily "
                              "loads its pipeline and falls back to "
                              "passthrough with a status reason")
+    parser.add_argument("--audio-queue-blocks", type=int,
+                        default=int(os.environ.get(
+                            "RVC_AUDIO_QUEUE_BLOCKS",
+                            DEFAULT_AUDIO_QUEUE_BLOCKS)),
+                        help="bounded input/output queue capacity in "
+                             "audio blocks (default 12; oldest dropped "
+                             "with counters on sustained overload)")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
 
@@ -588,7 +1128,7 @@ def main(argv=None) -> int:
     server = create_server(
         host=args.host, port=args.port, token=token,
         models_dir=Path(args.models_dir), sample_rate=args.sample_rate,
-        engine=engine,
+        engine=engine, audio_queue_blocks=args.audio_queue_blocks,
     )
     log.info("RVCLink server %s listening on %s:%d, models=%s, engine=%s",
              SERVER_VERSION, args.host, args.port, args.models_dir,
