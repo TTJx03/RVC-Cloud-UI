@@ -590,17 +590,7 @@ class MainWindow(QMainWindow):
             lambda v, k=key: self._slider_changed(k, v))
         entry.editingFinished.connect(lambda k=key: self._entry_committed(k))
         head.addWidget(entry)
-        official = {
-            "index_rate": "比例 (官方 0-1)",
-            "fade_in_out": "ms (官方 s)",
-            "loudness_factor": "x (官方倍率)",
-            "extra_inference_time": "秒 (官方 s)",
-            "gender_factor": "(官方 formant)",
-            "sample_length": "秒 (官方 s)",
-        }.get(key)
-        if official:
-            head.addWidget(_label(official, muted=True))
-        elif definition["unit"]:
+        if definition["unit"]:
             head.addWidget(_label(definition["unit"], muted=True))
         lay.addLayout(head)
         lay.addWidget(slider)
