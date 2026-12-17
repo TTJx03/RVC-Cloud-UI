@@ -29,7 +29,8 @@ def smoke_test() -> int:
     window.apply_preset_ui("自动调优")
     assert adapter.normalize_gpu_type(window.s["gpu_type"]) in adapter.GPU_TYPES
     window._gpu_type_selected("50 系")
-    assert "50x0" in window.gpu_info_label.text()
+    # Package-download hint text removed at user request (2026-12-17).
+    assert window.gpu_info_label.text() == ""
     window._gpu_type_selected("普通 Nvidia")
     assert window.b.gather_config()["gpu_type"] == "普通 Nvidia"
     # Provider presets preserve entered SSH info (same contract as Tk UI).
