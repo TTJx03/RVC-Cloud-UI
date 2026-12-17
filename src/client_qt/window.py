@@ -13,7 +13,8 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
@@ -134,6 +135,37 @@ def _segmented(values, current, slot):
     return box, buttons
 
 
+
+def _nav_icon(kind, color):
+    """Simple line icon drawn with QPainter (no asset files / emoji)."""
+    pix = QPixmap(36, 36)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color)); pen.setWidth(3)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    if kind == "voice":        # console: three faders
+        for x, y in ((9, 13), (18, 22), (27, 10)):
+            painter.drawLine(x, 6, x, 30)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(x - 4, y - 4, 8, 8)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "params":     # sliders with knobs
+        for y, x in ((10, 23), (18, 13), (26, 26)):
+            painter.drawLine(5, y, 31, y)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(x - 4, y - 4, 8, 8)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+    else:                      # cloud outline
+        painter.drawArc(5, 13, 15, 15, 90 * 16, 180 * 16)
+        painter.drawArc(13, 7, 17, 17, 0, 180 * 16)
+        painter.drawArc(21, 13, 12, 13, -90 * 16, 180 * 16)
+        painter.drawLine(12, 28, 27, 28)
+    painter.end()
+    return QIcon(pix)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -237,7 +269,10 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(nav)
         lay.setContentsMargins(12, 14, 12, 12); lay.setSpacing(3)
         logo_row = QHBoxLayout(); logo_row.setSpacing(8)
+        # Brand mark placeholder (pink dot); swap for the user .ico later.
         mark = QLabel("◉"); mark.setObjectName("LogoMark")
+        mark.setFixedSize(32, 32)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo_row.addWidget(mark)
         titles = QVBoxLayout(); titles.setSpacing(0)
         logo = QLabel("RVC Cloud"); logo.setObjectName("Logo")
@@ -259,20 +294,32 @@ class MainWindow(QMainWindow):
                            ("cloud", "云端部署")):
             btn = QPushButton(label)
             btn.setObjectName("NavBtn"); btn.setCheckable(True)
+            btn.setIcon(_nav_icon(key, "#9a9a9a"))
+            btn.setIconSize(QSize(18, 18))
             btn.clicked.connect(lambda _c=False, k=key: self.show_page(k))
             group.addButton(btn); lay.addWidget(btn)
             self.nav_buttons[key] = btn
-        lay.addSpacing(12)
-        lay.addWidget(_label("状态", muted=True))
-        self.nav_conn = _label("云端: 未连接", muted=True, wrap=True)
-        self.nav_model = _label("模型: 未选择", muted=True, wrap=True)
-        self.nav_device = _label("设备: —", muted=True, wrap=True)
-        for w in (self.nav_model, self.nav_conn, self.nav_device):
-            lay.addWidget(w)
+        lay.addSpacing(14)
+        head = QLabel("状态"); head.setObjectName("NavStatusHead")
+        lay.addWidget(head)
+        lay.addSpacing(4)
+        # Full status, wrapped -- sidebar has room, nothing truncated.
+        self.nav_model = _label("未选择", wrap=True)
+        self.nav_conn = _label("未连接", wrap=True)
+        self.nav_tunnel = _label("未建立", wrap=True)
+        self.nav_stream = _label("未开始", wrap=True)
+        self.nav_device = _label("—", wrap=True)
+        self.nav_output = _label("—", wrap=True)
+        for caption, value in (("模型", self.nav_model),
+                               ("云端", self.nav_conn),
+                               ("SSH 隧道", self.nav_tunnel),
+                               ("变声", self.nav_stream),
+                               ("麦克风", self.nav_device),
+                               ("音频输出", self.nav_output)):
+            cap = QLabel(caption); cap.setObjectName("NavStatusHead")
+            value.setObjectName("NavStatusValue")
+            lay.addWidget(cap); lay.addWidget(value); lay.addSpacing(6)
         lay.addStretch(1)
-        theme_box, self.theme_buttons = _segmented(
-            ["深色", "浅色", "系统"], "深色", self._set_theme_choice)
-        lay.addWidget(theme_box)
         return nav
 
     def _entry(self, key, width=None, password=False, placeholder=""):
@@ -671,13 +718,10 @@ class MainWindow(QMainWindow):
         return self.b.run_async(label, fn, on_done=on_done, on_error=failed)
 
     # ------------------------------------------------------------------ theme
-    def _set_theme_choice(self, choice):
-        self.apply_theme({"深色": "dark", "浅色": "light",
-                          "系统": "system"}[choice])
-
-    def apply_theme(self, mode):
-        self._theme_mode = mode
-        self._tokens = tokens_for(mode)
+    def apply_theme(self, mode="dark"):
+        # Dark only (theme switch removed); mode kept for main.py compat.
+        self._theme_mode = "dark"
+        self._tokens = tokens_for("dark")
         from PySide6.QtWidgets import QApplication
         QApplication.instance().setStyleSheet(build_qss(self._tokens))
         self._refresh_nav_status()
@@ -698,6 +742,9 @@ class MainWindow(QMainWindow):
         self.page_title.setText(title)
         self.page_desc.setText(desc)
         self.nav_buttons[key].setChecked(True)
+        for nav_key, btn in self.nav_buttons.items():
+            btn.setIcon(_nav_icon(
+                nav_key, "#f24d8d" if nav_key == key else "#9a9a9a"))
         self.current_page = key
         self._refresh_nav_status()
 
@@ -773,20 +820,20 @@ class MainWindow(QMainWindow):
         active = self.b.tunnel_active()
         connected = bool(self.b.client and self.b.client.connected)
         text = "已连接" if connected else ("隧道已建立" if active else "未连接")
-        self.nav_conn.setText(f"云端: {text}")
+        self.nav_conn.setText(text)
+        self.nav_tunnel.setText("已建立" if active else "未建立")
+        self.nav_stream.setText("变声中" if self.b.streaming else "未开始")
         self.conn_pill_text.setText(text)
         t = getattr(self, "_tokens", tokens_for("dark"))
         color = t["green"] if connected else t["amber"] if active else t["red"]
         self.conn_dot.setStyleSheet(f"color: {color};")
         entry = self._selected_model_entry()
-        self.nav_model.setText(
-            f"模型: {entry['name']}" if entry else "模型: 未选择")
+        self.nav_model.setText(str(entry["name"]) if entry else "未选择")
         if hasattr(self, "console_model_label"):
             self.console_model_label.setText(
                 str(entry["name"]) if entry else "未选择模型")
-        mic = self.s["mic_device"]
-        self.nav_device.setText(
-            f"麦克风: {mic[:28]}…" if len(mic) > 28 else f"麦克风: {mic or '—'}")
+        self.nav_device.setText(self.s["mic_device"] or "—")
+        self.nav_output.setText(self.s["output_device"] or "—")
 
     def _toggle_token(self):
         visible = self.token_entry.echoMode() == QLineEdit.EchoMode.Password

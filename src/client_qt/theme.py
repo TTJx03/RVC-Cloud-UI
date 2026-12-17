@@ -1,7 +1,7 @@
-"""Design tokens + QSS for the PySide6 UI (dark / light / system).
+"""Design tokens + QSS for the PySide6 UI (dark only).
 
 Professional-audio-workstation direction, implemented independently:
-charcoal dark theme, warm-paper light theme, thin slider tracks with
+charcoal dark theme, thin slider tracks with
 light handles, status pills, and the brand pink kept sparing (primary
 actions / start / in-use badge only -- never as a flood fill for nav,
 tabs, segments or presets).
@@ -11,9 +11,6 @@ Design-reference attribution: see UI_MIGRATION.md
 """
 
 from __future__ import annotations
-
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
 
 # Charcoal workstation dark: near-black surfaces, white text, gray
 # muted text, pink only as an accent.
@@ -29,31 +26,10 @@ DARK = {
     "danger_bg": "#332222", "danger_hover": "#402a2a",
     "green": "#35c26e", "amber": "#f5a623", "red": "#f0564f",
 }
-# Warm-paper light: cream background, near-white warm cards, tan border.
-LIGHT = {
-    "bg": "#f4efe6", "nav": "#efe8da", "card": "#fffdf8",
-    "card2": "#f7f2e7", "input": "#f1ead9", "border": "#e8e0d0",
-    "text": "#2b2620", "muted": "#8a7f6d", "pink": "#e83e7e",
-    "pink_hover": "#f24d8d", "pink_soft": "#fbe4ee",
-    "selected": "#e9e0cd",
-    "slider_fill": "#b3a284",
-    "slider_track": "#e3d9c4",
-    "handle": "#ffffff", "handle_border": "#c9b995",
-    "danger_bg": "#f9e3dd", "danger_hover": "#f4d2c9",
-    "green": "#1e9e57", "amber": "#b97a08", "red": "#d63d38",
-}
 
 
-def system_is_dark() -> bool:
-    scheme = QGuiApplication.styleHints().colorScheme()
-    return scheme != Qt.ColorScheme.Light
-
-
-def tokens_for(mode: str) -> dict:
-    if mode == "light":
-        return LIGHT
-    if mode == "system":
-        return DARK if system_is_dark() else LIGHT
+def tokens_for(mode: str = "dark") -> dict:
+    """Dark only; ``mode`` kept for caller compatibility, ignored."""
     return DARK
 
 
@@ -118,12 +94,19 @@ QPushButton#Danger {{ background: {t['danger_bg']}; color: {t['red']};
                       border: none; }}
 QPushButton#Danger:hover {{ background: {t['danger_hover']}; }}
 QPushButton#NavBtn {{ background: transparent; border: none;
-                      border-radius: 10px; text-align: left;
-                      padding: 7px 10px; font-size: 13px;
+                      border-left: 3px solid transparent;
+                      border-radius: 8px; text-align: left;
+                      padding: 8px 10px 8px 9px; font-size: 13px;
                       color: {t['muted']}; }}
-QPushButton#NavBtn:hover {{ background: {t['card2']}; color: {t['text']}; }}
+QPushButton#NavBtn:hover {{ background: {t['card2']}; color: {t['text']};
+                            border-left: 3px solid {t['muted']}; }}
 QPushButton#NavBtn:checked {{ background: {t['selected']};
-                              color: {t['text']}; font-weight: 700; }}
+                              color: {t['text']}; font-weight: 700;
+                              border-left: 3px solid {t['pink']}; }}
+QPushButton#NavBtn:checked:hover {{ background: {t['input']}; }}
+QLabel#NavStatusHead {{ font-size: 11px; font-weight: 700;
+                        letter-spacing: 1px; color: {t['muted']}; }}
+QLabel#NavStatusValue {{ font-size: 12px; color: {t['text']}; }}
 QPushButton#SegBtn {{ background: {t['input']}; border: 1px solid {t['border']};
                       border-radius: 0px; padding: 5px 12px;
                       color: {t['muted']}; }}
