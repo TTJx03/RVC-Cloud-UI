@@ -60,18 +60,28 @@ def tokens_for(mode: str) -> dict:
 def build_qss(t: dict) -> str:
     return f"""
 * {{ font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
-     font-size: 13px; color: {t['text']}; }}
+     font-size: 12px; color: {t['text']}; }}
 QMainWindow, QWidget#Root {{ background: {t['bg']}; }}
 QWidget#Nav {{ background: {t['nav']}; border-right: 1px solid {t['border']}; }}
 QWidget#StatusBar {{ background: {t['nav']};
                       border-top: 1px solid {t['border']}; }}
-QLabel#Logo {{ font-size: 18px; font-weight: 700; letter-spacing: 1px; }}
-QLabel#LogoMark {{ font-size: 24px; font-weight: 700; color: {t['pink']}; }}
+QLabel#Logo {{ font-size: 14px; font-weight: 700; letter-spacing: 1px; }}
+QLabel#LogoMark {{ font-size: 20px; font-weight: 700; color: {t['pink']}; }}
 QLabel#Muted, QLabel[muted="true"] {{ color: {t['muted']}; }}
-QLabel#PageTitle {{ font-size: 22px; font-weight: 700; }}
-QLabel#SectionTitle {{ font-size: 13px; font-weight: 700;
-                       letter-spacing: 2px; color: {t['text']}; }}
-QLabel#StatValue {{ font-size: 18px; font-weight: 700; }}
+QLabel#Small {{ font-size: 11px; color: {t['muted']}; }}
+QLabel#ConsoleTitle {{ font-size: 15px; font-weight: 700; }}
+QLineEdit#ParamValue {{ background: transparent; border: none; padding: 0;
+                        min-height: 14px; font-family: Consolas, monospace;
+                        font-weight: 700; }}
+QLineEdit#ParamValue:focus {{ background: {t['input']};
+                              border: 1px solid {t['pink']}; }}
+QPushButton#NotesToggle {{ background: transparent; border: none;
+                           text-align: left; padding: 3px 0;
+                           color: {t['muted']}; }}
+QLabel#PageTitle {{ font-size: 15px; font-weight: 700; }}
+QLabel#SectionTitle {{ font-size: 12px; font-weight: 700;
+                       letter-spacing: 0px; color: {t['text']}; }}
+QLabel#StatValue {{ font-size: 13px; font-family: Consolas, monospace; font-weight: 700; }}
 QLabel#StatName {{ font-size: 11px; letter-spacing: 1px;
                    color: {t['muted']}; }}
 QLabel#MeterDb {{ font-family: Consolas, "Microsoft YaHei UI", monospace;
@@ -96,7 +106,7 @@ QFrame#StatusPill {{ background: {t['card2']};
 QFrame#DeployPanel {{ background: {t['card2']};
                       border: 1px solid {t['border']}; border-radius: 12px; }}
 QPushButton {{ background: {t['card2']}; border: 1px solid {t['border']};
-               border-radius: 8px; padding: 7px 14px; min-height: 18px; }}
+               border-radius: 8px; padding: 5px 11px; min-height: 16px; }}
 QPushButton:hover {{ background: {t['input']}; }}
 QPushButton:pressed {{ background: {t['selected']}; }}
 QPushButton:disabled {{ color: {t['muted']}; background: {t['card']}; }}
@@ -109,13 +119,13 @@ QPushButton#Danger {{ background: {t['danger_bg']}; color: {t['red']};
 QPushButton#Danger:hover {{ background: {t['danger_hover']}; }}
 QPushButton#NavBtn {{ background: transparent; border: none;
                       border-radius: 10px; text-align: left;
-                      padding: 10px 14px; font-size: 14px;
+                      padding: 7px 10px; font-size: 13px;
                       color: {t['muted']}; }}
 QPushButton#NavBtn:hover {{ background: {t['card2']}; color: {t['text']}; }}
 QPushButton#NavBtn:checked {{ background: {t['selected']};
                               color: {t['text']}; font-weight: 700; }}
 QPushButton#SegBtn {{ background: {t['input']}; border: 1px solid {t['border']};
-                      border-radius: 0px; padding: 7px 14px;
+                      border-radius: 0px; padding: 5px 12px;
                       color: {t['muted']}; }}
 QPushButton#SegBtn:first {{ border-top-left-radius: 9px;
                             border-bottom-left-radius: 9px; }}
@@ -126,7 +136,7 @@ QPushButton#SegBtn:checked {{ background: {t['selected']};
                               border-color: {t['border']};
                               font-weight: 700; }}
 QPushButton#SegBtn:disabled {{ color: {t['muted']}; }}
-QPushButton#PresetBtn {{ padding: 9px 8px; border-radius: 10px;
+QPushButton#PresetBtn {{ padding: 6px 6px; border-radius: 10px;
                          font-size: 13px; color: {t['muted']}; }}
 QPushButton#PresetBtn:hover {{ color: {t['text']}; }}
 QPushButton#PresetBtn:checked {{ background: {t['selected']};
@@ -135,13 +145,13 @@ QPushButton#PresetBtn:checked {{ background: {t['selected']};
                                  font-weight: 700; }}
 QPushButton#StartBtn {{ background: {t['pink']}; color: #ffffff; border: none;
                         border-radius: 12px; font-size: 16px;
-                        font-weight: 700; padding: 14px; }}
+                        font-weight: 700; padding: 9px; }}
 QPushButton#StartBtn:hover {{ background: {t['pink_hover']}; }}
 QPushButton#StartBtn:disabled {{ background: {t['border']};
                                  color: {t['muted']}; }}
 QLineEdit, QComboBox {{ background: {t['input']};
                         border: 1px solid {t['border']}; border-radius: 8px;
-                        padding: 7px 10px; min-height: 18px; }}
+                        padding: 5px 8px; min-height: 16px; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {t['pink']}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox QAbstractItemView {{ background: {t['card']};
@@ -152,19 +162,19 @@ QSlider::groove:horizontal {{ height: 4px; border-radius: 2px;
                               background: {t['slider_track']}; }}
 QSlider::sub-page:horizontal {{ background: {t['slider_fill']};
                                 border-radius: 2px; }}
-QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0;
+QSlider::handle:horizontal {{ width: 13px; height: 13px; margin: -5px 0;
                               border-radius: 8px; background: {t['handle']};
                               border: 1px solid {t['handle_border']}; }}
 QSlider::handle:horizontal:hover {{ border-color: {t['pink']}; }}
 QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px;
+QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 5px;
                         border: 1px solid {t['border']};
                         background: {t['input']}; }}
 QCheckBox::indicator:checked {{ background: {t['pink']};
                                 border-color: {t['pink']}; }}
 QTabWidget::pane {{ border: none; background: transparent; }}
 QTabBar::tab {{ background: transparent; color: {t['muted']};
-                padding: 8px 22px; border: 1px solid transparent;
+                padding: 5px 16px; border: 1px solid transparent;
                 border-bottom: none; }}
 QTabBar::tab:first {{ border-top-left-radius: 10px; }}
 QTabBar::tab:last {{ border-top-right-radius: 10px; }}

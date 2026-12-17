@@ -61,6 +61,7 @@ def _label(text, muted=False, bold=False, size=None, wrap=False):
     lab = QLabel(text)
     if muted:
         lab.setProperty("muted", "true")
+        lab.setObjectName("Small")
     if bold:
         f = lab.font(); f.setBold(True); lab.setFont(f)
     if size:
@@ -83,16 +84,16 @@ def _btn(text, slot=None, kind="ghost"):
 def _card(title, desc=""):
     frame = QFrame(); frame.setObjectName("Card")
     outer = QVBoxLayout(frame)
-    outer.setContentsMargins(16, 12, 16, 12)
-    outer.setSpacing(4)
+    outer.setContentsMargins(14, 10, 14, 10)
+    outer.setSpacing(2)
     title_lab = QLabel(title); title_lab.setObjectName("SectionTitle")
     outer.addWidget(title_lab)
     if desc:
         outer.addWidget(_label(desc, muted=True, wrap=True))
     body = QWidget()
     body_layout = QVBoxLayout(body)
-    body_layout.setContentsMargins(0, 2, 0, 0)
-    body_layout.setSpacing(7)
+    body_layout.setContentsMargins(0, 4, 0, 0)
+    body_layout.setSpacing(6)
     outer.addWidget(body)
     return frame, body_layout
 
@@ -101,7 +102,7 @@ def _row(*widgets, stretch_last=False):
     box = QWidget()
     lay = QHBoxLayout(box)
     lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(8)
+    lay.setSpacing(6)
     has_stretch = False
     for i, w in enumerate(widgets):
         if isinstance(w, str):
@@ -140,8 +141,8 @@ class MainWindow(QMainWindow):
         self.b = self.backend
         self.s = self.b.state
         self.setWindowTitle("RVC Cloud — 云端实时变声")
-        self.resize(1340, 880)
-        self.setMinimumSize(1080, 700)
+        self.resize(1220, 780)
+        self.setMinimumSize(1020, 640)
         self._theme_mode = "dark"
         self._fields = {}          # state key -> QLineEdit
         self._param_widgets = {}   # key -> (slider, entry, definition)
@@ -190,13 +191,12 @@ class MainWindow(QMainWindow):
         body_lay.addWidget(self._build_nav())
         main = QWidget()
         main_lay = QVBoxLayout(main)
-        main_lay.setContentsMargins(20, 16, 20, 10); main_lay.setSpacing(10)
+        main_lay.setContentsMargins(14, 10, 14, 8); main_lay.setSpacing(8)
         header = QHBoxLayout()
-        titles = QVBoxLayout(); titles.setSpacing(2)
-        self.page_title = QLabel("变声"); self.page_title.setObjectName("PageTitle")
+        self.page_title = QLabel("主控台"); self.page_title.setObjectName("PageTitle")
         self.page_desc = _label("连接云端、选择模型与设备, 开始实时变声", muted=True)
-        titles.addWidget(self.page_title); titles.addWidget(self.page_desc)
-        header.addLayout(titles); header.addStretch(1)
+        header.addWidget(self.page_title); header.addSpacing(10)
+        header.addWidget(self.page_desc); header.addStretch(1)
         self.conn_dot = QLabel("●")
         self.conn_pill_text = QLabel("未连接")
         pill = QFrame(); pill.setObjectName("StatusPill")
@@ -213,7 +213,7 @@ class MainWindow(QMainWindow):
             scroll = QScrollArea(); scroll.setWidgetResizable(True)
             page = QWidget()
             lay = QVBoxLayout(page)
-            lay.setContentsMargins(0, 0, 8, 10); lay.setSpacing(12)
+            lay.setContentsMargins(0, 0, 6, 8); lay.setSpacing(10)
             builder(lay)
             lay.addStretch(1)
             scroll.setWidget(page)
@@ -223,7 +223,7 @@ class MainWindow(QMainWindow):
         body_lay.addWidget(main, 1)
         root_lay.addWidget(body, 1)
         status = QWidget(); status.setObjectName("StatusBar")
-        status.setFixedHeight(30)
+        status.setFixedHeight(26)
         status_lay = QHBoxLayout(status)
         status_lay.setContentsMargins(16, 0, 16, 0)
         self.status_label = _label("就绪", muted=True)
@@ -233,10 +233,10 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
     def _build_nav(self):
-        nav = QWidget(); nav.setObjectName("Nav"); nav.setFixedWidth(232)
+        nav = QWidget(); nav.setObjectName("Nav"); nav.setFixedWidth(214)
         lay = QVBoxLayout(nav)
-        lay.setContentsMargins(14, 20, 14, 14); lay.setSpacing(4)
-        logo_row = QHBoxLayout(); logo_row.setSpacing(10)
+        lay.setContentsMargins(12, 14, 12, 12); lay.setSpacing(3)
+        logo_row = QHBoxLayout(); logo_row.setSpacing(8)
         mark = QLabel("◉"); mark.setObjectName("LogoMark")
         logo_row.addWidget(mark)
         titles = QVBoxLayout(); titles.setSpacing(0)
@@ -246,29 +246,33 @@ class MainWindow(QMainWindow):
                                 muted=True))
         logo_row.addLayout(titles); logo_row.addStretch(1)
         lay.addLayout(logo_row)
-        lay.addSpacing(10)
+        lay.addSpacing(8)
+        # Primary action pinned at the top of the sidebar (console style).
+        self.start_button = QPushButton("▶  开始变声")
+        self.start_button.setObjectName("StartBtn")
+        self.start_button.clicked.connect(self.toggle_streaming)
+        lay.addWidget(self.start_button)
+        lay.addSpacing(8)
         self.nav_buttons = {}
         group = QButtonGroup(nav); group.setExclusive(True)
-        for key, label in (("voice", "🎙   变声"), ("params", "🎚   参数"),
-                           ("cloud", "☁   云端")):
+        for key, label in (("voice", "主控台"), ("params", "参数"),
+                           ("cloud", "云端部署")):
             btn = QPushButton(label)
             btn.setObjectName("NavBtn"); btn.setCheckable(True)
             btn.clicked.connect(lambda _c=False, k=key: self.show_page(k))
             group.addButton(btn); lay.addWidget(btn)
             self.nav_buttons[key] = btn
-        lay.addStretch(1)
-        bottom = QFrame(); bottom.setObjectName("InnerCard")
-        blay = QVBoxLayout(bottom)
-        blay.setContentsMargins(12, 9, 12, 10); blay.setSpacing(3)
+        lay.addSpacing(12)
+        lay.addWidget(_label("状态", muted=True))
         self.nav_conn = _label("云端: 未连接", muted=True, wrap=True)
         self.nav_model = _label("模型: 未选择", muted=True, wrap=True)
         self.nav_device = _label("设备: —", muted=True, wrap=True)
-        for w in (self.nav_conn, self.nav_model, self.nav_device):
-            blay.addWidget(w)
+        for w in (self.nav_model, self.nav_conn, self.nav_device):
+            lay.addWidget(w)
+        lay.addStretch(1)
         theme_box, self.theme_buttons = _segmented(
             ["深色", "浅色", "系统"], "深色", self._set_theme_choice)
-        blay.addSpacing(6); blay.addWidget(theme_box)
-        lay.addWidget(bottom)
+        lay.addWidget(theme_box)
         return nav
 
     def _entry(self, key, width=None, password=False, placeholder=""):
@@ -294,11 +298,50 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- voice page
     def _build_voice_page(self, lay):
-        card, body = _card("云端连接", "服务只监听云端本机端口, 本机通过 SSH 隧道访问")
+        # Console card: current model, tunnel, latency, IN level -- one glance.
+        card, body = _card("主控台")
+        head = QHBoxLayout(); head.setSpacing(10)
+        self.console_model_label = QLabel("未选择模型")
+        self.console_model_label.setObjectName("ConsoleTitle")
+        head.addWidget(self.console_model_label)
+        self.tunnel_label = _label("SSH 隧道: 未建立", muted=True)
+        self.tunnel_label.setToolTip(
+            "点「一键建立隧道」, 或测试连接/上传模型/开始变声时会自动建立")
+        head.addWidget(self.tunnel_label)
+        head.addStretch(1)
+        meter_name = QLabel("IN"); meter_name.setObjectName("StatName")
+        self.level_meter = QProgressBar()
+        self.level_meter.setObjectName("LevelMeter")
+        self.level_meter.setRange(0, 1000); self.level_meter.setValue(0)
+        self.level_meter.setTextVisible(False)
+        self.level_meter.setFixedSize(180, 6)
+        self.level_meter.setToolTip("输入电平: 服务端 stats 的 input_rms_db, 无数据为空")
+        self.level_db_label = QLabel("— dB")
+        self.level_db_label.setObjectName("MeterDb")
+        self.level_db_label.setFixedWidth(52)
+        head.addWidget(meter_name); head.addWidget(self.level_meter)
+        head.addWidget(self.level_db_label)
+        body.addLayout(head)
+        stats = QHBoxLayout(); stats.setSpacing(18)
+        self.latency_labels = {}
+        for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
+                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
+                           ("drops", "丢块 / 欠载")):
+            cell = QHBoxLayout(); cell.setSpacing(6)
+            name = QLabel(label); name.setObjectName("StatName")
+            value = QLabel("—"); value.setObjectName("StatValue")
+            cell.addWidget(name); cell.addWidget(value)
+            stats.addLayout(cell)
+            self.latency_labels[key] = value
+        stats.addStretch(1)
+        body.addLayout(stats)
+        lay.addWidget(card)
+
+        card, body = _card("云端连接")
         self.token_entry = self._entry("server_token", password=True)
         self.token_toggle = _btn("显示", self._toggle_token)
-        body.addWidget(_row("服务器地址", self._entry("server_host", 200),
-                            "端口", self._entry("server_port", 90),
+        body.addWidget(_row("服务器", self._entry("server_host", 170),
+                            "端口", self._entry("server_port", 80),
                             "令牌", self.token_entry, self.token_toggle,
                             stretch_last=False))
         self.voice_tunnel_button = _btn("一键建立隧道", self.cloud_toggle_tunnel)
@@ -308,14 +351,11 @@ class MainWindow(QMainWindow):
             _btn("设备列表", self.show_device_list),
             _btn("保存配置", lambda: self.save_config_ui()),
             _btn("载入配置", lambda: self.load_config_ui())))
-        self.tunnel_label = _label(
-            "SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
-            "开始变声时会自动建立)", muted=True, wrap=True)
-        body.addWidget(self.tunnel_label)
         lay.addWidget(card)
 
-        card, body = _card("模型", "本地与云端模型, 点击选择")
-        self.model_list_layout = QVBoxLayout(); self.model_list_layout.setSpacing(8)
+        card, body = _card("模型")
+        self.model_list_layout = QVBoxLayout()
+        self.model_list_layout.setSpacing(4)
         body.addLayout(self.model_list_layout)
         body.addWidget(_row(
             _btn("导入模型", self.import_model),
@@ -326,166 +366,123 @@ class MainWindow(QMainWindow):
             _btn("刷新云端模型", self.refresh_remote_models)))
         lay.addWidget(card)
 
-        card, body = _card("音频设备")
+        card, body = _card("音频设备与咬字")
         self.mic_combo = QComboBox(); self.output_combo = QComboBox()
-        for icon, label, combo, key in (
-                ("🎙", "麦克风输入", self.mic_combo, "mic_device"),
-                ("🔊", "音频输出", self.output_combo, "output_device")):
-            inner = QFrame(); inner.setObjectName("InnerCard")
-            ilay = QHBoxLayout(inner)
-            ilay.setContentsMargins(14, 9, 14, 9); ilay.setSpacing(12)
-            ilay.addWidget(_label(f"{icon}  {label}", bold=True))
+        dev_grid = QGridLayout(); dev_grid.setSpacing(8)
+        for col, (label, combo, key) in enumerate((
+                ("麦克风输入", self.mic_combo, "mic_device"),
+                ("音频输出", self.output_combo, "output_device"))):
             combo.currentTextChanged.connect(
                 lambda text, k=key: self._device_changed(k, text))
-            ilay.addWidget(combo, 1)
-            body.addWidget(inner)
-        self.wasapi_check = QCheckBox("WASAPI 独占模式 (Windows)")
+            cell = QVBoxLayout(); cell.setSpacing(3)
+            cell.addWidget(_label(label, muted=True))
+            cell.addWidget(combo)
+            dev_grid.addLayout(cell, 0, col)
+            dev_grid.setColumnStretch(col, 1)
+        body.addLayout(dev_grid)
+        self.wasapi_check = QCheckBox("WASAPI 独占")
         self.wasapi_check.setChecked(bool(self.s["wasapi_exclusive"]))
         self.wasapi_check.toggled.connect(
             lambda v: self.s.__setitem__("wasapi_exclusive", bool(v)))
-        body.addWidget(_row(self.wasapi_check,
-                            _btn("刷新设备", lambda: self.refresh_devices())))
-        self.device_note = _label("", muted=True, wrap=True)
-        body.addWidget(self.device_note)
-        lay.addWidget(card)
-
-        card, body = _card("咬字算法", "本地录制约 5 秒干声并上传云端, 提升咬字清晰度")
         self.articulation_check = QCheckBox("启用咬字算法")
         self.articulation_check.setChecked(bool(self.s["articulation_enabled"]))
         self.articulation_check.toggled.connect(self._articulation_toggled)
         self.articulation_record_button = _btn(
             "录制干声", self.record_articulation_pad, "primary")
-        self.articulation_status = _label(
-            "未录制干声 (录制后自动上传云端)", muted=True)
-        body.addWidget(_row(self.articulation_check,
+        self.articulation_record_button.setToolTip(
+            "连接云端后点此对本地麦克风说话约 5 秒, 录完自动上传云端; "
+            "打开「启用咬字算法」(需额外推理时长 > 0) 后选择模型开始变声")
+        self.articulation_status = _label("未录制干声", muted=True)
+        body.addWidget(_row(self.wasapi_check,
+                            _btn("刷新设备", lambda: self.refresh_devices()),
+                            self.articulation_check,
                             self.articulation_record_button,
                             self.articulation_status))
-        body.addWidget(_label(
-            "使用步骤: 1) 确保已连接云端并建立隧道; 2) 点「录制干声」, "
-            "对着本地麦克风连续说话约 5 秒, 录完自动上传云端; "
-            "3) 打开「启用咬字算法」(需额外推理时长 > 0); "
-            "4) 选择模型, 点击「开始变声」。", muted=True, wrap=True))
+        self.device_note = _label("", muted=True, wrap=True)
+        body.addWidget(self.device_note)
         lay.addWidget(card)
-
-        card, body = _card("实时延迟")
-        row = QHBoxLayout(); row.setSpacing(8)
-        self.latency_labels = {}
-        for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
-                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
-                           ("drops", "丢块 / 欠载")):
-            cell = QFrame(); cell.setObjectName("InnerCard")
-            clay = QVBoxLayout(cell)
-            clay.setContentsMargins(8, 8, 8, 8); clay.setSpacing(1)
-            name = QLabel(label); name.setObjectName("StatName")
-            name.setAlignment(Qt.AlignCenter)
-            value = QLabel("—"); value.setObjectName("StatValue")
-            value.setAlignment(Qt.AlignCenter)
-            clay.addWidget(name); clay.addWidget(value)
-            row.addWidget(cell, 1)
-            self.latency_labels[key] = value
-        body.addLayout(row)
-        # IN level meter: fed only by server stats input_rms_db
-        # (-60..0 dB). No data -> empty bar + "—", no fake animation.
-        meter_row = QHBoxLayout(); meter_row.setSpacing(8)
-        meter_name = QLabel("IN 输入电平")
-        meter_name.setObjectName("StatName")
-        self.level_meter = QProgressBar()
-        self.level_meter.setObjectName("LevelMeter")
-        self.level_meter.setRange(0, 1000)
-        self.level_meter.setValue(0)
-        self.level_meter.setTextVisible(False)
-        self.level_meter.setFixedHeight(6)
-        self.level_db_label = QLabel("— dB")
-        self.level_db_label.setObjectName("MeterDb")
-        self.level_db_label.setFixedWidth(64)
-        self.level_db_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        meter_row.addWidget(meter_name)
-        meter_row.addWidget(self.level_meter, 1)
-        meter_row.addWidget(self.level_db_label)
-        body.addLayout(meter_row)
-        lay.addWidget(card)
-
-        self.start_button = QPushButton("▶  开始变声")
-        self.start_button.setObjectName("StartBtn")
-        self.start_button.clicked.connect(self.toggle_streaming)
-        lay.addWidget(self.start_button)
 
     # ------------------------------------------------------------ params page
     def _build_params_page(self, lay):
-        card, body = _card(
-            "预设", "只调整采样 / 流式相关参数, 不改变音调等音色参数; "
-                    "自动调优按当前网络往返延迟选择。修改后自动下发并保存。")
-        grid = QGridLayout(); grid.setSpacing(8)
+        card, body = _card("预设")
+        grid = QGridLayout(); grid.setSpacing(6)
         self.preset_buttons = {}
         group = QButtonGroup(card); group.setExclusive(True)
         for idx, name in enumerate(adapter.PRESET_NAMES):
             btn = QPushButton(name)
             btn.setObjectName("PresetBtn"); btn.setCheckable(True)
+            btn.setToolTip("只调整采样/流式参数, 不改变音色; 自动调优按网络往返延迟选择")
             btn.clicked.connect(
                 lambda _c=False, n=name: self.apply_preset_ui(n))
             group.addButton(btn)
-            grid.addWidget(btn, idx // 4, idx % 4)
+            grid.addWidget(btn, 0, idx)
+            grid.setColumnStretch(idx, 1)
             self.preset_buttons[name] = btn
-        for col in range(4):
-            grid.setColumnStretch(col, 1)
         body.addLayout(grid)
         lay.addWidget(card)
 
         card, body = _card("参数")
         self.param_tabs = QTabWidget()
-        tabs = {}
+        tabs = {}; counts = {}
         for key, label in (("basic", "基础"), ("rvc", "RVC参数"),
                            ("streaming", "流式高级")):
             page = QWidget()
-            play = QVBoxLayout(page)
-            play.setContentsMargins(6, 8, 6, 8); play.setSpacing(2)
-            tabs[key] = play
+            play = QGridLayout(page)
+            play.setContentsMargins(4, 8, 4, 4)
+            play.setHorizontalSpacing(22); play.setVerticalSpacing(10)
+            for col in range(3):
+                play.setColumnStretch(col, 1)
+            tabs[key] = play; counts[key] = 0
             self.param_tabs.addTab(page, label)
         for definition in adapter.PARAM_DEFS:
-            tabs[definition["page"]].addWidget(self._param_row(definition))
-        f0_row = QWidget(); flay = QHBoxLayout(f0_row)
-        flay.setContentsMargins(0, 6, 0, 0); flay.setSpacing(16)
-        left = QVBoxLayout(); left.setSpacing(0)
-        left.addWidget(_label("音高算法", bold=True))
-        left.addWidget(_label("pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)",
-                              muted=True, wrap=True))
-        flay.addLayout(left)
+            page = definition["page"]; idx = counts[page]
+            tabs[page].addWidget(self._param_row(definition),
+                                 idx // 3, idx % 3)
+            counts[page] += 1
+        # F0 method as a compact cell in the basic grid.
+        f0_cell = QWidget(); flay = QVBoxLayout(f0_cell)
+        flay.setContentsMargins(0, 0, 0, 0); flay.setSpacing(4)
+        flay.addWidget(_label("音高算法", bold=True))
         self.f0_combo = QComboBox()
         self.f0_combo.addItems(adapter.F0_METHODS)
         self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
+        self.f0_combo.setToolTip("pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)")
         self.f0_combo.currentTextChanged.connect(self._f0_changed)
-        flay.addWidget(self.f0_combo); flay.addStretch(1)
-        tabs["basic"].addWidget(f0_row)
+        flay.addWidget(self.f0_combo)
+        idx = counts["basic"]
+        tabs["basic"].addWidget(f0_cell, idx // 3, idx % 3)
         for play in tabs.values():
-            play.addStretch(1)
+            play.setRowStretch(play.rowCount(), 1)
         body.addWidget(self.param_tabs)
         lay.addWidget(card)
 
     def _param_row(self, definition):
+        """Compact slider cell: label left, value right, thin track below."""
         key = definition["key"]
-        row = QWidget(); lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 3, 0, 3); lay.setSpacing(14)
-        left = QWidget(); left.setFixedWidth(300)
-        llay = QVBoxLayout(left)
-        llay.setContentsMargins(0, 0, 0, 0); llay.setSpacing(0)
-        llay.addWidget(_label(definition["label"], bold=True))
-        llay.addWidget(_label(definition["desc"], muted=True, wrap=True))
-        lay.addWidget(left)
+        cell = QWidget(); lay = QVBoxLayout(cell)
+        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(3)
+        cell.setToolTip(definition["desc"])
+        head = QHBoxLayout(); head.setSpacing(6)
+        head.addWidget(_label(definition["label"]))
+        head.addStretch(1)
         steps = max(1, int(round(
             (definition["max"] - definition["min"]) / definition["step"])))
         slider = QSlider(Qt.Horizontal)
         slider.setRange(0, steps)
-        entry = QLineEdit(); entry.setFixedWidth(92)
-        entry.setAlignment(Qt.AlignCenter)
+        entry = QLineEdit(); entry.setFixedWidth(58)
+        entry.setObjectName("ParamValue")
+        entry.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._param_widgets[key] = (slider, entry, definition)
         self._set_param_widget(key, float(self.s["params"][key]))
         slider.valueChanged.connect(
             lambda v, k=key: self._slider_changed(k, v))
         entry.editingFinished.connect(lambda k=key: self._entry_committed(k))
-        lay.addWidget(slider, 1)
-        lay.addWidget(entry)
-        lay.addWidget(_label(definition["unit"], muted=True))
-        return row
+        head.addWidget(entry)
+        if definition["unit"]:
+            head.addWidget(_label(definition["unit"], muted=True))
+        lay.addLayout(head)
+        lay.addWidget(slider)
+        return cell
 
     def _set_param_widget(self, key, value):
         slider, entry, d = self._param_widgets[key]
@@ -526,61 +523,46 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- cloud page
     def _build_cloud_page(self, lay):
-        card, body = _card("云服务器 (SSH)",
-                           "预设只预填提示和默认值, 所有字段都可手动修改")
+        card, body = _card("云服务器 (SSH)")
         preset_box, self.preset_seg_buttons = _segmented(
             list(cloud_mod.CLOUD_PRESETS), self.s["cloud_preset"],
             self.apply_cloud_preset_ui)
-        body.addWidget(_row("服务商预设", preset_box))
         self.cloud_preset_hint_label = _label(
             self.b.cloud_preset_hint, muted=True, wrap=True)
-        body.addWidget(self.cloud_preset_hint_label)
+        body.addWidget(_row("服务商", preset_box,
+                            self.cloud_preset_hint_label, stretch_last=True))
         body.addWidget(_row("SSH 地址", self._entry("cloud_host"),
-                            "端口", self._entry("cloud_port", 90),
-                            "用户名", self._entry("cloud_user", 120),
+                            "端口", self._entry("cloud_port", 80),
+                            "用户名", self._entry("cloud_user", 110),
                             stretch_last=False))
         body.addWidget(_row("密码", self._entry("cloud_password", password=True),
-                            stretch_last=True))
-        body.addWidget(_row("私钥路径", self._entry("cloud_key_path"),
+                            "私钥路径", self._entry("cloud_key_path"),
                             _btn("浏览", self._browse_key), stretch_last=False))
         body.addWidget(_row(
             "登录指令",
             self._entry("ssh_command", placeholder="ssh -p 端口 root@主机"),
-            _btn("识别登录指令", self.recognize_ssh_command),
-            stretch_last=False))
-        body.addWidget(_row("远程工作目录", self._entry("cloud_install_dir"),
-                            _btn("测试连接并探测目录", self.cloud_probe_dir),
-                            stretch_last=False))
-        body.addWidget(_label(
-            "RVC 包与环境包由客户端按显卡类型自动下载 (普通 Nvidia 含预置"
-            "环境包, 跳过 pip 装依赖; 50 系暂无环境包, 走 pip; 环境包失败"
-            "会自动回退 pip, 不会假装成功)。切换预设不会清空已填的 SSH "
-            "地址/端口/用户名/密码/登录指令。密码仅保存在本次会话内存中, "
-            "不写入配置文件; 未知主机密钥会弹窗确认指纹后才信任。",
-            muted=True, wrap=True))
-        lay.addWidget(card)
-
-        card, body = _card("显卡类型与 RVC 包 (魔塔)")
-        gpu_box, self.gpu_seg_buttons = _segmented(
-            list(adapter.GPU_TYPES), self.s["gpu_type"],
-            self._gpu_type_selected)
-        body.addWidget(_row("显卡类型", gpu_box,
-                            _btn("检测显卡", self.cloud_detect_gpu)))
-        self.gpu_info_label = _label("", muted=True, wrap=True)
-        body.addWidget(self.gpu_info_label)
-        body.addWidget(_label(
-            "普通 Nvidia 适用于 30/40 系 (含 4090D); 50 系适用于 "
-            "5060/5070/5080/5090。切换显卡类型会自动切换对应的魔塔包。"
-            "「检测显卡」通过 SSH 运行 nvidia-smi 并自动选中推荐类型, "
-            "你仍可手动改选, 部署时以手动选择为准。", muted=True, wrap=True))
+            _btn("识别", self.recognize_ssh_command),
+            "工作目录", self._entry("cloud_install_dir"),
+            _btn("探测目录", self.cloud_probe_dir), stretch_last=False))
+        note = _label("预设只预填默认值且不清空已填 SSH; 密码仅存会话内存; "
+                      "RVC/环境包按显卡自动下载, 失败回退 pip 不假装成功。",
+                      muted=True, wrap=True)
+        body.addWidget(note)
         lay.addWidget(card)
 
         card, body = _card("部署与服务")
+        gpu_box, self.gpu_seg_buttons = _segmented(
+            list(adapter.GPU_TYPES), self.s["gpu_type"],
+            self._gpu_type_selected)
+        self.gpu_info_label = _label("", muted=True, wrap=True)
+        body.addWidget(_row("显卡", gpu_box,
+                            _btn("检测显卡", self.cloud_detect_gpu),
+                            self.gpu_info_label, stretch_last=True))
         panel = QFrame(); panel.setObjectName("DeployPanel")
         play = QVBoxLayout(panel)
-        play.setContentsMargins(16, 12, 16, 14); play.setSpacing(8)
+        play.setContentsMargins(12, 8, 12, 10); play.setSpacing(5)
         head = QHBoxLayout()
-        head.addWidget(_label("一键部署进度", bold=True, size=12))
+        head.addWidget(_label("一键部署进度", bold=True, size=11))
         head.addStretch(1)
         self.deploy_elapsed_label = _label("", muted=True)
         head.addWidget(self.deploy_elapsed_label)
@@ -591,10 +573,10 @@ class MainWindow(QMainWindow):
         self.deploy_bar.setRange(0, 100); self.deploy_bar.setValue(0)
         play.addWidget(self.deploy_bar)
         self.deploy_log = QPlainTextEdit(); self.deploy_log.setReadOnly(True)
-        self.deploy_log.setFixedHeight(150)
+        self.deploy_log.setFixedHeight(92)
         play.addWidget(self.deploy_log)
         body.addWidget(panel)
-        grid = QGridLayout(); grid.setSpacing(8)
+        grid = QGridLayout(); grid.setSpacing(6)
         buttons = [
             ("测试连接", self.cloud_test, "ghost"),
             ("一键部署并启动云端", self.cloud_deploy, "primary"),
@@ -611,7 +593,7 @@ class MainWindow(QMainWindow):
         self.cloud_deploy_button = None
         for idx, (text, slot, kind) in enumerate(buttons):
             btn = _btn(text, slot, kind)
-            btn.setMinimumHeight(44)
+            btn.setMinimumHeight(34)
             grid.addWidget(btn, idx // 5, idx % 5)
             if text == "建立隧道":
                 self.cloud_tunnel_button = btn
@@ -622,29 +604,25 @@ class MainWindow(QMainWindow):
         body.addLayout(grid)
         lay.addWidget(card)
 
-        card, body = _card("AutoDL")
-        body.addWidget(_row("AutoDL Token",
+        card, body = _card("AutoDL 与日志")
+        self.autodl_result_label = _label("余额: 未查询", muted=True)
+        body.addWidget(_row("Token",
                             self._entry("autodl_token", password=True),
-                            stretch_last=True))
-        body.addWidget(_row("余额接口 (可选)", self._entry("autodl_endpoint"),
+                            "余额接口", self._entry("autodl_endpoint"),
                             _btn("查询余额", self.cloud_balance),
-                            stretch_last=False))
-        self.autodl_result_label = _label("余额: 未查询")
-        body.addWidget(self.autodl_result_label)
-        body.addWidget(_label(
-            "说明: 本重构版不内置臆造的 AutoDL API。未填接口时查询会明确"
-            "提示, 请在 AutoDL 控制台查看余额; Token 仅存会话内存。",
-            muted=True, wrap=True))
-        lay.addWidget(card)
-
-        card, body = _card("注意事项")
-        body.addWidget(_label(NOTES_TEXT, muted=True, wrap=True))
-        lay.addWidget(card)
-
-        card, body = _card("云端日志")
+                            self.autodl_result_label, stretch_last=False))
         self.cloud_log = QPlainTextEdit(); self.cloud_log.setReadOnly(True)
-        self.cloud_log.setFixedHeight(160)
+        self.cloud_log.setFixedHeight(96)
         body.addWidget(self.cloud_log)
+        notes_btn = QPushButton("注意事项 ▸")
+        notes_btn.setObjectName("NotesToggle"); notes_btn.setCheckable(True)
+        notes_label = _label(NOTES_TEXT, muted=True, wrap=True)
+        notes_label.setVisible(False)
+        notes_btn.toggled.connect(
+            lambda v: (notes_label.setVisible(v),
+                       notes_btn.setText("注意事项 ▾" if v else "注意事项 ▸")))
+        body.addWidget(_row(notes_btn))
+        body.addWidget(notes_label)
         lay.addWidget(card)
 
     # ---------------------------------------------------------------- wiring
@@ -712,9 +690,9 @@ class MainWindow(QMainWindow):
         if changed:
             self._fade_in_page(self.pages[key])
         titles = {
-            "voice": ("变声", "连接云端、选择模型与设备, 开始实时变声"),
+            "voice": ("主控台", "连接云端、选择模型与设备, 开始实时变声"),
             "params": ("参数", "预设与 RVC / 流式参数, 修改后自动下发云端"),
-            "cloud": ("云端", "SSH 服务器、一键部署与服务管理"),
+            "cloud": ("云端部署", "SSH 服务器、一键部署与服务管理"),
         }
         title, desc = titles[key]
         self.page_title.setText(title)
@@ -803,6 +781,9 @@ class MainWindow(QMainWindow):
         entry = self._selected_model_entry()
         self.nav_model.setText(
             f"模型: {entry['name']}" if entry else "模型: 未选择")
+        if hasattr(self, "console_model_label"):
+            self.console_model_label.setText(
+                str(entry["name"]) if entry else "未选择模型")
         mic = self.s["mic_device"]
         self.nav_device.setText(
             f"麦克风: {mic[:28]}…" if len(mic) > 28 else f"麦克风: {mic or '—'}")
@@ -881,15 +862,14 @@ class MainWindow(QMainWindow):
             row.setProperty("selected", "true" if selected else "false")
             row.setCursor(Qt.PointingHandCursor)
             rlay = QHBoxLayout(row)
-            rlay.setContentsMargins(16, 10, 16, 10); rlay.setSpacing(12)
+            rlay.setContentsMargins(12, 6, 12, 6); rlay.setSpacing(10)
             rlay.addWidget(_label("🎵", size=14))
-            name_box = QVBoxLayout(); name_box.setSpacing(0)
-            name_box.addWidget(_label(str(entry.get("name", "?")), bold=True))
-            name_box.addWidget(_label(
+            rlay.addWidget(_label(str(entry.get("name", "?")), bold=True))
+            rlay.addWidget(_label(
                 f"{entry.get('source', '?')} · "
                 f"{self.b.format_size(int(entry.get('size', 0)))}",
                 muted=True))
-            rlay.addLayout(name_box, 1)
+            rlay.addStretch(1)
             state = str(entry.get("state", "?"))
             in_use = "已加载" in state or "使用中" in state
             badge = QLabel("● 使用中" if in_use else state)
