@@ -66,10 +66,10 @@ PARAM_DEFS: List[dict] = [
      "min": 0.0, "max": 10.0, "step": 1.0, "default": 2.0, "unit": "帧",
      "desc": "推理时额外携带的历史帧数"},
     {"key": "crossfade", "label": "crossfade 交叉淡化", "page": "streaming",
-     "min": 0.0, "max": 0.5, "step": 0.01, "default": 0.05, "unit": "秒",
-     "desc": "流式块重叠交叉淡化时长"},
+     "min": 0.0, "max": 0.15, "step": 0.01, "default": 0.05, "unit": "秒",
+     "desc": "流式块重叠交叉淡化时长 (本地 RVC 默认 0.05 秒)"},
     {"key": "sola_search_window", "label": "SOLA 搜索窗", "page": "streaming",
-     "min": 0.0, "max": 100.0, "step": 1.0, "default": 20.0, "unit": "ms",
+     "min": 0.0, "max": 100.0, "step": 1.0, "default": 10.0, "unit": "ms",
      "desc": "SOLA 对齐搜索窗口大小"},
 ]
 
@@ -119,12 +119,14 @@ PRESETS: Dict[str, Dict[str, float]] = {
              "fade_in_out": 20.0, "extra_frame": 2.0,
              "crossfade": 0.05, "sola_search_window": 20.0},
     # Matches the user's local realtime_gui settings (2026-12-15):
-    # sample 0.26 s, extra context 1.4 s, crossfade 0.05 s.  Extra
-    # context is past audio, so clarity rises with almost no added
-    # latency (measured inference 21 ms vs 18 ms on RTX 2080 Ti).
+    # sample 0.26 s, extra context 1.4 s.  Streaming-advanced values
+    # are the local RVC defaults (EA realtime_gui, verified in code
+    # 2026-12-17): crossfade 0.05 s, SOLA search fixed at one 10 ms
+    # frame.  extra_frame has no local counterpart (local extra
+    # context is extra_inference_time), so it stays 0.
     "本地同款": {"sample_length": 0.26, "extra_inference_time": 1.4,
-                 "fade_in_out": 50.0, "extra_frame": 2.0,
-                 "crossfade": 0.05, "sola_search_window": 20.0},
+                 "fade_in_out": 50.0, "extra_frame": 0.0,
+                 "crossfade": 0.05, "sola_search_window": 10.0},
     "抗抖动": {"sample_length": 0.5, "extra_inference_time": 1.4,
                "fade_in_out": 40.0, "extra_frame": 4.0,
                "crossfade": 0.1, "sola_search_window": 40.0},
