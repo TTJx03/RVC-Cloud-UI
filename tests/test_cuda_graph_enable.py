@@ -68,3 +68,29 @@ class TestConfigureCudaGraph(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDeviceAndHalf(unittest.TestCase):
+    def _run(self, capability, name, mem_gb=11):
+        torch = types.ModuleType("torch")
+        torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_capability=lambda i: capability,
+            get_device_name=lambda i: name,
+            get_device_properties=lambda i: types.SimpleNamespace(
+                total_memory=int(mem_gb * 1024 ** 3)))
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            return RVCPackageEngine._device_and_half()
+
+    def test_modern_gpu_fp16(self):
+        self.assertEqual(self._run((7, 5), "RTX 2080 Ti"), ("cuda:0", True))
+
+    def test_pascal_fp32(self):
+        self.assertEqual(self._run((6, 1), "GTX 1080"), ("cuda:0", False))
+
+    def test_16_series_fp32(self):
+        self.assertEqual(self._run((7, 5), "GTX 1660"), ("cuda:0", False))
+
+    def test_small_gpu_cpu(self):
+        self.assertEqual(self._run((7, 5), "GTX 1650", mem_gb=2),
+                         ("cpu", False))

@@ -673,8 +673,21 @@ class RVCPackageEngine:
             # on first audio in live testing) so the first real chunk
             # is fast; failure here is reported, not fatal.
             try:
-                dummy = np.zeros(16000 // 4, dtype="<i2").tobytes()
-                out = self._infer_chunk(dummy, {}, 16000, 16000)
+                # Prewarm the common preset framings so CUDA Graph
+                # capture (~0.6 s per shape live) happens here, not
+                # on the first spoken blocks; the local GUI does the
+                # same via prewarm_cuda_graph at stream start.
+                out = np.zeros(0, dtype=np.float32)
+                for sample_sec, extra_sec in ((0.05, 0.5), (0.1, 0.8),
+                                              (0.25, 1.0), (0.26, 1.4)):
+                    dummy = np.zeros(
+                        int(16000 * sample_sec), dtype="<i2").tobytes()
+                    out = self._infer_chunk(
+                        dummy,
+                        {"extra_inference_time": extra_sec,
+                         "crossfade": 0.05, "sola_search_window": 20.0,
+                         "f0_method": "fcpe"},
+                        16000, 32000)
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
                 self._sola_buffer = None
                 self._sola_key = None
@@ -693,15 +706,41 @@ class RVCPackageEngine:
                 f"{self._torch_info})")
             log.info(self._reason)
 
+    @staticmethod
+    def _device_and_half():
+        """Mirror the package's official GPU/precision rule.
+
+        configs/config.py get_device_dtype_sm: below 4 GiB or SM 5.3
+        the GPU is not selected (CPU fp32); Pascal SM 6.1 and GTX
+        16-series use fp32; newer CUDA GPUs use fp16.  The server
+        previously used is_half=bool(cuda), which would run fp16 on
+        Pascal/16-series cards the official GUI keeps in fp32.
+        """
+        import re
+
+        import torch
+        if not torch.cuda.is_available():
+            return "cpu", False
+        try:
+            major, minor = torch.cuda.get_device_capability(0)
+            name = torch.cuda.get_device_name(0)
+            mem_gb = (torch.cuda.get_device_properties(0).total_memory
+                      / (1024 ** 3) + 0.4)
+        except Exception:  # noqa: BLE001 - fall back to plain CUDA
+            return "cuda:0", True
+        sm = major + minor / 10.0
+        is_16 = bool(re.search(r"16\d{2}", name)) and sm == 7.5
+        if mem_gb < 4 or sm < 5.3:
+            return "cpu", False
+        if sm == 6.1 or is_16:
+            return "cuda:0", False
+        return "cuda:0", sm > 6.1
+
     def _construct_pipeline(self, model_path: str,
                             index_path: Optional[str]):
         """Construct infer.rtrvc.RVC (verified API) or a generic fork."""
-        import torch
-        cuda = torch.cuda.is_available()
-        config = SimpleNamespace(
-            device="cuda:0" if cuda else "cpu",
-            is_half=bool(cuda),
-        )
+        device, is_half = self._device_and_half()
+        config = SimpleNamespace(device=device, is_half=is_half)
         index = index_path if (index_path and os.path.isfile(index_path)) else ""
         last = self._pipeline  # reuse HuBERT/RMVPE across model switches
         try:
