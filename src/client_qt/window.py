@@ -373,18 +373,6 @@ class MainWindow(QMainWindow):
             "点「一键建立隧道」, 或测试连接/上传模型/开始变声时会自动建立")
         head.addWidget(self.tunnel_label)
         head.addStretch(1)
-        meter_name = QLabel("IN"); meter_name.setObjectName("StatName")
-        self.level_meter = QProgressBar()
-        self.level_meter.setObjectName("LevelMeter")
-        self.level_meter.setRange(0, 1000); self.level_meter.setValue(0)
-        self.level_meter.setTextVisible(False)
-        self.level_meter.setFixedSize(180, 6)
-        self.level_meter.setToolTip("输入电平: 服务端 stats 的 input_rms_db, 无数据为空")
-        self.level_db_label = QLabel("— dB")
-        self.level_db_label.setObjectName("MeterDb")
-        self.level_db_label.setFixedWidth(52)
-        head.addWidget(meter_name); head.addWidget(self.level_meter)
-        head.addWidget(self.level_db_label)
         body.addLayout(head)
         stats = QHBoxLayout(); stats.setSpacing(18)
         self.latency_labels = {}
@@ -466,17 +454,30 @@ class MainWindow(QMainWindow):
         self.articulation_record_button.setToolTip(
             "连接云端后点此对本地麦克风说话约 5 秒, 录完自动上传云端; "
             "打开「启用咬字算法」(需额外推理时长 > 0) 后选择模型开始变声")
-        # Reflect a previously recorded pad instead of always
-        # claiming none exists after a restart.
-        _pad = adapter.default_config_path().parent / "articulation_pad.wav"
-        self.articulation_status = _label(
-            "已录制干声 (本地)" if _pad.is_file() else "未录制干声",
-            muted=True)
+        # The label reflects the CLOUD pad (what inference pins),
+        # updated from server engine_status; unknown until connected.
+        self.articulation_status = _label("云端干声: 未检测", muted=True)
         body.addWidget(_row(self.wasapi_check,
                             _btn("刷新设备", lambda: self.refresh_devices()),
                             self.articulation_check,
                             self.articulation_record_button,
                             self.articulation_status))
+        # Acceleration status (official GUI enables these silently;
+        # show them so a silently-off graph/precision is visible).
+        self.accel_labels = {}
+        accel_row = QHBoxLayout(); accel_row.setSpacing(18)
+        for key, label in (("cuda_graph", "CUDA Graph"),
+                           ("prewarm", "图预热"),
+                           ("precision", "精度规则")):
+            cell = QHBoxLayout(); cell.setSpacing(6)
+            name = QLabel(label); name.setObjectName("StatName")
+            value = QLabel("未检测"); value.setObjectName("StatValue")
+            cell.addWidget(name); cell.addWidget(value)
+            accel_row.addLayout(cell)
+            self.accel_labels[key] = value
+        accel_row.addStretch(1)
+        body.addLayout(accel_row)
+        self._accel_warned = False
         self.device_note = _label("", muted=True, wrap=True)
         body.addWidget(self.device_note)
         lay.addWidget(card)
@@ -951,13 +952,32 @@ class MainWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
         self._model_rows = {}
-        rows = self.b.local_models() + list(self.b.remote_models)
+        local_rows = self.b.local_models()
+        remote_rows = list(self.b.remote_models)
+        rows = local_rows + remote_rows
         if not rows:
             self.model_list_layout.addWidget(_label(
                 "暂无模型, 点「导入模型」添加 .pth / .index 文件", muted=True))
             self._refresh_nav_status()
             return
-        for entry in rows:
+        # Local and cloud models are separate sections: clicking a
+        # local row must never look like selecting the cloud model.
+        sections = (("云端模型 (变声使用)", remote_rows,
+                     "云端暂无模型, 从下方本地模型上传"),
+                    ("本地模型 (需先上传到云端)", local_rows,
+                     "本地暂无模型, 点「导入模型」添加"))
+        for title, entries, empty_text in sections:
+            header = QLabel(title); header.setObjectName("StatName")
+            self.model_list_layout.addWidget(header)
+            if not entries:
+                self.model_list_layout.addWidget(
+                    _label(empty_text, muted=True))
+            for entry in entries:
+                self._add_model_row(entry)
+        self._refresh_nav_status()
+
+    def _add_model_row(self, entry):
+        if True:
             key = (entry.get("name"), entry.get("source"))
             self._model_rows[key] = entry
             selected = key == self._selected_model_key
@@ -975,6 +995,8 @@ class MainWindow(QMainWindow):
             rlay.addStretch(1)
             state = str(entry.get("state", "?"))
             in_use = "已加载" in state or "使用中" in state
+            if entry.get("source") == "本地":
+                state = "本地文件 · 未上传" if "可用" in state else state
             badge = QLabel("● 使用中" if in_use else state)
             badge.setObjectName("BadgeInUse" if in_use else "Badge")
             rlay.addWidget(badge)
@@ -984,7 +1006,6 @@ class MainWindow(QMainWindow):
                 lambda _e, k=key: (self._select_model(k),
                                    self.use_selected_model()))
             self.model_list_layout.addWidget(row)
-        self._refresh_nav_status()
 
     def _select_model(self, key):
         self._selected_model_key = key
@@ -1133,6 +1154,7 @@ class MainWindow(QMainWindow):
     def warn_if_passthrough(self, meta) -> bool:
         if not isinstance(meta, dict):
             return False
+        self._update_accel_status(meta)
         warning = cloud_mod.passthrough_warning(
             meta.get("engine_status"), str(meta.get("engine") or ""))
         if not warning:
@@ -1336,11 +1358,47 @@ class MainWindow(QMainWindow):
             self.set_status(f"连接已断开: {reason}")
             self._stop_streaming_ui()
 
+    def _update_accel_status(self, meta):
+        """CUDA Graph / prewarm / precision + cloud dry-voice state.
+
+        These enable silently in the official GUI; surface them and
+        warn once when one is abnormal instead of failing silently.
+        """
+        status = meta.get("engine_status") if isinstance(meta, dict) else None
+        if not isinstance(status, dict) or not hasattr(self, "accel_labels"):
+            return
+        graph = status.get("cuda_graph")
+        prewarm = status.get("cuda_graph_prewarm")
+        precision = status.get("precision")
+        precision_ok = status.get("precision_ok", True)
+        model_loaded = bool(status.get("model_loaded"))
+        self.accel_labels["cuda_graph"].setText(
+            "● 已启用" if graph else "○ 未启用")
+        self.accel_labels["prewarm"].setText(
+            "● 已完成" if prewarm else
+            "○ 未完成" if model_loaded else "等待选模型")
+        self.accel_labels["precision"].setText(
+            {"fp16": "● FP16", "fp32": "● FP32", "cpu": "○ CPU"}.get(
+                precision, "未检测"))
+        if "articulation_pad_cloud" in status:
+            self.articulation_status.setText(
+                "云端干声: ✓ 有效" if status["articulation_pad_cloud"]
+                else "云端干声: 无 (请录制)")
+        problems = []
+        if model_loaded and graph is False:
+            problems.append("CUDA Graph 未启用, 推理会变慢")
+        if model_loaded and graph and prewarm is False:
+            problems.append("CUDA Graph 预热未完成, 首块可能卡顿")
+        if precision_ok is False:
+            problems.append("云端显卡不符合官方精度规则, 已回退 CPU 推理")
+        if problems and not getattr(self, "_accel_warned", False):
+            self._accel_warned = True
+            self._warn("云端加速状态异常", "\n".join(problems))
+
     def _on_stats(self, meta):
         if isinstance(meta, dict) and meta.get("inference_ms") is not None:
             self.b.last_inference_ms = float(meta["inference_ms"])
-        if isinstance(meta, dict) and meta.get("input_rms_db") is not None:
-            self._set_input_level(meta["input_rms_db"])
+        self._update_accel_status(meta)
         self._update_latency_panel()
         if self.b.streaming and not self.b.passthrough_warned:
             if self.warn_if_passthrough(meta):

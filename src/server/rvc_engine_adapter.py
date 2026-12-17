@@ -504,6 +504,9 @@ class RVCPackageEngine:
         self.index_path: Optional[str] = None
         self._model_loaded = False
         self._cuda_graph = False
+        self._cuda_graph_prewarm = False
+        self._precision = ""        # fp16 / fp32 / cpu, official rule
+        self._precision_ok = True   # False: GPU present but unusable
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -532,7 +535,26 @@ class RVCPackageEngine:
             "articulation_reason": getattr(
                 self, "_articulation_reason", "咬字未启用"),
             "cuda_graph": bool(getattr(self, "_cuda_graph", False)),
+            "cuda_graph_prewarm": bool(
+                getattr(self, "_cuda_graph_prewarm", False)),
+            "precision": getattr(self, "_precision", "") or None,
+            "precision_ok": bool(getattr(self, "_precision_ok", True)),
+            "articulation_pad_cloud": self._articulation_pad_cloud(),
         }
+
+    def _articulation_pad_cloud(self) -> bool:
+        """True when a usable dry-voice pad exists on the server.
+
+        The client label must reflect the cloud pad (what inference
+        actually pins), not a local recording file.
+        """
+        if not self.package_root:
+            return False
+        pad = Path(self.package_root).joinpath(*ARTICULATION_PAD_RELATIVE)
+        try:
+            return pad.is_file() and pad.stat().st_size > 16000
+        except OSError:
+            return False
 
     # -- lazy loading --------------------------------------------------------
     def _validate_root(self) -> Optional[str]:
@@ -697,7 +719,9 @@ class RVCPackageEngine:
                 self._articulation_active = False
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
+                    self._cuda_graph_prewarm = bool(self._cuda_graph)
             except Exception as exc:  # noqa: BLE001
+                self._cuda_graph_prewarm = False
                 log.warning("RVC warmup failed (will retry on audio): %s", exc)
             self._reason = (
                 f"RVC 管线 {self._pipeline_kind} 已加载模型 "
@@ -740,6 +764,16 @@ class RVCPackageEngine:
                             index_path: Optional[str]):
         """Construct infer.rtrvc.RVC (verified API) or a generic fork."""
         device, is_half = self._device_and_half()
+        self._precision = ("fp16" if is_half else
+                           "fp32" if device.startswith("cuda") else "cpu")
+        # A present-but-unusable GPU (official rule sends it to CPU)
+        # is the abnormal case the client should warn about.
+        try:
+            import torch
+            self._precision_ok = not (
+                device == "cpu" and torch.cuda.is_available())
+        except Exception:  # noqa: BLE001
+            self._precision_ok = True
         config = SimpleNamespace(device=device, is_half=is_half)
         index = index_path if (index_path and os.path.isfile(index_path)) else ""
         last = self._pipeline  # reuse HuBERT/RMVPE across model switches
