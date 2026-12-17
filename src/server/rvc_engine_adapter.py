@@ -503,6 +503,7 @@ class RVCPackageEngine:
         self.model_path: Optional[str] = None
         self.index_path: Optional[str] = None
         self._model_loaded = False
+        self._cuda_graph = False
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -530,6 +531,7 @@ class RVCPackageEngine:
                 getattr(self, "_articulation_active", False)),
             "articulation_reason": getattr(
                 self, "_articulation_reason", "咬字未启用"),
+            "cuda_graph": bool(getattr(self, "_cuda_graph", False)),
         }
 
     # -- lazy loading --------------------------------------------------------
@@ -555,6 +557,38 @@ class RVCPackageEngine:
         except Exception as exc:  # noqa: BLE001 - report, don't crash
             self._torch_info = f"torch 导入失败: {exc}"
 
+    def _configure_cuda_graph(self) -> None:
+        """Enable the package's CUDA Graph paths when supported.
+
+        The EA package ships tools/cuda_graph and gates every graph
+        call on env RVC_CUDA_GRAPH=1, which only configs/config.py
+        sets (via configure_cuda_graph's probe).  The local GUI
+        imports that module; this server never did, so cloud
+        inference silently ran without graphs.  Live A/B on the
+        2080 Ti instance 2026-12-17: wall p50 40.3 -> 13.5 ms per
+        0.05 s block with graphs on.  Respect an explicit
+        RVC_CUDA_GRAPH=0 from the operator; probe failure or an
+        older package without the module leaves graphs off.
+        """
+        self._cuda_graph = False
+        if os.environ.get("RVC_CUDA_GRAPH") == "0":
+            log.info("CUDA Graph disabled by RVC_CUDA_GRAPH=0")
+            return
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                return
+            module = importlib.import_module("tools.cuda_graph")
+            enabled = bool(module.configure_cuda_graph(
+                torch.device("cuda", torch.cuda.current_device())))
+        except Exception as exc:  # noqa: BLE001 - graphs are optional
+            log.warning("CUDA Graph configure failed, continuing "
+                        "without graphs: %s", exc)
+            return
+        self._cuda_graph = enabled
+        log.info("CUDA Graph %s", "enabled" if enabled
+                 else "not supported on this device, disabled")
+
     def _ensure_loaded(self) -> None:
         """Import the pipeline class (construction needs a model)."""
         if self._load_attempted:
@@ -574,6 +608,7 @@ class RVCPackageEngine:
         except OSError as exc:
             log.warning("chdir to RVC root failed: %s", exc)
         self._probe_torch()
+        self._configure_cuda_graph()
         failures = []
         for module_name, class_name in _STREAMING_CANDIDATES:
             try:
