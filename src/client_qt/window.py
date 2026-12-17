@@ -54,7 +54,12 @@ NOTES_TEXT = (
     "6. 服务端会尝试加载 RVC 包的推理管线; 加载失败时自动回退直通处理, "
     "并在连接状态/统计中给出具体原因。\n"
     "7. 模型文件 (.pth/.index) 上传到云端 models 目录, 单文件上限 2GB, 带 SHA-256 校验。\n"
-    "8. 删除部署会停止服务并清空远程工作目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。"
+    "8. 删除部署会停止服务并清空远程工作目录 (含下载的 RVC 包与云端模型), 操作前请确认已备份。\n"
+    "9. 数据盘建议 50GB 以上; 部署约 3-6 分钟, 时间波动主要来自包下载速度。\n"
+    "10. 音频设备优先选 WASAPI 版本且不要开独占 (切屏最稳); 变声中切换推理精度会重载云端模型, "
+    "可能短暂卡顿, 建议开始变声前选好。\n"
+    "11. 主控台会显示 CUDA Graph / 图预热 / 精度规则状态, 异常会弹窗; "
+    "咬字算法默认关闭, 需先录制干声再开启。"
 )
 
 
@@ -519,19 +524,28 @@ class MainWindow(QMainWindow):
             tabs[page].addWidget(self._param_row(definition),
                                  idx // 3, idx % 3)
             counts[page] += 1
-        # F0 method as a compact cell in the basic grid.
+        for play in tabs.values():
+            play.setRowStretch(play.rowCount(), 1)
+        body.addWidget(self.param_tabs)
+        lay.addWidget(card)
+
+        # F0 / precision in their own card, separated from sliders.
+        card, body = _card("音高算法与推理精度")
+        grid = QGridLayout(); grid.setSpacing(12)
         f0_cell = QWidget(); flay = QVBoxLayout(f0_cell)
         flay.setContentsMargins(0, 0, 0, 0); flay.setSpacing(4)
         flay.addWidget(_label("音高算法", bold=True))
         self.f0_combo = QComboBox()
         self.f0_combo.addItems(adapter.F0_METHODS)
         self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
-        self.f0_combo.setToolTip("pm 快 / rmvpe 均衡 / fcpe 新 (由云端引擎解释)")
         self.f0_combo.currentTextChanged.connect(self._f0_changed)
         flay.addWidget(self.f0_combo)
-        idx = counts["basic"]
-        tabs["basic"].addWidget(f0_cell, idx // 3, idx % 3)
-        # Precision tier: auto follows the official GPU rule.
+        flay.addWidget(_label(
+            "pm: 最快, 精度一般, 适合低延迟\n"
+            "rmvpe: 较准/较稳, 速度适中, 适合日常用\n"
+            "fcpe: 最准/最稳, 稍慢, 语气转折更自然, "
+            "说话时音高更稳定, 不会突然跳", muted=True, wrap=True))
+        grid.addWidget(f0_cell, 0, 0)
         prec_cell = QWidget(); play2 = QVBoxLayout(prec_cell)
         play2.setContentsMargins(0, 0, 0, 0); play2.setSpacing(4)
         play2.addWidget(_label("推理精度", bold=True))
@@ -539,18 +553,20 @@ class MainWindow(QMainWindow):
         self.precision_combo.addItems(adapter.PRECISION_MODES)
         self.precision_combo.setCurrentText(
             self.s["params"].get("precision_mode", "auto"))
-        self.precision_combo.setToolTip(
-            "auto 按官方显卡规则 / fp16 快 / fp32 音质优先, "
-            "切换会重载云端模型")
         self.precision_combo.currentTextChanged.connect(
             self._precision_changed)
         play2.addWidget(self.precision_combo)
-        idx = counts["basic"] + 1
-        tabs["basic"].addWidget(prec_cell, idx // 3, idx % 3)
-        for play in tabs.values():
-            play.setRowStretch(play.rowCount(), 1)
-        body.addWidget(self.param_tabs)
+        play2.addWidget(_label(
+            "auto: 自动选择, 按官方显卡规则 (新卡 FP16, "
+            "Pascal/16 系 FP32)\n"
+            "fp16: 半精度, 显存低, 速度稍快, 音质略差\n"
+            "fp32: 全精度, 音质更好, 显存更高, 延迟多约 10ms; "
+            "切换会重载云端模型", muted=True, wrap=True))
+        grid.addWidget(prec_cell, 0, 1)
+        grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
+        body.addLayout(grid)
         lay.addWidget(card)
+
 
     def _param_row(self, definition):
         """Compact slider cell: label left, value right, thin track below."""
@@ -574,7 +590,17 @@ class MainWindow(QMainWindow):
             lambda v, k=key: self._slider_changed(k, v))
         entry.editingFinished.connect(lambda k=key: self._entry_committed(k))
         head.addWidget(entry)
-        if definition["unit"]:
+        official = {
+            "index_rate": "比例 (官方 0-1)",
+            "fade_in_out": "ms (官方 s)",
+            "loudness_factor": "x (官方倍率)",
+            "extra_inference_time": "秒 (官方 s)",
+            "gender_factor": "(官方 formant)",
+            "sample_length": "秒 (官方 s)",
+        }.get(key)
+        if official:
+            head.addWidget(_label(official, muted=True))
+        elif definition["unit"]:
             head.addWidget(_label(definition["unit"], muted=True))
         lay.addLayout(head)
         lay.addWidget(slider)
@@ -1392,15 +1418,23 @@ class MainWindow(QMainWindow):
         precision = status.get("precision")
         precision_ok = status.get("precision_ok", True)
         model_loaded = bool(status.get("model_loaded"))
-        self.accel_labels["cuda_graph"].setText(
-            "● 已启用" if graph else "○ 未启用")
-        self.accel_labels["prewarm"].setText(
-            "● 已完成" if prewarm else
-            "○ 未完成" if model_loaded else "等待选模型")
+        def paint(key, text, ok):
+            label = self.accel_labels[key]
+            label.setText(text)
+            label.setStyleSheet(
+                "color: #3ddc84; font-weight: bold;" if ok else
+                "color: #ff5252; font-weight: bold;")
+        paint("cuda_graph", "● 已启用" if graph else "● 未启用",
+              bool(graph))
+        paint("prewarm",
+              "● 已完成" if prewarm else
+              "● 未完成" if model_loaded else "等待选模型",
+              bool(prewarm))
         mode = status.get("precision_mode", "auto")
-        self.accel_labels["precision"].setText(
-            {"fp16": "● FP16", "fp32": "● FP32", "cpu": "○ CPU"}.get(
-                precision, "未检测") + f" ({mode})")
+        paint("precision",
+              {"fp16": "● FP16", "fp32": "● FP32", "cpu": "● CPU"}.get(
+                  precision, "未检测") + f" ({mode})",
+              precision in ("fp16", "fp32") and precision_ok is not False)
         if "articulation_pad_cloud" in status:
             self.articulation_status.setText(
                 "云端干声: ✓ 有效" if status["articulation_pad_cloud"]
@@ -1866,7 +1900,7 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------------- cloud
     def _update_gpu_info(self):
-        self.gpu_info_label.setText(self.b.gpu_package_info())
+        self.gpu_info_label.setText("")
 
     def _gpu_type_selected(self, gpu_type):
         self.s["gpu_type"] = gpu_type
