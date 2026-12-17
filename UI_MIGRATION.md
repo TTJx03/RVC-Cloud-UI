@@ -126,3 +126,18 @@ py -m PyInstaller --noconfirm --clean packaging\RVCLinkQt.spec
 - 分支：本次在工作区直接新增文件，未建 Git 分支、未推送（按任务
   要求不推送）；合入时建议建 `ui-pyside6-migration` 分支整体提交
   新增文件，核心文件无 diff 可直接核对。
+
+## 设计参考与归属（2026-12-17 视觉打磨）
+
+本轮 Qt 视觉打磨（炭黑深色 / 暖纸浅色、细滑杆、状态胶囊、克制的
+粉色强调）参考了开源项目 RVC Studio（GitHub: Mavic-png/rvc-ui-，
+MIT License，Copyright 含 Mavic-png 等）的界面方向。该项目的
+NOTICE 说明其配色与设计 token 参考「歸藏設計」(AGPL-3.0) 的公开
+设计规范、未使用其源代码。
+
+本项目为**独立实现**：未复制该参考项目的任何源代码、QSS、素材或
+文案；`src/client_qt/theme.py` 的 token 与样式、`window.py` 的
+电平表与页面淡入均为本项目原创代码，仅借鉴「专业音频工作站」
+这一通用设计方向（深炭黑 / 暖纸配色、细轨道滑杆、胶囊状态）。
+核心代码（cloud / protocol / config / server / adapter 逻辑）
+在本轮中未修改。

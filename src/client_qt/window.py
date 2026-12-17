@@ -13,11 +13,12 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
+    QGraphicsOpacityEffect, QPlainTextEdit, QProgressBar, QPushButton,
+    QScrollArea, QSlider,
     QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -82,16 +83,16 @@ def _btn(text, slot=None, kind="ghost"):
 def _card(title, desc=""):
     frame = QFrame(); frame.setObjectName("Card")
     outer = QVBoxLayout(frame)
-    outer.setContentsMargins(20, 16, 20, 16)
-    outer.setSpacing(6)
+    outer.setContentsMargins(16, 12, 16, 12)
+    outer.setSpacing(4)
     title_lab = QLabel(title); title_lab.setObjectName("SectionTitle")
     outer.addWidget(title_lab)
     if desc:
         outer.addWidget(_label(desc, muted=True, wrap=True))
     body = QWidget()
     body_layout = QVBoxLayout(body)
-    body_layout.setContentsMargins(0, 4, 0, 0)
-    body_layout.setSpacing(8)
+    body_layout.setContentsMargins(0, 2, 0, 0)
+    body_layout.setSpacing(7)
     outer.addWidget(body)
     return frame, body_layout
 
@@ -100,7 +101,7 @@ def _row(*widgets, stretch_last=False):
     box = QWidget()
     lay = QHBoxLayout(box)
     lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(10)
+    lay.setSpacing(8)
     has_stretch = False
     for i, w in enumerate(widgets):
         if isinstance(w, str):
@@ -151,6 +152,10 @@ class MainWindow(QMainWindow):
         self._deploy_step = ""
         self._ping_inflight = False
         self._articulation_recording = False
+        self._input_level_db = None    # last server input_rms_db
+        self._level_display = 0.0      # 0..1 meter position
+        self._level_updated_at = 0.0
+        self._page_fade = None
         self._build()
         self._wire_backend()
         self.apply_theme("dark")
@@ -168,6 +173,11 @@ class MainWindow(QMainWindow):
         self._watchdog_timer.start(500)
         self._deploy_timer = QTimer(self)
         self._deploy_timer.timeout.connect(self._deploy_tick)
+        # Level-meter release/decay tick (presentation only; the value
+        # itself only ever comes from server stats, never animated in).
+        self._level_timer = QTimer(self)
+        self._level_timer.timeout.connect(self._level_tick)
+        self._level_timer.start(100)
 
     # ------------------------------------------------------------------ build
     def _build(self):
@@ -180,7 +190,7 @@ class MainWindow(QMainWindow):
         body_lay.addWidget(self._build_nav())
         main = QWidget()
         main_lay = QVBoxLayout(main)
-        main_lay.setContentsMargins(24, 22, 24, 12); main_lay.setSpacing(12)
+        main_lay.setContentsMargins(20, 16, 20, 10); main_lay.setSpacing(10)
         header = QHBoxLayout()
         titles = QVBoxLayout(); titles.setSpacing(2)
         self.page_title = QLabel("变声"); self.page_title.setObjectName("PageTitle")
@@ -189,9 +199,9 @@ class MainWindow(QMainWindow):
         header.addLayout(titles); header.addStretch(1)
         self.conn_dot = QLabel("●")
         self.conn_pill_text = QLabel("未连接")
-        pill = QFrame(); pill.setObjectName("InnerCard")
+        pill = QFrame(); pill.setObjectName("StatusPill")
         pill_lay = QHBoxLayout(pill)
-        pill_lay.setContentsMargins(12, 5, 12, 5); pill_lay.setSpacing(6)
+        pill_lay.setContentsMargins(11, 4, 11, 4); pill_lay.setSpacing(6)
         pill_lay.addWidget(self.conn_dot); pill_lay.addWidget(self.conn_pill_text)
         header.addWidget(pill)
         main_lay.addLayout(header)
@@ -203,7 +213,7 @@ class MainWindow(QMainWindow):
             scroll = QScrollArea(); scroll.setWidgetResizable(True)
             page = QWidget()
             lay = QVBoxLayout(page)
-            lay.setContentsMargins(0, 0, 8, 12); lay.setSpacing(16)
+            lay.setContentsMargins(0, 0, 8, 10); lay.setSpacing(12)
             builder(lay)
             lay.addStretch(1)
             scroll.setWidget(page)
@@ -213,7 +223,7 @@ class MainWindow(QMainWindow):
         body_lay.addWidget(main, 1)
         root_lay.addWidget(body, 1)
         status = QWidget(); status.setObjectName("StatusBar")
-        status.setFixedHeight(34)
+        status.setFixedHeight(30)
         status_lay = QHBoxLayout(status)
         status_lay.setContentsMargins(16, 0, 16, 0)
         self.status_label = _label("就绪", muted=True)
@@ -223,9 +233,9 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
     def _build_nav(self):
-        nav = QWidget(); nav.setObjectName("Nav"); nav.setFixedWidth(248)
+        nav = QWidget(); nav.setObjectName("Nav"); nav.setFixedWidth(232)
         lay = QVBoxLayout(nav)
-        lay.setContentsMargins(16, 26, 16, 16); lay.setSpacing(6)
+        lay.setContentsMargins(14, 20, 14, 14); lay.setSpacing(4)
         logo_row = QHBoxLayout(); logo_row.setSpacing(10)
         mark = QLabel("◉"); mark.setObjectName("LogoMark")
         logo_row.addWidget(mark)
@@ -236,7 +246,7 @@ class MainWindow(QMainWindow):
                                 muted=True))
         logo_row.addLayout(titles); logo_row.addStretch(1)
         lay.addLayout(logo_row)
-        lay.addSpacing(14)
+        lay.addSpacing(10)
         self.nav_buttons = {}
         group = QButtonGroup(nav); group.setExclusive(True)
         for key, label in (("voice", "🎙   变声"), ("params", "🎚   参数"),
@@ -249,7 +259,7 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         bottom = QFrame(); bottom.setObjectName("InnerCard")
         blay = QVBoxLayout(bottom)
-        blay.setContentsMargins(14, 10, 14, 12); blay.setSpacing(4)
+        blay.setContentsMargins(12, 9, 12, 10); blay.setSpacing(3)
         self.nav_conn = _label("云端: 未连接", muted=True, wrap=True)
         self.nav_model = _label("模型: 未选择", muted=True, wrap=True)
         self.nav_device = _label("设备: —", muted=True, wrap=True)
@@ -323,7 +333,7 @@ class MainWindow(QMainWindow):
                 ("🔊", "音频输出", self.output_combo, "output_device")):
             inner = QFrame(); inner.setObjectName("InnerCard")
             ilay = QHBoxLayout(inner)
-            ilay.setContentsMargins(16, 12, 16, 12); ilay.setSpacing(16)
+            ilay.setContentsMargins(14, 9, 14, 9); ilay.setSpacing(12)
             ilay.addWidget(_label(f"{icon}  {label}", bold=True))
             combo.currentTextChanged.connect(
                 lambda text, k=key: self._device_changed(k, text))
@@ -358,21 +368,41 @@ class MainWindow(QMainWindow):
         lay.addWidget(card)
 
         card, body = _card("实时延迟")
-        row = QHBoxLayout(); row.setSpacing(10)
+        row = QHBoxLayout(); row.setSpacing(8)
         self.latency_labels = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
                            ("inference", "云端推理"), ("buffer", "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QFrame(); cell.setObjectName("InnerCard")
             clay = QVBoxLayout(cell)
-            clay.setContentsMargins(10, 10, 10, 10); clay.setSpacing(2)
-            name = _label(label, muted=True); name.setAlignment(Qt.AlignCenter)
+            clay.setContentsMargins(8, 8, 8, 8); clay.setSpacing(1)
+            name = QLabel(label); name.setObjectName("StatName")
+            name.setAlignment(Qt.AlignCenter)
             value = QLabel("—"); value.setObjectName("StatValue")
             value.setAlignment(Qt.AlignCenter)
             clay.addWidget(name); clay.addWidget(value)
             row.addWidget(cell, 1)
             self.latency_labels[key] = value
         body.addLayout(row)
+        # IN level meter: fed only by server stats input_rms_db
+        # (-60..0 dB). No data -> empty bar + "—", no fake animation.
+        meter_row = QHBoxLayout(); meter_row.setSpacing(8)
+        meter_name = QLabel("IN 输入电平")
+        meter_name.setObjectName("StatName")
+        self.level_meter = QProgressBar()
+        self.level_meter.setObjectName("LevelMeter")
+        self.level_meter.setRange(0, 1000)
+        self.level_meter.setValue(0)
+        self.level_meter.setTextVisible(False)
+        self.level_meter.setFixedHeight(6)
+        self.level_db_label = QLabel("— dB")
+        self.level_db_label.setObjectName("MeterDb")
+        self.level_db_label.setFixedWidth(64)
+        self.level_db_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        meter_row.addWidget(meter_name)
+        meter_row.addWidget(self.level_meter, 1)
+        meter_row.addWidget(self.level_db_label)
+        body.addLayout(meter_row)
         lay.addWidget(card)
 
         self.start_button = QPushButton("▶  开始变声")
@@ -385,7 +415,7 @@ class MainWindow(QMainWindow):
         card, body = _card(
             "预设", "只调整采样 / 流式相关参数, 不改变音调等音色参数; "
                     "自动调优按当前网络往返延迟选择。修改后自动下发并保存。")
-        grid = QGridLayout(); grid.setSpacing(10)
+        grid = QGridLayout(); grid.setSpacing(8)
         self.preset_buttons = {}
         group = QButtonGroup(card); group.setExclusive(True)
         for idx, name in enumerate(adapter.PRESET_NAMES):
@@ -408,7 +438,7 @@ class MainWindow(QMainWindow):
                            ("streaming", "流式高级")):
             page = QWidget()
             play = QVBoxLayout(page)
-            play.setContentsMargins(8, 10, 8, 10); play.setSpacing(4)
+            play.setContentsMargins(6, 8, 6, 8); play.setSpacing(2)
             tabs[key] = play
             self.param_tabs.addTab(page, label)
         for definition in adapter.PARAM_DEFS:
@@ -434,7 +464,7 @@ class MainWindow(QMainWindow):
     def _param_row(self, definition):
         key = definition["key"]
         row = QWidget(); lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 4, 0, 4); lay.setSpacing(16)
+        lay.setContentsMargins(0, 3, 0, 3); lay.setSpacing(14)
         left = QWidget(); left.setFixedWidth(300)
         llay = QVBoxLayout(left)
         llay.setContentsMargins(0, 0, 0, 0); llay.setSpacing(0)
@@ -564,7 +594,7 @@ class MainWindow(QMainWindow):
         self.deploy_log.setFixedHeight(150)
         play.addWidget(self.deploy_log)
         body.addWidget(panel)
-        grid = QGridLayout(); grid.setSpacing(10)
+        grid = QGridLayout(); grid.setSpacing(8)
         buttons = [
             ("测试连接", self.cloud_test, "ghost"),
             ("一键部署并启动云端", self.cloud_deploy, "primary"),
@@ -674,9 +704,13 @@ class MainWindow(QMainWindow):
         QApplication.instance().setStyleSheet(build_qss(self._tokens))
         self._refresh_nav_status()
         self._update_latency_panel()
+        self._paint_level_meter()
 
     def show_page(self, key):
+        changed = getattr(self, "current_page", None) != key
         self.stack.setCurrentWidget(self.pages[key])
+        if changed:
+            self._fade_in_page(self.pages[key])
         titles = {
             "voice": ("变声", "连接云端、选择模型与设备, 开始实时变声"),
             "params": ("参数", "预设与 RVC / 流式参数, 修改后自动下发云端"),
@@ -688,6 +722,72 @@ class MainWindow(QMainWindow):
         self.nav_buttons[key].setChecked(True)
         self.current_page = key
         self._refresh_nav_status()
+
+    def _fade_in_page(self, page):
+        """150 ms opacity fade on page switch (presentation only)."""
+        if self._page_fade is not None:
+            self._page_fade.stop()
+        effect = QGraphicsOpacityEffect(page)
+        effect.setOpacity(0.0)
+        page.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(150)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _done(page=page, effect=effect):
+            if page.graphicsEffect() is effect:
+                page.setGraphicsEffect(None)
+
+        anim.finished.connect(_done)
+        self._page_fade = anim
+        anim.start()
+
+    # ------------------------------------------------------------ level meter
+    def _set_input_level(self, db):
+        """Server-reported input RMS (dBFS); instant attack, slow release."""
+        try:
+            db = float(db)
+        except (TypeError, ValueError):
+            return
+        self._input_level_db = db
+        self._level_updated_at = time.monotonic()
+        mapped = min(1.0, max(0.0, (db + 60.0) / 60.0))
+        self._level_display = max(mapped, self._level_display * 0.85)
+        self._paint_level_meter()
+
+    def _paint_level_meter(self):
+        if not hasattr(self, "level_meter"):
+            return
+        self.level_meter.setValue(int(self._level_display * 1000))
+        db = self._input_level_db
+        if db is None:
+            self.level_db_label.setText("— dB")
+            self.level_meter.setStyleSheet("")
+            return
+        self.level_db_label.setText(f"{db:.0f} dB")
+        t = getattr(self, "_tokens", tokens_for("dark"))
+        color = (t["red"] if db > -3 else
+                 t["amber"] if db > -12 else t["green"])
+        self.level_meter.setStyleSheet(
+            f"QProgressBar#LevelMeter::chunk {{ background: {color};"
+            " border-radius: 3px; }")
+
+    def _level_tick(self):
+        """Decay the meter when stats stop; clear to — when stale."""
+        if self._input_level_db is None:
+            return
+        stale = time.monotonic() - self._level_updated_at
+        if stale > 2.5:
+            self._input_level_db = None
+            self._level_display = 0.0
+            self._paint_level_meter()
+        elif stale > 0.35 and self._level_display > 0.0:
+            self._level_display *= 0.82
+            if self._level_display < 0.005:
+                self._level_display = 0.0
+            self._paint_level_meter()
 
     def _refresh_nav_status(self):
         if not hasattr(self, "nav_conn"):
@@ -1151,6 +1251,8 @@ class MainWindow(QMainWindow):
     def _on_stats(self, meta):
         if isinstance(meta, dict) and meta.get("inference_ms") is not None:
             self.b.last_inference_ms = float(meta["inference_ms"])
+        if isinstance(meta, dict) and meta.get("input_rms_db") is not None:
+            self._set_input_level(meta["input_rms_db"])
         self._update_latency_panel()
         if self.b.streaming and not self.b.passthrough_warned:
             if self.warn_if_passthrough(meta):
@@ -1319,6 +1421,9 @@ class MainWindow(QMainWindow):
                               on_error_extra=failed)
 
     def _stop_streaming_ui(self):
+        self._input_level_db = None
+        self._level_display = 0.0
+        self._paint_level_meter()
         self.b.streaming = False
         self.b.audio.stop()
         self.start_button.setEnabled(True)
