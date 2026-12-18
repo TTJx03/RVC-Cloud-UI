@@ -319,6 +319,8 @@ class MainWindow(QMainWindow):
         self.mode = self.s.get("mode", "cloud")
         self.mode_buttons = {}
         mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
+        mode_head = QLabel("模式"); mode_head.setObjectName("NavStatusHead")
+        lay.addWidget(mode_head)
         mode_row = QHBoxLayout(); mode_row.setSpacing(0)
         for key, label in (("cloud", "云端变声"),
                            ("local", "本地端手机变声")):
@@ -802,6 +804,10 @@ class MainWindow(QMainWindow):
         self.local_card.setVisible(mode == "local")
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
+        if mode == "local":
+            # Leave the cloud deploy page immediately; staying there
+            # left its buttons clickable in local mode.
+            self.show_page("voice")
         self.set_status(
             "当前模式: 云端变声" if mode == "cloud"
             else "当前模式: 本地端手机变声")
