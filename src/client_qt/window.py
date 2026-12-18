@@ -565,6 +565,12 @@ class MainWindow(QMainWindow):
         grid.addWidget(prec_cell, 0, 1)
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
         body.addLayout(grid)
+        self.symmetric_check = QCheckBox(
+            "声码器对称上下文 (阶段三实验, 默认关, 开启多约 80ms 延迟)")
+        self.symmetric_check.setChecked(
+            bool(self.s["params"].get("symmetric_context", False)))
+        self.symmetric_check.toggled.connect(self._symmetric_toggled)
+        body.addWidget(self.symmetric_check)
         lay.addWidget(card)
 
 
@@ -627,6 +633,10 @@ class MainWindow(QMainWindow):
 
     def _f0_changed(self, text):
         self.s["params"]["f0_method"] = text
+        self._on_param_changed()
+
+    def _symmetric_toggled(self, value):
+        self.s["params"]["symmetric_context"] = bool(value)
         self._on_param_changed()
 
     def _precision_changed(self, text):
