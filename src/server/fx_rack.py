@@ -53,26 +53,18 @@ def _biquad(kind, fc, gain_db, q, sr):
 
 class _BiquadState:
     def __init__(self):
-        self.x1 = self.x2 = self.y1 = self.y2 = 0.0
         self.coeff_key = None
         self.b = self.a = None
+        self.zi = None
 
     def process(self, x, kind, fc, gain_db, q, sr):
+        from scipy.signal import lfilter
         key = (kind, round(fc, 1), round(gain_db, 2), q, sr)
         if key != self.coeff_key:
             self.coeff_key = key
             self.b, self.a = _biquad(kind, fc, gain_db, q, sr)
-        b, a = self.b, self.a
-        y = np.empty_like(x)
-        x1, x2, y1, y2 = self.x1, self.x2, self.y1, self.y2
-        for i in range(len(x)):
-            xi = x[i]
-            yi = (b[0] * xi + b[1] * x1 + b[2] * x2
-                  - a[1] * y1 - a[2] * y2)
-            y[i] = yi
-            x2, x1 = x1, xi
-            y2, y1 = y1, yi
-        self.x1, self.x2, self.y1, self.y2 = x1, x2, y1, y2
+            self.zi = np.zeros(2)
+        y, self.zi = lfilter(self.b, self.a, x, zi=self.zi)
         return y
 
 
@@ -94,24 +86,31 @@ class FxRack:
     def reset(self):
         self.__init__()
 
+    @staticmethod
+    def _envelope(level, attack_ms, release_ms, sr, state):
+        """One-pole envelope via lfilter (release coef) with attack
+        approximated by a short max-window; state carries tail."""
+        from scipy.signal import lfilter
+        rel = math.exp(-1.0 / (max(1.0, release_ms) / 1000 * sr))
+        atk = math.exp(-1.0 / (max(0.1, attack_ms) / 1000 * sr))
+        fast, _ = lfilter([1 - atk], [1, -atk], level,
+                          zi=np.array([state * atk]))
+        env, _ = lfilter([1 - rel], [1, -rel], level,
+                         zi=np.array([state * rel]))
+        env = np.maximum(fast, env)
+        return env, float(env[-1]) if len(env) else state
+
     # ---------------------------------------------------------- nodes
     def _deesser(self, x, p, sr):
         amount = min(max(float(p.get("amount", 30.0)), 0.0), 100.0) / 100.0
         if amount <= 0:
             return x
         band = self._deess_bp.process(x, "highpass", 5500.0, 0.0, 0.707, sr)
-        env = self._deess_env
-        atk = math.exp(-1.0 / (0.001 * sr))
-        rel = math.exp(-1.0 / (0.05 * sr))
-        gain = np.empty_like(x)
-        for i in range(len(x)):
-            level = abs(band[i])
-            coef = atk if level > env else rel
-            env = coef * env + (1 - coef) * level
-            # Reduce only when sibilant band is strong.
-            over = max(0.0, env - 0.01)
-            gain[i] = max(1.0 - amount * 0.6, 1.0 / (1.0 + amount * over * 8.0))
-        self._deess_env = env
+        env, self._deess_env = self._envelope(
+            np.abs(band), 1.0, 50.0, sr, self._deess_env)
+        over = np.maximum(0.0, env - 0.01)
+        gain = np.maximum(1.0 - amount * 0.6,
+                          1.0 / (1.0 + amount * over * 8.0))
         return x * gain
 
     def _eq(self, x, p, sr):
@@ -128,27 +127,18 @@ class FxRack:
     def _compressor(self, x, p, sr):
         thr = float(p.get("threshold_db", -18.0))
         ratio = max(1.0, float(p.get("ratio", 2.5)))
-        atk = math.exp(-1.0 / (max(0.1, float(p.get("attack_ms", 10.0))) / 1000 * sr))
-        rel = math.exp(-1.0 / (max(1.0, float(p.get("release_ms", 120.0))) / 1000 * sr))
         makeup = 10 ** (float(p.get("makeup_db", 0.0)) / 20)
         knee = 6.0
-        env = self._comp_env
-        y = np.empty_like(x)
-        for i in range(len(x)):
-            level = abs(x[i])
-            coef = atk if level > env else rel
-            env = coef * env + (1 - coef) * level
-            env_db = 20 * math.log10(env + 1e-9)
-            over = env_db - thr
-            if over <= -knee / 2:
-                gr_db = 0.0
-            elif over >= knee / 2:
-                gr_db = over * (1.0 / ratio - 1.0)
-            else:
-                gr_db = (1.0 / ratio - 1.0) * (over + knee / 2) ** 2 / (2 * knee)
-            y[i] = x[i] * (10 ** (gr_db / 20)) * makeup
-        self._comp_env = env
-        return y
+        env, self._comp_env = self._envelope(
+            np.abs(x), float(p.get("attack_ms", 10.0)),
+            float(p.get("release_ms", 120.0)), sr, self._comp_env)
+        over = 20 * np.log10(env + 1e-9) - thr
+        slope = 1.0 / ratio - 1.0
+        gr_db = np.where(
+            over <= -knee / 2, 0.0,
+            np.where(over >= knee / 2, over * slope,
+                     slope * (over + knee / 2) ** 2 / (2 * knee)))
+        return x * (10 ** (gr_db / 20)) * makeup
 
     def _reverb(self, x, p, sr):
         wet = min(max(float(p.get("wet_pct", 6.0)), 0.0), 35.0) / 100.0
@@ -176,23 +166,34 @@ class FxRack:
             buf, pos = comb[0], comb[1]
             out = np.empty_like(x)
             lp = comb[3]
-            for i in range(len(x)):
-                v = buf[pos]
-                lp = 0.7 * lp + 0.3 * v
-                buf[pos] = delayed[i] + lp * fb
-                out[i] = v
-                pos = (pos + 1) % len(buf)
+            done = 0
+            while done < len(x):
+                n = min(len(buf) - pos, len(x) - done)
+                v = buf[pos:pos + n].copy()
+                # damping one-pole across the chunk
+                from scipy.signal import lfilter
+                lp_seq, zi = lfilter([0.3], [1, -0.7], v,
+                                     zi=np.array([lp * 0.7]))
+                lp = float(lp_seq[-1])
+                buf[pos:pos + n] = delayed[done:done + n] + lp_seq * fb
+                out[done:done + n] = v
+                pos = (pos + n) % len(buf)
+                done += n
             comb[1], comb[3] = pos, lp
             wet_sig += out
         wet_sig /= len(self._verb_combs)
         for ap in self._verb_allpass:
             buf, pos = ap
             out = np.empty_like(x)
-            for i in range(len(x)):
-                v = buf[pos]
-                out[i] = -0.5 * wet_sig[i] + v
-                buf[pos] = wet_sig[i] + 0.5 * v
-                pos = (pos + 1) % len(buf)
+            done = 0
+            while done < len(x):
+                n = min(len(buf) - pos, len(x) - done)
+                v = buf[pos:pos + n].copy()
+                seg = wet_sig[done:done + n]
+                out[done:done + n] = -0.5 * seg + v
+                buf[pos:pos + n] = seg + 0.5 * v
+                pos = (pos + n) % len(buf)
+                done += n
             ap[1] = pos
             wet_sig = out
         wet_sig = self._verb_lp.process(

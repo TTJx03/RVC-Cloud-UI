@@ -1118,7 +1118,7 @@ class RVCPackageEngine:
             log.info("symmetric_context -> %s", symmetric)
         sola_key = (cf, search, context_frames, int(sample_rate),
                     samples.size, out_rate, block_len_out,
-                    articulation_enabled, symmetric)
+                    articulation_enabled)
         if sola_key != self._sola_key:
             self._sola_key = sola_key
             self._sola_buffer = None
