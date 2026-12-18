@@ -319,16 +319,18 @@ class MainWindow(QMainWindow):
         self.mode = self.s.get("mode", "cloud")
         self.mode_buttons = {}
         mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
+        mode_row = QHBoxLayout(); mode_row.setSpacing(0)
         for key, label in (("cloud", "云端变声"),
                            ("local", "本地端手机变声")):
             btn = QPushButton(label)
-            btn.setObjectName("NavBtn"); btn.setCheckable(True)
+            btn.setObjectName("ModeSeg"); btn.setCheckable(True)
             btn.setChecked(self.mode == key)
             btn.clicked.connect(
                 lambda _c=False, k=key: self._switch_mode(k))
-            mode_group.addButton(btn); lay.addWidget(btn)
+            mode_group.addButton(btn); mode_row.addWidget(btn, 1)
             self.mode_buttons[key] = btn
-        lay.addSpacing(8)
+        lay.addLayout(mode_row)
+        lay.addSpacing(10)
         self.nav_buttons = {}
         group = QButtonGroup(nav); group.setExclusive(True)
         for key, label in (("voice", "主控台"), ("params", "参数"),

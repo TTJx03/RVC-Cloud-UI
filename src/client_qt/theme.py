@@ -104,6 +104,14 @@ QPushButton#NavBtn:checked {{ background: {t['selected']};
                               color: {t['text']}; font-weight: 700;
                               border-left: 3px solid {t['pink']}; }}
 QPushButton#NavBtn:checked:hover {{ background: {t['input']}; }}
+QPushButton#ModeSeg {{ background: {t['input']};
+                      border: 1px solid {t['border']};
+                      padding: 7px 4px; font-size: 12px;
+                      color: {t['muted']}; }}
+QPushButton#ModeSeg:checked {{ background: {t['pink']};
+                              color: white; font-weight: 700;
+                              border-color: {t['pink']}; }}
+QPushButton#ModeSeg:disabled {{ color: {t['border']}; }}
 QLabel#NavStatusHead {{ font-size: 11px; font-weight: 700;
                         letter-spacing: 1px; color: {t['muted']}; }}
 QLabel#NavStatusValue {{ font-size: 12px; color: {t['text']}; }}
