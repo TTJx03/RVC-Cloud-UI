@@ -566,12 +566,117 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
         body.addLayout(grid)
         self.symmetric_check = QCheckBox(
-            "声码器对称上下文 (阶段三实验, 默认关, 开启多约 80ms 延迟)")
+            "声码器对称上下文（测试阶段）：开启后多约 80ms 延迟，实测拼接改善不明显。默认关，仅供对比测试。")
         self.symmetric_check.setChecked(
             bool(self.s["params"].get("symmetric_context", False)))
         self.symmetric_check.toggled.connect(self._symmetric_toggled)
         body.addWidget(self.symmetric_check)
         lay.addWidget(card)
+        lay.addWidget(self._fx_card())
+
+
+    FX_DEFS = [
+        ("deesser", "齿音抑制", [("amount", "抑制强度", 0, 100, 30, "%")]),
+        ("eq", "三段人声 EQ", [("low_cut_hz", "低切", 20, 250, 80, "Hz"),
+                               ("presence_db", "明晰 3.2k", -6, 6, 0, "dB"),
+                               ("high_shelf_db", "高频 6.5k", -12, 6, 0, "dB")]),
+        ("compressor", "轻压缩", [("threshold_db", "阈值", -36, 0, -18, "dB"),
+                                  ("ratio", "压缩比", 1, 8, 2.5, ":1"),
+                                  ("makeup_db", "补偿", 0, 12, 2, "dB")]),
+        ("reverb", "小房间混响", [("wet_pct", "干湿比", 0, 35, 6, "%"),
+                                  ("decay_s", "衰减", 0.1, 1.2, 0.22, "s")]),
+        ("limiter", "软限幅", [("ceiling_db", "天花板", -6, -0.3, -0.5, "dB")]),
+    ]
+
+    def _fx_state(self):
+        fx = self.s["params"].setdefault("fx", {})
+        for name, _label, params in self.FX_DEFS:
+            node = fx.setdefault(name, {"enabled": False})
+            for key, _l, _mn, _mx, default, _u in params:
+                node.setdefault(key, default)
+        return fx
+
+    def _fx_card(self):
+        card, body = _card("效果机架 (后级, 云端执行, 默认全关)")
+        fx = self._fx_state()
+        self._fx_checks = {}
+        self._fx_sliders = {}
+        preset_row = QHBoxLayout()
+        for label, preset in (("极简原声", "minimal"),
+                              ("连麦清透", "clear"),
+                              ("全部关闭", "off")):
+            btn = QPushButton(label)
+            btn.clicked.connect(
+                lambda _c=False, p=preset: self._fx_preset(p))
+            preset_row.addWidget(btn)
+        preset_row.addStretch(1)
+        body.addLayout(preset_row)
+        for name, label, params in self.FX_DEFS:
+            row = QHBoxLayout()
+            check = QCheckBox(label)
+            check.setChecked(bool(fx[name].get("enabled")))
+            check.toggled.connect(
+                lambda v, n=name, l=label: self._fx_toggled(n, l, v))
+            self._fx_checks[name] = check
+            row.addWidget(check)
+            for key, plabel, mn, mx, default, unit in params:
+                row.addWidget(_label(plabel, muted=True))
+                slider = QSlider(Qt.Horizontal)
+                slider.setRange(0, 1000)
+                value = float(fx[name].get(key, default))
+                slider.setValue(int((value - mn) / (mx - mn) * 1000))
+                slider.setFixedWidth(110)
+                val = _label(f"{value:g}{unit}", muted=True)
+                slider.valueChanged.connect(
+                    lambda v, n=name, k=key, mn=mn, mx=mx, u=unit,
+                    w=val, l=label, pl=plabel:
+                    self._fx_slider(n, k, mn + v / 1000 * (mx - mn),
+                                    u, w, l, pl))
+                self._fx_sliders[(name, key)] = (slider, val, mn, mx, unit)
+                row.addWidget(slider)
+                row.addWidget(val)
+            row.addStretch(1)
+            body.addLayout(row)
+        return card
+
+    def _fx_toggled(self, name, label, value):
+        self._fx_state()[name]["enabled"] = bool(value)
+        self._note_param_change(f"{label} = {'开' if value else '关'}")
+        self._on_param_changed()
+
+    def _fx_slider(self, name, key, value, unit, widget, label, plabel):
+        self._fx_state()[name][key] = round(float(value), 3)
+        widget.setText(f"{value:g}{unit}")
+        self._note_param_change(f"{label} {plabel} = {value:g}{unit}")
+        self._on_param_changed()
+
+    def _fx_preset(self, preset):
+        fx = self._fx_state()
+        for node in fx.values():
+            node["enabled"] = False
+        if preset == "minimal":
+            fx["deesser"].update(enabled=True, amount=30)
+            fx["limiter"].update(enabled=True, ceiling_db=-0.5)
+        elif preset == "clear":
+            fx["compressor"].update(enabled=True, threshold_db=-18,
+                                    ratio=2.5, makeup_db=2)
+            fx["reverb"].update(enabled=True, wet_pct=6, decay_s=0.22)
+            fx["limiter"].update(enabled=True, ceiling_db=-0.5)
+        for name, check in self._fx_checks.items():
+            check.blockSignals(True)
+            check.setChecked(bool(fx[name].get("enabled")))
+            check.blockSignals(False)
+        for (name, key), (slider, val, mn, mx, unit) in \
+                self._fx_sliders.items():
+            value = float(fx[name].get(key, mn))
+            slider.blockSignals(True)
+            slider.setValue(int((value - mn) / (mx - mn) * 1000))
+            slider.blockSignals(False)
+            val.setText(f"{value:g}{unit}")
+        names = {"minimal": "极简原声", "clear": "连麦清透",
+                 "off": "全部关闭"}
+        self._note_param_change(f"效果预设 = {names[preset]}")
+        self._on_param_changed()
 
 
     def _param_row(self, definition):

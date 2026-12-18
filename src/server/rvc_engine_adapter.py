@@ -906,6 +906,10 @@ class RVCPackageEngine:
             out_samples = self._deesser.process(out_samples, out_rate)
             out_samples = self._gate.apply(
                 out_samples, level_db, threshold_db, out_rate)
+            if getattr(self, "_fx", None) is None:
+                from server.fx_rack import FxRack
+                self._fx = FxRack()
+            out_samples = self._fx.process(out_samples, config, out_rate)
             pcm_out = (np.clip(out_samples, -1.0, 1.0)
                        * 32767.0).astype("<i2").tobytes()
             return pcm_out, {
