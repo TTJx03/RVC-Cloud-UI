@@ -416,6 +416,7 @@ class MainWindow(QMainWindow):
         body.addLayout(stats)
         lay.addWidget(card)
 
+        lay.addWidget(self._device_status_card())
         lay.addWidget(self._local_card())
         card, body = _card("云端连接")
         self.cloud_conn_card = card
@@ -700,6 +701,91 @@ class MainWindow(QMainWindow):
         self._on_param_changed()
 
 
+    def _status_circle(self, glyph):
+        label = QLabel(glyph)
+        label.setFixedSize(72, 72)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setStyleSheet(
+            "background:#c62828; border-radius:36px; font-size:30px;")
+        return label
+
+    def _device_status_card(self):
+        card, body = _card("设备状态")
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(_btn("刷新", self._refresh_device_status))
+        body.addLayout(head)
+        row = QHBoxLayout(); row.setSpacing(24)
+        self.phone_circle = self._status_circle("📱")
+        self.phone_state = QLabel("未连接")
+        self.phone_state.setStyleSheet(
+            "color:#ff5252; font-size:20px; font-weight:700;")
+        self.phone_sub = _label("等待手机连接", muted=True)
+        left = QVBoxLayout()
+        left.addWidget(self.phone_state); left.addWidget(self.phone_sub)
+        row.addWidget(self.phone_circle); row.addLayout(left)
+        row.addStretch(1)
+        self.engine_circle = self._status_circle("〰")
+        self.engine_state = QLabel("变声引擎")
+        self.engine_state.setStyleSheet(
+            "color:#ff5252; font-size:20px; font-weight:700;")
+        self.engine_sub = _label("未选择 RVC 环境", muted=True)
+        right = QVBoxLayout()
+        right.addWidget(self.engine_state); right.addWidget(self.engine_sub)
+        row.addWidget(self.engine_circle); row.addLayout(right)
+        row.addStretch(1)
+        body.addLayout(row)
+        card.setVisible(self.mode == "local")
+        self.device_status_card = card
+        self._device_timer = QTimer(self)
+        self._device_timer.timeout.connect(self._refresh_device_status)
+        self._device_timer.start(2000)
+        return card
+
+    def _phone_connected(self):
+        import subprocess as _sp
+        try:
+            out = _sp.run(["netstat", "-ano"], capture_output=True,
+                          text=True, timeout=5).stdout
+        except Exception:
+            return False
+        for line in out.splitlines():
+            if ":8765" in line and "ESTABLISHED" in line:
+                parts = line.split()
+                if len(parts) >= 3 and not parts[2].startswith(
+                        ("127.0.0.1", "[::1]")):
+                    return True
+        return False
+
+    def _refresh_device_status(self):
+        if not hasattr(self, "phone_circle"):
+            return
+        connected = self._phone_connected()
+        self.phone_circle.setStyleSheet(
+            "background:%s; border-radius:36px; font-size:30px;"
+            % ("#1b7a43" if connected else "#c62828"))
+        self.phone_state.setText("已连接" if connected else "未连接")
+        self.phone_state.setStyleSheet(
+            "color:%s; font-size:20px; font-weight:700;"
+            % ("#3ddc84" if connected else "#ff5252"))
+        self.phone_sub.setText(
+            "本地端手机已就绪" if connected else "等待手机连接")
+        root = self.local_root_entry.text().strip() \
+            if hasattr(self, "local_root_entry") else ""
+        ready = False
+        if root:
+            from client.local_mode import detect_python, validate_rvc_root
+            ready = not validate_rvc_root(root) and bool(detect_python(root))
+        self.engine_circle.setStyleSheet(
+            "background:%s; border-radius:36px; font-size:30px;"
+            % ("#5e35b1" if ready else "#c62828"))
+        self.engine_state.setStyleSheet(
+            "color:%s; font-size:20px; font-weight:700;"
+            % ("#ffffff" if ready else "#ff5252"))
+        self.engine_sub.setText(
+            "本地处理 · 低延迟" if ready else "未选择 RVC 环境")
+
+
     def _local_card(self):
         card, body = _card("本地端手机变声")
         self.local_root_entry = QLineEdit(
@@ -801,6 +887,9 @@ class MainWindow(QMainWindow):
         self.mode = mode
         self.s["mode"] = mode
         self.local_card.setVisible(mode == "local")
+        self.device_status_card.setVisible(mode == "local")
+        if mode == "local":
+            self._refresh_device_status()
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
         self.nav_buttons["cloud"].setVisible(mode == "cloud")
