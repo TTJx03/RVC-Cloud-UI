@@ -701,13 +701,32 @@ class MainWindow(QMainWindow):
         self._on_param_changed()
 
 
-    def _status_circle(self, glyph):
-        label = QLabel(glyph)
+    def _status_circle(self, kind):
+        label = QLabel()
         label.setFixedSize(72, 72)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setStyleSheet(
-            "background:#c62828; border-radius:36px; font-size:30px;")
+        label._kind = kind
+        self._paint_status_circle(label, "#c62828")
         return label
+
+    def _paint_status_circle(self, label, color):
+        from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+        pix = QPixmap(72, 72); pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix); painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(color)); painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(2, 2, 68, 68)
+        pen = QPen(QColor("white")); pen.setWidth(3)
+        painter.setPen(pen); painter.setBrush(Qt.BrushStyle.NoBrush)
+        if label._kind == "phone":
+            painter.drawRoundedRect(26, 16, 20, 40, 4, 4)
+            painter.drawLine(32, 50, 40, 50)
+        else:
+            for i, h in enumerate((10, 20, 32, 20, 10)):
+                x = 20 + i * 8
+                painter.drawLine(x, 36 - h // 2, x, 36 + h // 2)
+        painter.end()
+        label.setPixmap(pix)
 
     def _device_status_card(self):
         card, body = _card("设备状态")
@@ -716,7 +735,7 @@ class MainWindow(QMainWindow):
         head.addWidget(_btn("刷新", self._refresh_device_status))
         body.addLayout(head)
         row = QHBoxLayout(); row.setSpacing(24)
-        self.phone_circle = self._status_circle("📱")
+        self.phone_circle = self._status_circle("phone")
         self.phone_state = QLabel("未连接")
         self.phone_state.setStyleSheet(
             "color:#ff5252; font-size:20px; font-weight:700;")
@@ -725,7 +744,7 @@ class MainWindow(QMainWindow):
         left.addWidget(self.phone_state); left.addWidget(self.phone_sub)
         row.addWidget(self.phone_circle); row.addLayout(left)
         row.addStretch(1)
-        self.engine_circle = self._status_circle("〰")
+        self.engine_circle = self._status_circle("wave")
         self.engine_state = QLabel("变声引擎")
         self.engine_state.setStyleSheet(
             "color:#ff5252; font-size:20px; font-weight:700;")
@@ -742,28 +761,51 @@ class MainWindow(QMainWindow):
         self._device_timer.start(2000)
         return card
 
-    def _phone_connected(self):
+    def _phone_connected_async(self, callback):
         import subprocess as _sp
-        try:
-            out = _sp.run(["netstat", "-ano"], capture_output=True,
-                          text=True, timeout=5).stdout
-        except Exception:
-            return False
-        for line in out.splitlines():
-            if ":8765" in line and "ESTABLISHED" in line:
-                parts = line.split()
-                if len(parts) >= 3 and not parts[2].startswith(
-                        ("127.0.0.1", "[::1]")):
-                    return True
-        return False
+        import threading
+
+        def work():
+            connected = False
+            try:
+                flags = getattr(_sp, "CREATE_NO_WINDOW", 0)
+                out = _sp.run(["netstat", "-ano"], capture_output=True,
+                              text=True, timeout=5,
+                              creationflags=flags).stdout
+                for line in out.splitlines():
+                    if ":8765" in line and "ESTABLISHED" in line:
+                        parts = line.split()
+                        if len(parts) >= 3 and not parts[2].startswith(
+                                ("127.0.0.1", "[::1]")):
+                            connected = True
+                            break
+            except Exception:
+                pass
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(0, lambda: callback(connected))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_phone_status(self, connected):
+        self._phone_connected_state = connected
+        if hasattr(self, "phone_circle"):
+            self._paint_status_circle(
+                self.phone_circle, "#1b7a43" if connected else "#c62828")
+            self.phone_state.setText("已连接" if connected else "未连接")
+            self.phone_state.setStyleSheet(
+                "color:%s; font-size:20px; font-weight:700;"
+                % ("#3ddc84" if connected else "#ff5252"))
+            self.phone_sub.setText(
+                "本地端手机已就绪" if connected else "等待手机连接")
 
     def _refresh_device_status(self):
         if not hasattr(self, "phone_circle"):
             return
-        connected = self._phone_connected()
-        self.phone_circle.setStyleSheet(
-            "background:%s; border-radius:36px; font-size:30px;"
-            % ("#1b7a43" if connected else "#c62828"))
+        self._phone_connected_async(
+            lambda connected: self._apply_phone_status(connected))
+        connected = getattr(self, "_phone_connected_state", False)
+        self._paint_status_circle(
+            self.phone_circle, "#1b7a43" if connected else "#c62828")
         self.phone_state.setText("已连接" if connected else "未连接")
         self.phone_state.setStyleSheet(
             "color:%s; font-size:20px; font-weight:700;"
@@ -776,9 +818,8 @@ class MainWindow(QMainWindow):
         if root:
             from client.local_mode import detect_python, validate_rvc_root
             ready = not validate_rvc_root(root) and bool(detect_python(root))
-        self.engine_circle.setStyleSheet(
-            "background:%s; border-radius:36px; font-size:30px;"
-            % ("#5e35b1" if ready else "#c62828"))
+        self._paint_status_circle(
+            self.engine_circle, "#5e35b1" if ready else "#c62828")
         self.engine_state.setStyleSheet(
             "color:%s; font-size:20px; font-weight:700;"
             % ("#ffffff" if ready else "#ff5252"))
