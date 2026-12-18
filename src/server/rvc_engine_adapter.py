@@ -1109,6 +1109,9 @@ class RVCPackageEngine:
         articulation_enabled = bool(
             config.get("articulation_enabled", False))
         symmetric = bool(config.get("symmetric_context", False))
+        if symmetric != getattr(self, "_symmetric_logged", False):
+            self._symmetric_logged = symmetric
+            log.info("symmetric_context -> %s", symmetric)
         sola_key = (cf, search, context_frames, int(sample_rate),
                     samples.size, out_rate, block_len_out,
                     articulation_enabled, symmetric)

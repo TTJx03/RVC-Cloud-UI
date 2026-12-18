@@ -617,6 +617,7 @@ class MainWindow(QMainWindow):
         self.s["params"][key] = value
         entry.blockSignals(True); entry.setText(f"{value:g}")
         entry.blockSignals(False)
+        self._note_param_change(f"{d['label']} = {value:g}{d['unit']}")
         self._on_param_changed()
 
     def _entry_committed(self, key):
@@ -633,14 +634,18 @@ class MainWindow(QMainWindow):
 
     def _f0_changed(self, text):
         self.s["params"]["f0_method"] = text
+        self._note_param_change(f"音高算法 = {text}")
         self._on_param_changed()
 
     def _symmetric_toggled(self, value):
         self.s["params"]["symmetric_context"] = bool(value)
+        self._note_param_change(
+            f"声码器对称上下文 = {'开' if value else '关'}")
         self._on_param_changed()
 
     def _precision_changed(self, text):
         self.s["params"]["precision_mode"] = text
+        self._note_param_change(f"推理精度 = {text}")
         self._on_param_changed()
 
     def _articulation_toggled(self, value):
@@ -1664,6 +1669,9 @@ class MainWindow(QMainWindow):
                          if name == "自动调优" and rtt else ""))
         self._on_param_changed()
 
+    def _note_param_change(self, text):
+        self._last_param_change = text
+
     def _on_param_changed(self):
         self.b.audio.volume = float(
             self.s["params"].get("local_output_volume", 1.0))
@@ -1684,7 +1692,12 @@ class MainWindow(QMainWindow):
 
             worker = adapter.Worker(work, self)
             worker.succeeded.connect(
-                lambda _r: self.set_status("参数已下发云端"))
+                lambda _r: self.set_status(
+                    "✓ 参数已下发云端"
+                    + (f": {self._last_param_change}"
+                       if getattr(self, "_last_param_change", "")
+                       else "")
+                    + f" ({time.strftime('%H:%M:%S')})"))
             worker.failed.connect(
                 lambda exc: self.set_status(f"参数下发失败: {exc}"))
             worker.start()
