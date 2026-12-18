@@ -583,8 +583,6 @@ class MainWindow(QMainWindow):
         ("compressor", "轻压缩", [("threshold_db", "阈值", -36, 0, -18, "dB"),
                                   ("ratio", "压缩比", 1, 8, 2.5, ":1"),
                                   ("makeup_db", "补偿", 0, 12, 2, "dB")]),
-        ("reverb", "小房间混响", [("wet_pct", "干湿比", 0, 35, 6, "%"),
-                                  ("decay_s", "衰减", 0.1, 1.2, 0.22, "s")]),
         ("limiter", "软限幅", [("ceiling_db", "天花板", -6, -0.3, -0.5, "dB")]),
     ]
 
@@ -597,7 +595,7 @@ class MainWindow(QMainWindow):
         return fx
 
     def _fx_card(self):
-        card, body = _card("效果机架 (后级, 云端执行, 默认全关)")
+        card, body = _card("效果机架（RVC 推理后，云端执行，默认全关）")
         fx = self._fx_state()
         self._fx_checks = {}
         self._fx_sliders = {}
@@ -660,7 +658,6 @@ class MainWindow(QMainWindow):
         elif preset == "clear":
             fx["compressor"].update(enabled=True, threshold_db=-18,
                                     ratio=2.5, makeup_db=2)
-            fx["reverb"].update(enabled=True, wet_pct=6, decay_s=0.22)
             fx["limiter"].update(enabled=True, ceiling_db=-0.5)
         for name, check in self._fx_checks.items():
             check.blockSignals(True)

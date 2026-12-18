@@ -1,5 +1,5 @@
 """Post-stage FX rack (stage 4): de-esser, vocal EQ, light
-compressor, small-room reverb, soft limiter.
+compressor, soft limiter.
 
 Pure CPU, zero added latency (sample-by-sample / IIR only, no
 lookahead).  Algorithm ideas reference RVC Studio's fx_rack
@@ -17,11 +17,9 @@ DEFAULT_FX = {
     "compressor": {"enabled": False, "threshold_db": -18.0,
                    "ratio": 2.5, "attack_ms": 10.0,
                    "release_ms": 120.0, "makeup_db": 2.0},
-    "reverb": {"enabled": False, "wet_pct": 6.0, "decay_s": 0.22,
-               "predelay_ms": 4.0, "high_cut_hz": 6000.0},
     "limiter": {"enabled": False, "ceiling_db": -0.5},
 }
-ORDER = ("deesser", "eq", "compressor", "reverb", "limiter")
+ORDER = ("deesser", "eq", "compressor", "limiter")
 
 
 def _biquad(kind, fc, gain_db, q, sr):
@@ -139,67 +137,6 @@ class FxRack:
             np.where(over >= knee / 2, over * slope,
                      slope * (over + knee / 2) ** 2 / (2 * knee)))
         return x * (10 ** (gr_db / 20)) * makeup
-
-    def _reverb(self, x, p, sr):
-        wet = min(max(float(p.get("wet_pct", 6.0)), 0.0), 35.0) / 100.0
-        if wet <= 0:
-            return x
-        decay = min(max(float(p.get("decay_s", 0.22)), 0.05), 2.0)
-        if self._verb_combs is None or self._verb_combs[0][2] != sr:
-            delays = [int(d * sr / 44100) for d in (1116, 1188, 1277, 1356)]
-            self._verb_combs = [
-                [np.zeros(d), 0, sr, 0.0] for d in delays]
-            self._verb_allpass = [
-                [np.zeros(int(d * sr / 44100)), 0] for d in (556, 441)]
-        predelay = int(float(p.get("predelay_ms", 4.0)) / 1000 * sr)
-        src = np.concatenate([self._verb_predelay, x])
-        if predelay > 0:
-            delayed = src[:len(x)]
-            self._verb_predelay = src[len(x):len(x) + predelay]
-        else:
-            delayed = x
-            self._verb_predelay = np.zeros(0)
-        fb = 10 ** (-3.0 * (1116 / 44100) / decay)
-        fb = min(fb, 0.92)
-        wet_sig = np.zeros_like(x)
-        for comb in self._verb_combs:
-            buf, pos = comb[0], comb[1]
-            out = np.empty_like(x)
-            lp = comb[3]
-            done = 0
-            while done < len(x):
-                n = min(len(buf) - pos, len(x) - done)
-                v = buf[pos:pos + n].copy()
-                # damping one-pole across the chunk
-                from scipy.signal import lfilter
-                lp_seq, zi = lfilter([0.3], [1, -0.7], v,
-                                     zi=np.array([lp * 0.7]))
-                lp = float(lp_seq[-1])
-                buf[pos:pos + n] = delayed[done:done + n] + lp_seq * fb
-                out[done:done + n] = v
-                pos = (pos + n) % len(buf)
-                done += n
-            comb[1], comb[3] = pos, lp
-            wet_sig += out
-        wet_sig /= len(self._verb_combs)
-        for ap in self._verb_allpass:
-            buf, pos = ap
-            out = np.empty_like(x)
-            done = 0
-            while done < len(x):
-                n = min(len(buf) - pos, len(x) - done)
-                v = buf[pos:pos + n].copy()
-                seg = wet_sig[done:done + n]
-                out[done:done + n] = -0.5 * seg + v
-                buf[pos:pos + n] = seg + 0.5 * v
-                pos = (pos + n) % len(buf)
-                done += n
-            ap[1] = pos
-            wet_sig = out
-        wet_sig = self._verb_lp.process(
-            wet_sig, "lowpass", float(p.get("high_cut_hz", 6000.0)),
-            0.0, 0.707, sr)
-        return x * (1.0 - wet) + wet_sig * wet * 1.6
 
     def _limiter(self, x, p, sr):
         ceiling = 10 ** (float(p.get("ceiling_db", -0.5)) / 20)
