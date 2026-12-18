@@ -208,6 +208,12 @@ class MainWindow(QMainWindow):
         self.refresh_model_list()
         self._sync_cloud_fields()
         self._update_gpu_info()
+        # Reflect a persisted local mode on first paint, not only
+        # after a mode switch.
+        self.cloud_conn_card.setVisible(self.mode == "cloud")
+        self.nav_buttons["cloud"].setEnabled(self.mode == "cloud")
+        if self.mode == "local" and self.s.get("local_rvc_root"):
+            self._refresh_local_python()
         self.show_page("voice")
         self._ping_timer = QTimer(self)
         self._ping_timer.timeout.connect(self._ping_tick)
@@ -760,6 +766,8 @@ class MainWindow(QMainWindow):
         self._update_mode_buttons()
 
     def _stop_local(self):
+        if self.b.streaming:
+            self._stop_streaming()
         message = self._local_server().stop()
         self.local_status_label.setText("本地服务: 未启动")
         self.set_status(message)
@@ -1556,6 +1564,14 @@ class MainWindow(QMainWindow):
                        on_done=done, on_error=failed)
 
     def ensure_tunnel_then(self, label, continue_fn):
+        if getattr(self, "mode", "cloud") == "local":
+            # Local mode connects straight to 127.0.0.1; the loopback
+            # address must not be mistaken for the SSH tunnel endpoint.
+            if self._local_server().running:
+                continue_fn()
+            else:
+                self._warn(label, "本地服务未启动, 请先在主控台启动本地服务。")
+            return
         try:
             host, _port = self.b.server_address()
         except adapter.ClientError as exc:
@@ -1576,7 +1592,8 @@ class MainWindow(QMainWindow):
                 host, port = self.b.server_address()
             except adapter.ClientError:
                 host, port = "127.0.0.1", 8765
-            if (not _retried and cloud_mod.is_connection_refused(exc)
+            if (not _retried and getattr(self, "mode", "cloud") != "local"
+                    and cloud_mod.is_connection_refused(exc)
                     and cloud_mod.needs_tunnel(host, self.b.tunnel_active())):
                 message = cloud_mod.friendly_connection_error(
                     host, port, exc, tunnel_active=False)
@@ -2490,5 +2507,9 @@ class MainWindow(QMainWindow):
             self.b.save_config_file()
         except (OSError, ValueError):
             pass
+        # Never leave the local server orphaned holding the port/GPU.
+        srv = getattr(self, "_local_srv", None)
+        if srv is not None and srv.running:
+            srv.stop()
         self.b.shutdown()
         super().closeEvent(event)

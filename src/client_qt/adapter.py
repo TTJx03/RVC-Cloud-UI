@@ -484,6 +484,9 @@ class Backend(QObject):
             "ssh_command": "",
             "autodl_token": "",
             "autodl_endpoint": str(cfg.get("autodl_endpoint", "")),
+            "mode": cfg.get("mode") if cfg.get("mode") in ("cloud", "local")
+                    else "cloud",
+            "local_rvc_root": str(cfg.get("local_rvc_root", "")),
             "params": params,
         }
         self.package_url_edited = cloud_mod.package_url_is_custom(saved_url)
@@ -565,6 +568,9 @@ class Backend(QObject):
             "gpu_type": normalize_gpu_type(s["gpu_type"]),
             "tunnel_local_port": int(s["server_port"] or 8765),
             "autodl_endpoint": s["autodl_endpoint"],
+            "mode": s.get("mode") if s.get("mode") in ("cloud", "local")
+                    else "cloud",
+            "local_rvc_root": str(s.get("local_rvc_root", "")),
             "params": self.current_params(),
         }
 
@@ -588,6 +594,9 @@ class Backend(QObject):
         s["cloud_preset"] = cloud_mod.normalize_cloud_preset(
             cfg.get("cloud_preset"))
         s["gpu_type"] = normalize_gpu_type(cfg.get("gpu_type"))
+        s["mode"] = cfg.get("mode") if cfg.get("mode") in ("cloud", "local") \
+            else "cloud"
+        s["local_rvc_root"] = str(cfg.get("local_rvc_root", ""))
         saved_url = cfg.get("cloud_package_url", "")
         s["cloud_package_url"] = cloud_mod.migrate_package_url(
             saved_url, s["gpu_type"])

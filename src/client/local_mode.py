@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 LOCAL_PORT = 8765
@@ -105,16 +106,47 @@ class LocalServer:
         env = dict(os.environ)
         env["RVC_PACKAGE_ROOT"] = str(root)
         env["PYTHONPATH"] = str(work / "src")
-        log = open(work / "local-server.log", "ab")
-        self.proc = subprocess.Popen(
-            [python, "-m", "server.rvc_server",
-             "--host", "0.0.0.0", "--port", str(self.port),
-             "--token-file", str(token_file),
-             "--models-dir", str(work / "models"),
-             "--rvc-package-root", str(root)],
-            cwd=str(work), env=env, stdout=log, stderr=log)
+        log_path = work / "local-server.log"
+        log = open(log_path, "ab")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self.proc = subprocess.Popen(
+                [python, "-m", "server.rvc_server",
+                 "--host", "0.0.0.0", "--port", str(self.port),
+                 "--token-file", str(token_file),
+                 "--models-dir", str(work / "models"),
+                 "--rvc-package-root", str(root)],
+                cwd=str(work), env=env, stdout=log, stderr=log,
+                creationflags=creationflags)
+        finally:
+            log.close()
         self.root, self.python = str(root), python
-        return f"本地服务启动中: {lan_ip()}:{self.port}"
+        # Do not report success until the port actually accepts: a
+        # port clash or import error otherwise looks like a running
+        # service in the UI while nothing is listening.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                tail = ""
+                try:
+                    tail = log_path.read_bytes()[-800:].decode(
+                        "utf-8", "replace").strip()
+                except OSError:
+                    pass
+                self.proc = None
+                raise RuntimeError(
+                    "本地服务启动失败 (进程已退出)"
+                    + (f":\n{tail}" if tail else ""))
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", self.port), timeout=0.5):
+                    return f"本地服务已启动: {lan_ip()}:{self.port}"
+            except OSError:
+                time.sleep(0.2)
+        self.stop()
+        raise RuntimeError(
+            f"本地服务 15 秒内未监听 {self.port} 端口, 已停止; "
+            f"日志: {log_path}")
 
     def stop(self):
         if self.proc is not None:
