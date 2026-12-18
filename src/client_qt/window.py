@@ -310,6 +310,19 @@ class MainWindow(QMainWindow):
         self.start_button.clicked.connect(self.toggle_streaming)
         lay.addWidget(self.start_button)
         lay.addSpacing(8)
+        self.mode = self.s.get("mode", "cloud")
+        self.mode_buttons = {}
+        mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
+        for key, label in (("cloud", "云端变声"),
+                           ("local", "本地端手机变声")):
+            btn = QPushButton(label)
+            btn.setObjectName("NavBtn"); btn.setCheckable(True)
+            btn.setChecked(self.mode == key)
+            btn.clicked.connect(
+                lambda _c=False, k=key: self._switch_mode(k))
+            mode_group.addButton(btn); lay.addWidget(btn)
+            self.mode_buttons[key] = btn
+        lay.addSpacing(8)
         self.nav_buttons = {}
         group = QButtonGroup(nav); group.setExclusive(True)
         for key, label in (("voice", "主控台"), ("params", "参数"),
@@ -394,7 +407,9 @@ class MainWindow(QMainWindow):
         body.addLayout(stats)
         lay.addWidget(card)
 
+        lay.addWidget(self._local_card())
         card, body = _card("云端连接")
+        self.cloud_conn_card = card
         self.token_entry = self._entry("server_token", password=True)
         self.token_toggle = _btn("显示", self._toggle_token)
         body.addWidget(_row("服务器", self._entry("server_host", 170),
@@ -674,6 +689,113 @@ class MainWindow(QMainWindow):
                  "off": "全部关闭"}
         self._note_param_change(f"效果预设 = {names[preset]}")
         self._on_param_changed()
+
+
+    def _local_card(self):
+        card, body = _card("本地端手机变声")
+        self.local_root_entry = QLineEdit(
+            str(self.s.get("local_rvc_root", "")))
+        self.local_root_entry.setPlaceholderText(
+            r"RVC 根目录, 如 D:\AIStudio\RVC20260718Nvidia")
+        body.addWidget(_row("RVC 根目录", self.local_root_entry,
+                            _btn("选择目录", self._pick_local_root)))
+        self.local_python_label = _label("Python 环境: 未识别", muted=True)
+        body.addWidget(self.local_python_label)
+        self.local_status_label = _label("本地服务: 未启动", muted=True)
+        body.addWidget(self.local_status_label)
+        body.addWidget(_row(
+            _btn("启动本地服务", self._start_local, "primary"),
+            _btn("停止本地服务", self._stop_local)))
+        card.setVisible(self.mode == "local")
+        self.local_card = card
+        return card
+
+    def _pick_local_root(self):
+        from PySide6.QtWidgets import QFileDialog
+        path = QFileDialog.getExistingDirectory(self, "选择 RVC 根目录")
+        if path:
+            self.local_root_entry.setText(path)
+            self._refresh_local_python()
+
+    def _refresh_local_python(self):
+        from client.local_mode import detect_python, validate_rvc_root
+        root = self.local_root_entry.text().strip()
+        self.s["local_rvc_root"] = root
+        missing = validate_rvc_root(root) if root else ["未选择"]
+        python = detect_python(root) if root else ""
+        self.local_python_label.setText(
+            f"Python 环境: {python}" if python else
+            "Python 环境: 未识别 (包内需要 runtime\\python.exe)")
+        if missing and root:
+            self.local_status_label.setText(
+                "目录不完整, 缺少: " + ", ".join(missing))
+        return python
+
+    def _local_server(self):
+        if getattr(self, "_local_srv", None) is None:
+            from client.local_mode import LocalServer
+            self._local_srv = LocalServer()
+        return self._local_srv
+
+    def _start_local(self):
+        if self.b.streaming:
+            self._warn("本地模式", "云端变声运行中, 请先停止变声再启动本地服务。")
+            return
+        root = self.local_root_entry.text().strip()
+        python = self._refresh_local_python()
+        try:
+            message = self._local_server().start(root, python)
+        except Exception as exc:
+            self._warn("本地服务", str(exc))
+            return
+        from client.local_mode import lan_ip
+        srv = self._local_server()
+        self.local_status_label.setText(
+            f"本地服务: 运行中  手机连接 {lan_ip()}:{srv.port}  "
+            f"令牌 {srv.token}")
+        self._set_field("server_host", "127.0.0.1")
+        self._set_field("server_port", str(srv.port))
+        self._set_field("server_token", srv.token)
+        self.set_status(message)
+        self._update_mode_buttons()
+
+    def _stop_local(self):
+        message = self._local_server().stop()
+        self.local_status_label.setText("本地服务: 未启动")
+        self.set_status(message)
+        self._update_mode_buttons()
+
+    def _update_mode_buttons(self):
+        local_running = self._local_server().running
+        self.mode_buttons["cloud"].setEnabled(not local_running)
+        self.mode_buttons["local"].setEnabled(not self.b.streaming)
+
+    def _switch_mode(self, mode):
+        if mode == self.mode:
+            return
+        running = self.b.streaming or self._local_server().running
+        if running:
+            from PySide6.QtWidgets import QMessageBox
+            current = "云端变声" if self.mode == "cloud" else "本地端手机变声"
+            answer = QMessageBox.question(
+                self, "切换模式",
+                f"当前正在运行{current}，切换将停止当前模式，是否继续？")
+            if answer != QMessageBox.Yes:
+                self.mode_buttons[self.mode].setChecked(True)
+                return
+            if self.b.streaming:
+                self.toggle_streaming()
+            if self._local_server().running:
+                self._stop_local()
+        self.mode = mode
+        self.s["mode"] = mode
+        self.local_card.setVisible(mode == "local")
+        self.cloud_conn_card.setVisible(mode == "cloud")
+        self.nav_buttons["cloud"].setEnabled(mode == "cloud")
+        self.set_status(
+            "当前模式: 云端变声" if mode == "cloud"
+            else "当前模式: 本地端手机变声")
+        self._update_mode_buttons()
 
 
     def _param_row(self, definition):
