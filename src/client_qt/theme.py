@@ -112,6 +112,22 @@ QPushButton#ModeSeg:checked {{ background: {t['pink']};
                               color: white; font-weight: 700;
                               border-color: {t['pink']}; }}
 QPushButton#ModeSeg:disabled {{ color: {t['border']}; }}
+QPushButton#ModeCard {{ background: {t['input']};
+                      border: 1px solid {t['border']};
+                      border-radius: 12px; padding: 14px 8px;
+                      font-size: 15px; color: {t['muted']}; }}
+QPushButton#ModeCard:checked {{ background: {t['selected']};
+                              color: {t['pink']}; font-weight: 700;
+                              border: 2px solid {t['pink']}; }}
+QPushButton#ModeCard:disabled {{ color: {t['border']}; }}
+QPushButton#PageTab {{ background: transparent; border: none;
+                      border-bottom: 3px solid transparent;
+                      padding: 8px 18px; font-size: 14px;
+                      color: {t['muted']}; }}
+QPushButton#PageTab:checked {{ background: {t['selected']};
+                              color: {t['text']}; font-weight: 700;
+                              border-bottom: 3px solid {t['pink']}; }}
+QPushButton#PageTab:disabled {{ color: {t['border']}; }}
 QLabel#NavStatusHead {{ font-size: 11px; font-weight: 700;
                         letter-spacing: 1px; color: {t['muted']}; }}
 QLabel#NavStatusValue {{ font-size: 12px; color: {t['text']}; }}

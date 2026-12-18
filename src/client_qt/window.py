@@ -247,6 +247,20 @@ class MainWindow(QMainWindow):
         self.page_desc = _label("连接云端、选择模型与设备, 开始实时变声", muted=True)
         header.addWidget(self.page_title); header.addSpacing(10)
         header.addWidget(self.page_desc); header.addStretch(1)
+        self.nav_buttons = {}
+        page_group = QButtonGroup(self); page_group.setExclusive(True)
+        for key, label in (("voice", "主控台"), ("params", "参数"),
+                           ("cloud", "云端部署")):
+            btn = QPushButton(label)
+            btn.setObjectName("PageTab"); btn.setCheckable(True)
+            btn.setIcon(_nav_icon(key, "#9a9a9a"))
+            btn.setIconSize(QSize(18, 18))
+            btn.clicked.connect(lambda _c=False, k=key: self.show_page(k))
+            page_group.addButton(btn); header.addWidget(btn)
+            self.nav_buttons[key] = btn
+            if key == "cloud" and getattr(self, "mode", "cloud") != "cloud":
+                btn.setVisible(False); btn.setEnabled(False)
+        header.addStretch(1)
         self.conn_dot = QLabel("●")
         self.conn_pill_text = QLabel("未连接")
         pill = QFrame(); pill.setObjectName("StatusPill")
@@ -317,33 +331,21 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.start_button)
         lay.addSpacing(8)
         self.mode = self.s.get("mode", "cloud")
-        self.mode_buttons = {}
-        mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
         mode_head = QLabel("模式"); mode_head.setObjectName("NavStatusHead")
         lay.addWidget(mode_head)
-        mode_row = QHBoxLayout(); mode_row.setSpacing(0)
+        lay.addSpacing(4)
+        self.mode_buttons = {}
+        mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
         for key, label in (("cloud", "云端变声"),
                            ("local", "本地端手机变声")):
             btn = QPushButton(label)
-            btn.setObjectName("ModeSeg"); btn.setCheckable(True)
+            btn.setObjectName("ModeCard"); btn.setCheckable(True)
             btn.setChecked(self.mode == key)
+            btn.setMinimumHeight(64)
             btn.clicked.connect(
                 lambda _c=False, k=key: self._switch_mode(k))
-            mode_group.addButton(btn); mode_row.addWidget(btn, 1)
+            mode_group.addButton(btn); lay.addWidget(btn)
             self.mode_buttons[key] = btn
-        lay.addLayout(mode_row)
-        lay.addSpacing(10)
-        self.nav_buttons = {}
-        group = QButtonGroup(nav); group.setExclusive(True)
-        for key, label in (("voice", "主控台"), ("params", "参数"),
-                           ("cloud", "云端部署")):
-            btn = QPushButton(label)
-            btn.setObjectName("NavBtn"); btn.setCheckable(True)
-            btn.setIcon(_nav_icon(key, "#9a9a9a"))
-            btn.setIconSize(QSize(18, 18))
-            btn.clicked.connect(lambda _c=False, k=key: self.show_page(k))
-            group.addButton(btn); lay.addWidget(btn)
-            self.nav_buttons[key] = btn
         lay.addSpacing(14)
         head = QLabel("状态"); head.setObjectName("NavStatusHead")
         lay.addWidget(head)
@@ -804,6 +806,7 @@ class MainWindow(QMainWindow):
         self.local_card.setVisible(mode == "local")
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
+        self.nav_buttons["cloud"].setVisible(mode == "cloud")
         if mode == "local":
             # Leave the cloud deploy page immediately; staying there
             # left its buttons clickable in local mode.
