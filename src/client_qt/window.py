@@ -243,10 +243,7 @@ class MainWindow(QMainWindow):
         main_lay = QVBoxLayout(main)
         main_lay.setContentsMargins(14, 10, 14, 8); main_lay.setSpacing(8)
         header = QHBoxLayout()
-        self.page_title = QLabel("主控台"); self.page_title.setObjectName("PageTitle")
-        self.page_desc = _label("连接云端、选择模型与设备, 开始实时变声", muted=True)
-        header.addWidget(self.page_title); header.addSpacing(10)
-        header.addWidget(self.page_desc); header.addStretch(1)
+        header.addStretch(1)
         self.nav_buttons = {}
         page_group = QButtonGroup(self); page_group.setExclusive(True)
         for key, label in (("voice", "主控台"), ("params", "参数"),
@@ -1089,9 +1086,6 @@ class MainWindow(QMainWindow):
             "params": ("参数", "预设与 RVC / 流式参数, 修改后自动下发云端"),
             "cloud": ("云端部署", "SSH 服务器、一键部署与服务管理"),
         }
-        title, desc = titles[key]
-        self.page_title.setText(title)
-        self.page_desc.setText(desc)
         self.nav_buttons[key].setChecked(True)
         for nav_key, btn in self.nav_buttons.items():
             btn.setIcon(_nav_icon(
