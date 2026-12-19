@@ -92,8 +92,9 @@ def _card(title, desc=""):
     outer = QVBoxLayout(frame)
     outer.setContentsMargins(14, 10, 14, 10)
     outer.setSpacing(2)
-    title_lab = QLabel(title); title_lab.setObjectName("SectionTitle")
-    outer.addWidget(title_lab)
+    if title:
+        title_lab = QLabel(title); title_lab.setObjectName("SectionTitle")
+        outer.addWidget(title_lab)
     if desc:
         outer.addWidget(_label(desc, muted=True, wrap=True))
     body = QWidget()
@@ -734,12 +735,11 @@ class MainWindow(QMainWindow):
         label.setPixmap(pix.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def _device_status_card(self):
-        card, body = _card("设备状态")
-        head = QHBoxLayout()
-        head.addStretch(1)
-        head.addWidget(_btn("刷新", self._refresh_device_status))
-        body.addLayout(head)
+        card, body = _card("")
         row = QHBoxLayout(); row.setSpacing(24)
+        title = QLabel("设备状态")
+        title.setStyleSheet("font-size:16px; font-weight:700;")
+        row.addWidget(title)
         row.addStretch(1)
         self.phone_circle = self._status_circle("phone")
         self.phone_state = QLabel("未连接")
@@ -761,6 +761,7 @@ class MainWindow(QMainWindow):
         right.addWidget(self.engine_state); right.addWidget(self.engine_sub)
         row.addWidget(self.engine_circle); row.addLayout(right)
         row.addStretch(1)
+        row.addWidget(_btn("刷新", self._refresh_device_status))
         body.addLayout(row)
         card.setVisible(self.mode == "local")
         self.device_status_card = card
@@ -868,7 +869,7 @@ class MainWindow(QMainWindow):
         self.local_root_entry = QLineEdit(
             str(self.s.get("local_rvc_root", "")))
         self.local_root_entry.setPlaceholderText(
-            r"RVC 根目录, 如 D:\AIStudio\RVC20260718Nvidia")
+            r"如 D:\RVC20260718Nvidia")
         body.addWidget(_row("RVC 根目录", self.local_root_entry,
                             _btn("选择目录", self._pick_local_root)))
         self.local_python_label = _label("Python 环境: 未识别", muted=True)
