@@ -110,8 +110,14 @@ class LocalServer:
         log = open(log_path, "ab")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            # Bootstrap via -c: the package runtime python may use a
+            # ._pth isolated path that ignores PYTHONPATH.
+            bootstrap = (
+                "import sys; sys.path.insert(0, %r); "
+                "from server.rvc_server import main; "
+                "raise SystemExit(main())" % str(work / "src"))
             self.proc = subprocess.Popen(
-                [python, "-m", "server.rvc_server",
+                [python, "-c", bootstrap,
                  "--host", "0.0.0.0", "--port", str(self.port),
                  "--token-file", str(token_file),
                  "--models-dir", str(work / "models"),

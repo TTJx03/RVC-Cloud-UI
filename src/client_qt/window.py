@@ -327,7 +327,7 @@ class MainWindow(QMainWindow):
         self.start_button.clicked.connect(self.toggle_streaming)
         lay.addWidget(self.start_button)
         lay.addSpacing(8)
-        self.mode = self.s.get("mode", "cloud")
+        self.mode = "cloud"  # always start in cloud mode
         mode_head = QLabel("模式"); mode_head.setObjectName("NavStatusHead")
         lay.addWidget(mode_head)
         lay.addSpacing(4)
@@ -735,6 +735,7 @@ class MainWindow(QMainWindow):
         head.addWidget(_btn("刷新", self._refresh_device_status))
         body.addLayout(head)
         row = QHBoxLayout(); row.setSpacing(24)
+        row.addStretch(1)
         self.phone_circle = self._status_circle("phone")
         self.phone_state = QLabel("未连接")
         self.phone_state.setStyleSheet(
@@ -758,6 +759,20 @@ class MainWindow(QMainWindow):
         body.addLayout(row)
         card.setVisible(self.mode == "local")
         self.device_status_card = card
+        # Gentle breathing pulse on both status circles.
+        from PySide6.QtCore import QEasingCurve, QPropertyAnimation
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        self._pulse_anims = []
+        for circle in (self.phone_circle, self.engine_circle):
+            effect = QGraphicsOpacityEffect(circle)
+            circle.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b"opacity", self)
+            anim.setDuration(1600)
+            anim.setStartValue(1.0); anim.setKeyValueAt(0.5, 0.55)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+            anim.setLoopCount(-1); anim.start()
+            self._pulse_anims.append(anim)
         self._device_timer = QTimer(self)
         self._device_timer.timeout.connect(self._refresh_device_status)
         self._device_timer.start(2000)
