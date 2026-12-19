@@ -787,6 +787,9 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
     def _on_config(self, meta: dict, _binary: bytes) -> bool:
         config = meta.get("config") if isinstance(meta.get("config"), dict) else meta
         self.config = dict(config)
+        # Shared live config: PC control session sets params, phone
+        # audio session uses them in real time.
+        self.server_cfg.shared_config.update(self.config)
         # Extension hook: config["extensions"] is stored and forwarded to
         # the engine untouched.  The 咬字 algorithm is intentionally not
         # implemented in this rebuild; this is its reserved entry point.
@@ -975,7 +978,8 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             "kind": "audio",
             "meta": dict(meta),
             "binary": binary,
-            "config": dict(self.config),
+            "config": {**self.config,
+                       **self.server_cfg.shared_config},
             "sample_rate": sample_rate,
             "receive_mono": receive_mono,
             "queue_enter_mono": time.perf_counter(),
@@ -1018,6 +1022,7 @@ class RVCServer(socketserver.ThreadingTCPServer):
         self._session_lock = threading.Lock()
         self._session_generation = 0
         self._active_handler: Optional[RVCRequestHandler] = None
+        self.shared_config: dict = {}
         super().__init__(address, RVCRequestHandler)
         # Warm the engine's lazy pipeline import in the background so
         # the first realtime blocks are not queued behind a multi-
