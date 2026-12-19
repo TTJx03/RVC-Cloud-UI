@@ -710,14 +710,20 @@ class MainWindow(QMainWindow):
         self._paint_status_circle(label, "#c62828")
         return label
 
-    def _paint_status_circle(self, label, color):
+    def _paint_status_circle(self, label, color, scale_factor=1.0):
         from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+        label._circle_color = color
         scale = 3
         pix = QPixmap(72 * scale, 72 * scale)
         pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix); painter.setRenderHint(
             QPainter.RenderHint.Antialiasing)
         painter.scale(scale, scale)
+        # Scale the drawing inside the fixed 72px label; animating the
+        # label's own size cannot work (setFixedSize + layout clamp it).
+        painter.translate(36, 36)
+        painter.scale(scale_factor, scale_factor)
+        painter.translate(-36, -36)
         painter.setBrush(QColor(color)); painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(2, 2, 68, 68)
         pen = QPen(QColor("white")); pen.setWidth(3)
@@ -803,28 +809,54 @@ class MainWindow(QMainWindow):
         self._phone_check_inflight = True
         threading.Thread(target=work, daemon=True).start()
 
-    def _animate_circle(self, label):
-        # 300ms scale bounce on state change.
-        from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize
-        anim = QPropertyAnimation(label, b"size", self)
+    def _set_circle_color(self, label, color):
+        # 300ms colour fade + scale bounce on state change, drawn
+        # inside the fixed-size label.  No-op when colour is unchanged,
+        # so the 2s status refresh does not repaint or restart it.
+        if getattr(label, "_circle_target", None) == color:
+            return
+        previous = getattr(label, "_circle_color", color)
+        label._circle_target = color
+        if previous == color:
+            self._paint_status_circle(label, color)
+            return
+        from PySide6.QtCore import QEasingCurve, QVariantAnimation
+        from PySide6.QtGui import QColor
+        old = getattr(label, "_anim", None)
+        if old is not None:
+            old.stop()
+        start, end = QColor(previous), QColor(color)
+        anim = QVariantAnimation(self)
         anim.setDuration(300)
-        anim.setStartValue(QSize(60, 60))
-        anim.setEndValue(QSize(72, 72))
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutBack)
+
+        def frame(value):
+            t = max(0.0, min(1.0, float(value)))
+            mixed = QColor(
+                round(start.red() + (end.red() - start.red()) * t),
+                round(start.green() + (end.green() - start.green()) * t),
+                round(start.blue() + (end.blue() - start.blue()) * t))
+            self._paint_status_circle(
+                label, mixed.name(),
+                scale_factor=0.88 + 0.12 * float(value))
+
+        anim.valueChanged.connect(frame)
+        anim.finished.connect(
+            lambda: self._paint_status_circle(label, color))
         anim.start()
         label._anim = anim
 
     def _apply_phone_status(self, count):
         connected = count > 0
-        if connected != getattr(self, "_phone_connected_state", False):
-            self._animate_circle(self.phone_circle)
         self._phone_connected_state = connected
         if hasattr(self, "device_count_label"):
             self.device_count_label.setText(f"已连接设备数: {count}")
         if connected and hasattr(self, "qr_label"):
             self.qr_label.clear()
         if hasattr(self, "phone_circle"):
-            self._paint_status_circle(
+            self._set_circle_color(
                 self.phone_circle, "#1b7a43" if connected else "#c62828")
             self.phone_state.setText("已连接" if connected else "未连接")
             self.phone_state.setStyleSheet(
@@ -841,7 +873,7 @@ class MainWindow(QMainWindow):
         self._phone_connected_async(
             lambda connected: self._apply_phone_status(connected))
         connected = getattr(self, "_phone_connected_state", False)
-        self._paint_status_circle(
+        self._set_circle_color(
             self.phone_circle, "#1b7a43" if connected else "#c62828")
         self.phone_state.setText("已连接" if connected else "未连接")
         self.phone_state.setStyleSheet(
@@ -855,7 +887,7 @@ class MainWindow(QMainWindow):
         if root:
             from client.local_mode import detect_python, validate_rvc_root
             ready = not validate_rvc_root(root) and bool(detect_python(root))
-        self._paint_status_circle(
+        self._set_circle_color(
             self.engine_circle, "#5e35b1" if ready else "#c62828")
         self.engine_state.setStyleSheet(
             "color:%s; font-size:20px; font-weight:700;"

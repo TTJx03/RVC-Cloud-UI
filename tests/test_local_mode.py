@@ -61,6 +61,29 @@ class TestLocalMode(unittest.TestCase):
         self.assertIn("_QT.singleShot(0, self,", window)
         self.assertNotIn("_QT.singleShot(0, lambda", window)
 
+    def test_stop_local_clears_qr(self):
+        # Regression (build-76): QR cleared on phone connect but not
+        # on 停止本地服务, so a stale QR stayed on screen.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        stop = window.split("def _stop_local(self):", 1)[1].split(
+            "def _update_mode_buttons", 1)[0]
+        self.assertIn("self.qr_label.hide()", stop)
+        self.assertIn('self.qr_label.setText("")', stop)
+
+    def test_status_circle_transition_draws_inside_fixed_label(self):
+        # Regression: animating b"size" on a setFixedSize(72, 72)
+        # label inside a layout is clamped, and colour was repainted
+        # instantly, so the promised 300ms transition never showed.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        self.assertNotIn('QPropertyAnimation(label, b"size"', window)
+        self.assertIn("def _set_circle_color(self, label, color):", window)
+        self.assertIn("QVariantAnimation", window)
+        self.assertIn("scale_factor=0.88", window)
+
     def test_start_failure_is_loud_not_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._fake_root(tmp)
