@@ -193,6 +193,7 @@ class MainWindow(QMainWindow):
         self._param_widgets = {}   # key -> (slider, entry, definition)
         self._selected_model_key = None
         self._model_rows = {}
+        self._local_current_model = None  # server-reported 已加载 stem
         self._deploy_running = False
         self._deploy_started_at = None
         self._deploy_step = ""
@@ -1615,7 +1616,12 @@ class MainWindow(QMainWindow):
                         "files": [str(pth)],
                         "size": pth.stat().st_size,
                         "rel": str(pth.relative_to(weights)),
-                        "state": "可用"})
+                        # Server reports the loaded model via
+                        # request_models (state 已加载); the scanned
+                        # list must reflect it or 使用中 never shows.
+                        "state": ("已加载" if pth.stem ==
+                                  getattr(self, "_local_current_model", None)
+                                  else "可用")})
             local_rows = scanned
         remote_rows = list(self.b.remote_models)
         rows = local_rows + remote_rows
@@ -1717,6 +1723,10 @@ class MainWindow(QMainWindow):
 
     def _set_remote_models(self, models):
         self.b.remote_models = list(models)
+        if getattr(self, "mode", "cloud") == "local":
+            self._local_current_model = next(
+                (m.get("name") for m in models
+                 if "已加载" in str(m.get("state", ""))), None)
         self.refresh_model_list()
 
     def refresh_remote_models(self):

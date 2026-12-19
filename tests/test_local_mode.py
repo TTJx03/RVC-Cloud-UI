@@ -135,6 +135,20 @@ class TestLocalMode(unittest.TestCase):
         self.assertIn("try:\n            python = "
                       "self._refresh_local_python()", start)
 
+    def test_local_model_list_shows_in_use(self):
+        # Regression (build-90 audit): local rows are scanned from
+        # assets/weights client-side with state 可用, while the
+        # server's 已加载 report lands in remote_models which local
+        # mode never renders -- so 使用中 never appeared after 使用.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        self.assertIn("_local_current_model", window)
+        setter = window.split("def _set_remote_models", 1)[1].split(
+            "def refresh_remote_models", 1)[0]
+        self.assertIn("_local_current_model", setter)
+        self.assertIn("已加载", setter)
+
     def test_find_model_files_weights_subfolder_and_indices(self):
         import tempfile
         from server.rvc_server import find_model_files, scan_models
