@@ -964,6 +964,17 @@ class MainWindow(QMainWindow):
             self._refresh_articulation_gate()
             self.refresh_model_list()
 
+
+    def _find_under_root(self, *parts):
+        root = Path(self.local_root_entry.text().strip()) \
+            if hasattr(self, "local_root_entry") else Path()
+        direct = root.joinpath(*parts)
+        if direct.exists():
+            return direct
+        for cand in root.glob("*/" + "/".join(parts)):
+            return cand
+        return direct
+
     def _refresh_articulation_gate(self):
         """Local mode: articulation only if <root>/rvc_articulation
         exists (official-only packages do not have it).  Checked on
@@ -976,7 +987,7 @@ class MainWindow(QMainWindow):
             return
         root = Path(self.local_root_entry.text().strip()) \
             if hasattr(self, "local_root_entry") else Path()
-        folder = root / "rvc_articulation"
+        folder = self._find_under_root("rvc_articulation")
         ok = bool(str(root)) and folder.is_dir()
         self.articulation_check.setEnabled(ok)
         self.articulation_record_button.setEnabled(ok)
@@ -1595,7 +1606,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "mode", "cloud") == "local":
             root = Path(self.local_root_entry.text().strip()) \
                 if hasattr(self, "local_root_entry") else Path()
-            weights = root / "assets" / "weights"
+            weights = self._find_under_root("assets", "weights")
             scanned = []
             if weights.is_dir():
                 for pth in sorted(weights.rglob("*.pth")):
@@ -2528,7 +2539,7 @@ class MainWindow(QMainWindow):
                     return
             if self.mode == "local":
                 root = Path(self.local_root_entry.text().strip())
-                folder = root / "rvc_articulation"
+                folder = self._find_under_root("rvc_articulation")
                 if not folder.is_dir():
                     self._error("录制干声",
                                 "未检测到咬字算法文件夹 rvc_articulation, "
