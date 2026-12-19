@@ -51,6 +51,16 @@ class TestLocalMode(unittest.TestCase):
                 srv.stop()
             self.assertFalse(srv.running)
 
+    def test_phone_status_callback_runs_on_gui_thread(self):
+        # Regression: QTimer.singleShot without a context object,
+        # called from the netstat worker thread (no Qt event loop),
+        # never fires, so the phone card would stay 未连接 forever.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        self.assertIn("_QT.singleShot(0, self,", window)
+        self.assertNotIn("_QT.singleShot(0, lambda", window)
+
     def test_start_failure_is_loud_not_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._fake_root(tmp)

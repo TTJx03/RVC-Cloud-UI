@@ -740,8 +740,10 @@ class MainWindow(QMainWindow):
         self.phone_state.setStyleSheet(
             "color:#ff5252; font-size:20px; font-weight:700;")
         self.phone_sub = _label("等待手机连接", muted=True)
+        self.device_count_label = _label("已连接设备数: 0", muted=True)
         left = QVBoxLayout()
         left.addWidget(self.phone_state); left.addWidget(self.phone_sub)
+        left.addWidget(self.device_count_label)
         row.addWidget(self.phone_circle); row.addLayout(left)
         row.addStretch(1)
         self.engine_circle = self._status_circle("wave")
@@ -766,7 +768,7 @@ class MainWindow(QMainWindow):
         import threading
 
         def work():
-            connected = False
+            connected = 0
             try:
                 flags = getattr(_sp, "CREATE_NO_WINDOW", 0)
                 out = _sp.run(["netstat", "-ano"], capture_output=True,
@@ -777,17 +779,28 @@ class MainWindow(QMainWindow):
                         parts = line.split()
                         if len(parts) >= 3 and not parts[2].startswith(
                                 ("127.0.0.1", "[::1]")):
-                            connected = True
-                            break
+                            connected += 1
             except Exception:
                 pass
+            finally:
+                self._phone_check_inflight = False
+            # Context overload: run callback on the GUI thread.  The
+            # no-context overload would create the timer in this
+            # worker thread, which has no Qt event loop, so the
+            # callback would never fire and the card would stay red.
             from PySide6.QtCore import QTimer as _QT
-            _QT.singleShot(0, lambda: callback(connected))
+            _QT.singleShot(0, self, lambda: callback(connected))
 
+        if getattr(self, "_phone_check_inflight", False):
+            return
+        self._phone_check_inflight = True
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_phone_status(self, connected):
+    def _apply_phone_status(self, count):
+        connected = count > 0
         self._phone_connected_state = connected
+        if hasattr(self, "device_count_label"):
+            self.device_count_label.setText(f"已连接设备数: {count}")
         if hasattr(self, "phone_circle"):
             self._paint_status_circle(
                 self.phone_circle, "#1b7a43" if connected else "#c62828")
@@ -801,6 +814,8 @@ class MainWindow(QMainWindow):
     def _refresh_device_status(self):
         if not hasattr(self, "phone_circle"):
             return
+        if getattr(self, "mode", "cloud") != "local":
+            return  # card hidden in cloud mode; don't spawn netstat
         self._phone_connected_async(
             lambda connected: self._apply_phone_status(connected))
         connected = getattr(self, "_phone_connected_state", False)
@@ -842,6 +857,11 @@ class MainWindow(QMainWindow):
         body.addWidget(_row(
             _btn("启动本地服务", self._start_local, "primary"),
             _btn("停止本地服务", self._stop_local)))
+        body.addWidget(_label(
+            "仅限同一局域网内使用，不要暴露到公网", muted=True))
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        body.addWidget(self.qr_label)
         card.setVisible(self.mode == "local")
         self.local_card = card
         return card
@@ -894,6 +914,20 @@ class MainWindow(QMainWindow):
         self._set_field("server_token", srv.token)
         self.set_status(message)
         self._update_mode_buttons()
+        self._show_qr(lan_ip(), srv.port, srv.token)
+
+    def _show_qr(self, ip, port, token):
+        try:
+            import io
+            import segno
+            from PySide6.QtGui import QPixmap
+            buf = io.BytesIO()
+            segno.make(f"rvclink://{ip}:{port}?token={token}").save(
+                buf, kind="png", scale=6)
+            pix = QPixmap(); pix.loadFromData(buf.getvalue())
+            self.qr_label.setPixmap(pix)
+        except Exception:
+            self.qr_label.setText("二维码生成失败，请手动输入地址")
 
     def _stop_local(self):
         if self.b.streaming:

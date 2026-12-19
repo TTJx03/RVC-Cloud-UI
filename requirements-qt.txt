@@ -6,6 +6,7 @@ numpy>=1.24
 sounddevice>=0.4.6      # microphone/speaker streaming + device enumeration
 paramiko>=3.4           # SSH deploy / tunnel on the 云端 page
 soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
+segno>=1.6              # QR code for local-mode phone connect
 pyinstaller>=6.0        # build-only: packaging/RVCLinkQt.spec
 # NOTE: customtkinter/tkinter are NOT required. client_qt.adapter imports
 # the non-UI helpers from client.app and stubs tkinter/customtkinter if
