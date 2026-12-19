@@ -183,7 +183,6 @@ def clamp_params(params: Dict[str, Any]) -> Dict[str, Any]:
                           DEFAULT_PRECISION_MODE)).lower()
     out["precision_mode"] = (mode if mode in PRECISION_MODES
                              else DEFAULT_PRECISION_MODE)
-    out["symmetric_context"] = bool(params.get("symmetric_context", False))
     fx = params.get("fx")
     out["fx"] = fx if isinstance(fx, dict) else {}
     return out

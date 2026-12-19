@@ -618,12 +618,6 @@ class MainWindow(QMainWindow):
         grid.addWidget(prec_cell, 0, 1)
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
         body.addLayout(grid)
-        self.symmetric_check = QCheckBox(
-            "声码器对称上下文（测试阶段）：开启后多约 80ms 延迟，实测拼接改善不明显。默认关，仅供对比测试。")
-        self.symmetric_check.setChecked(
-            bool(self.s["params"].get("symmetric_context", False)))
-        self.symmetric_check.toggled.connect(self._symmetric_toggled)
-        body.addWidget(self.symmetric_check)
         lay.addWidget(card)
         lay.addWidget(self._fx_card())
 
@@ -961,6 +955,9 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "选择 RVC 根目录")
         if path:
             self.local_root_entry.setText(path)
+            # A different root is a different server/models dir:
+            # the previous root's 使用中 must not carry over.
+            self._local_current_model = None
             self._refresh_local_python()
             self._refresh_articulation_gate()
             self.refresh_model_list()
@@ -1072,6 +1069,11 @@ class MainWindow(QMainWindow):
             self.qr_label.setText("")
             self.qr_label.hide()
         self.local_status_label.setText("本地服务: 未启动")
+        # Server gone = no model loaded; a stale ● 使用中 would
+        # claim a model is live when nothing is serving it.
+        self._local_current_model = None
+        if getattr(self, "mode", "cloud") == "local":
+            self.refresh_model_list()
         self.set_status(message)
         self._update_mode_buttons()
 
@@ -1134,7 +1136,7 @@ class MainWindow(QMainWindow):
             self.fx_title_label.setText(
                 "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
                 else "效果机架（RVC 推理后，云端执行，默认全关）")
-        for attr in ("symmetric_check", "prec_cell",
+        for attr in ("prec_cell",
                      "dev_grid_widget", "wasapi_check", "device_note",
                      "import_model_btn", "delete_model_btn",
                      "refresh_devices_btn"):
@@ -1227,12 +1229,6 @@ class MainWindow(QMainWindow):
     def _f0_changed(self, text):
         self.s["params"]["f0_method"] = text
         self._note_param_change(f"音高算法 = {text}")
-        self._on_param_changed()
-
-    def _symmetric_toggled(self, value):
-        self.s["params"]["symmetric_context"] = bool(value)
-        self._note_param_change(
-            f"声码器对称上下文 = {'开' if value else '关'}")
         self._on_param_changed()
 
     def _precision_changed(self, text):
@@ -1639,7 +1635,7 @@ class MainWindow(QMainWindow):
         # local row must never look like selecting the cloud model.
         if self.mode == "local":
             sections = (("本地模型 (assets\\weights)", local_rows,
-                     "本地暂无模型"))
+                     "本地暂无模型"),)
         else:
             sections = (("云端模型 (变声使用)", remote_rows,
                          "云端暂无模型, 从下方本地模型上传"),

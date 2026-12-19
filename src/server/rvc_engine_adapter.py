@@ -1005,60 +1005,6 @@ class RVCPackageEngine:
             self._articulation_logged_key = key
             log.warning(reason)
 
-    @staticmethod
-    def _symmetric_net_g_infer(net_g, pad_frames):
-        """net_g.infer with symmetric vocoder context (stage 3).
-
-        The package decodes z cropped to exactly the return length,
-        so the HiFiGAN decoder sees a hard edge on both sides.
-        This keeps pad_frames of context on each side of the
-        decoder input and crops the decoded audio back, mirroring
-        the reference dec_left/right_pad approach.  Only installed
-        while the client toggle is on; off = package behaviour.
-        """
-        import torch
-        orig_infer = net_g.infer
-
-        def infer(phone, phone_lengths, pitch=None, nsff0=None,
-                  sid=None, skip_head=None, return_length=None,
-                  return_length2=None, *args, **kwargs):
-            # Positional layouts differ f0 / no-f0; normalise.
-            if sid is None and args:
-                sid = args[0]
-            if skip_head is None or return_length is None:
-                return orig_infer(phone, phone_lengths, pitch, nsff0,
-                                  sid, skip_head, return_length,
-                                  return_length2)
-            head = int(skip_head); length = int(return_length)
-            length2 = int(return_length2 or length)
-            g = net_g.emb_g(sid).unsqueeze(-1)
-            flow_head = max(head - 24, 0)
-            dec_head = head - flow_head
-            left = min(pad_frames, dec_head)
-            m_p, logs_p, x_mask = net_g.enc_p(
-                phone, pitch, phone_lengths, flow_head)
-            z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p)
-                   * 0.66666) * x_mask
-            z = net_g.flow(z_p, x_mask, g=g, reverse=True)
-            total = z.shape[2]
-            right = max(0, min(pad_frames,
-                               total - (dec_head + length)))
-            z = z[:, :, dec_head - left: dec_head + length + right]
-            x_mask = x_mask[:, :, dec_head - left:
-                            dec_head + length + right]
-            if nsff0 is not None:
-                nsff0 = nsff0[:, head - left: head + length + right]
-            # Scale n_res by the same formant factor as length2.
-            ratio = length2 / length if length else 1.0
-            n_res = int(round((length + left + right) * ratio))
-            o = net_g.dec(z * x_mask, nsff0, g=g, n_res=n_res)
-            upp = o.shape[2] // max(1, (length + left + right))
-            start = int(round(left * ratio)) * upp
-            want = length2 * upp
-            o = o[:, :, start:start + want]
-            return o, x_mask, (z, z_p, m_p, logs_p)
-        return infer
-
     def _infer_chunk(self, pcm: bytes, config: dict,
                      sample_rate: int, out_rate: int) -> np.ndarray:
         """One streaming block through infer.rtrvc.RVC.infer.
@@ -1112,10 +1058,6 @@ class RVCPackageEngine:
         # change (model switches reset in set_model).
         articulation_enabled = bool(
             config.get("articulation_enabled", False))
-        symmetric = bool(config.get("symmetric_context", False))
-        if symmetric != getattr(self, "_symmetric_logged", False):
-            self._symmetric_logged = symmetric
-            log.info("symmetric_context -> %s", symmetric)
         sola_key = (cf, search, context_frames, int(sample_rate),
                     samples.size, out_rate, block_len_out,
                     articulation_enabled)
@@ -1129,8 +1071,7 @@ class RVCPackageEngine:
         # Resolve the pad before building the window: a new pad
         # resets the rolling buffer (re-prime), like a model switch.
         pad = self._articulation_state(config, context_frames)
-        sym_pad = 8 if symmetric else 0  # 80 ms each side
-        future_frames = cf_frames + search_frames + sym_pad
+        future_frames = cf_frames + search_frames
         total = (context_frames + block_frames + future_frames) * 160
         combined = np.concatenate([self._buffer_16k, samples16])
         if combined.size < total:
@@ -1167,22 +1108,13 @@ class RVCPackageEngine:
         # live-verified against infer.rtrvc.RVC on 2026-12-14/15);
         # the package source is not in this repo to re-check whether
         # f0 framing wants total input frames instead.
-        net_g = getattr(pipeline, "net_g", None)
-        orig_net_g_infer = getattr(net_g, "infer", None)
-        symmetric = symmetric and getattr(pipeline, "if_f0", 1) == 1
-        if symmetric and net_g is not None and orig_net_g_infer:
-            net_g.infer = self._symmetric_net_g_infer(net_g, sym_pad)
-        try:
-            result = pipeline.infer(
+        result = pipeline.infer(
                 input_wav,
                 block_16k,
                 context_frames,                              # skip_head
                 block_frames + cf_frames + search_frames,    # return_length
                 f0_method,
             )
-        finally:
-            if symmetric and net_g is not None and orig_net_g_infer:
-                net_g.infer = orig_net_g_infer
         if hasattr(result, "detach"):
             out = result.detach().float().cpu().numpy().reshape(-1)
         else:

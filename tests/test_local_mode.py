@@ -149,6 +149,22 @@ class TestLocalMode(unittest.TestCase):
         self.assertIn("_local_current_model", setter)
         self.assertIn("已加载", setter)
 
+    def test_stop_and_root_change_clear_in_use(self):
+        # Regression (build-91 audit): _local_current_model was only
+        # ever set from the server report, never cleared, so after
+        # 停止本地服务 (or picking another root) the list kept
+        # showing ● 使用中 for a model nothing was serving.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        stop = window.split("def _stop_local(self):", 1)[1].split(
+            "def _update_mode_buttons", 1)[0]
+        self.assertIn("self._local_current_model = None", stop)
+        self.assertIn("self.refresh_model_list()", stop)
+        pick = window.split("def _pick_local_root(self):", 1)[1].split(
+            "def _find_under_root", 1)[0]
+        self.assertIn("self._local_current_model = None", pick)
+
     def test_find_model_files_weights_subfolder_and_indices(self):
         import tempfile
         from server.rvc_server import find_model_files, scan_models
