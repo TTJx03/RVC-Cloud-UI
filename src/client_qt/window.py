@@ -1521,9 +1521,7 @@ class MainWindow(QMainWindow):
         # Local and cloud models are separate sections: clicking a
         # local row must never look like selecting the cloud model.
         if self.mode == "local":
-            sections = (("本地服务模型 (变声使用)", remote_rows,
-                         "本地服务暂无模型, 从下方本地模型选择使用"),
-                        ("本地模型 (直接使用, 无需上传)", local_rows,
+            sections = (("本地模型", local_rows,
                      "本地暂无模型, 点「导入模型」添加"))
         else:
             sections = (("云端模型 (变声使用)", remote_rows,
