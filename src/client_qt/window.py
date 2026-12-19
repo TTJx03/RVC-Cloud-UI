@@ -481,7 +481,8 @@ class MainWindow(QMainWindow):
             cell.addWidget(combo)
             dev_grid.addLayout(cell, 0, col)
             dev_grid.setColumnStretch(col, 1)
-        body.addLayout(dev_grid)
+        self.dev_grid_widget = QWidget(); self.dev_grid_widget.setLayout(dev_grid)
+        body.addWidget(self.dev_grid_widget)
         self.wasapi_check = QCheckBox("WASAPI 独占")
         self.wasapi_check.setChecked(bool(self.s["wasapi_exclusive"]))
         self.wasapi_check.toggled.connect(
@@ -516,7 +517,8 @@ class MainWindow(QMainWindow):
             accel_row.addLayout(cell)
             self.accel_labels[key] = value
         accel_row.addStretch(1)
-        body.addLayout(accel_row)
+        self.accel_row_widget = QWidget(); self.accel_row_widget.setLayout(accel_row)
+        body.addWidget(self.accel_row_widget)
         self._accel_warned = False
         self.device_note = _label("", muted=True, wrap=True)
         body.addWidget(self.device_note)
@@ -597,6 +599,7 @@ class MainWindow(QMainWindow):
             "fp16: 半精度, 显存低, 速度稍快, 音质略差\n"
             "fp32: 全精度, 音质更好, 显存更高, 延迟多约 10ms; "
             "切换会重载云端模型", muted=True, wrap=True))
+        self.prec_cell = prec_cell
         grid.addWidget(prec_cell, 0, 1)
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
         body.addLayout(grid)
@@ -1070,6 +1073,14 @@ class MainWindow(QMainWindow):
             self.fx_title_label.setText(
                 "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
                 else "效果机架（RVC 推理后，云端执行，默认全关）")
+        for attr in ("symmetric_check", "prec_cell", "accel_row_widget",
+                     "dev_grid_widget", "wasapi_check", "device_note"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setVisible(not local)
+        if getattr(self, "tunnel_label", None) is not None:
+            self.tunnel_label.setText(
+                "手机连接: 见设备状态" if local else "SSH 隧道: 未建立")
         self.refresh_model_list()
         self._refresh_nav_status()
 
@@ -1511,6 +1522,19 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
         self._model_rows = {}
         local_rows = self.b.local_models()
+        if getattr(self, "mode", "cloud") == "local":
+            root = Path(self.local_root_entry.text().strip()) \
+                if hasattr(self, "local_root_entry") else Path()
+            weights = root / "assets" / "weights"
+            scanned = []
+            if weights.is_dir():
+                for pth in sorted(weights.rglob("*.pth")):
+                    scanned.append({
+                        "name": pth.stem, "source": "本地",
+                        "files": [str(pth)],
+                        "size_mb": pth.stat().st_size / 1048576,
+                        "state": "可用"})
+            local_rows = scanned
         remote_rows = list(self.b.remote_models)
         rows = local_rows + remote_rows
         if not rows:
@@ -1810,9 +1834,11 @@ class MainWindow(QMainWindow):
         self._refresh_nav_status()
 
     def start_tunnel_async(self, on_ready=None, on_failed=None):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         try:
             local_port = int(self.s["server_port"] or 8765)
         except ValueError:
@@ -1868,9 +1894,11 @@ class MainWindow(QMainWindow):
         self.run_async("建立 SSH 隧道", work, on_done=done, on_error=failed)
 
     def fetch_token_then(self, continue_fn):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"]
 
         def done(token):
@@ -2287,9 +2315,11 @@ class MainWindow(QMainWindow):
         if adapter.sd is None:
             self._error("录制干声", "未安装 sounddevice, 无法录制本地麦克风。")
             return
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"].strip()
         self.refresh_devices(silent=True)
         mic = self.b.selected_device(self.b.input_devices, self.s["mic_device"])
@@ -2420,8 +2450,18 @@ class MainWindow(QMainWindow):
                     self.articulation_status.setText(
                         "干声太安静, 未上传 (请重录)")
                     return
-            local_path = (adapter.default_config_path().parent
-                          / "articulation_pad.wav")
+            if self.mode == "local":
+                root = Path(self.local_root_entry.text().strip())
+                folder = root / "rvc_articulation"
+                if not folder.is_dir():
+                    self._error("录制干声",
+                                "未检测到咬字算法文件夹 rvc_articulation, "
+                                "请确认 RVC 根目录装有咬字算法。")
+                    return
+                local_path = folder / "articulation_pad.wav"
+            else:
+                local_path = (adapter.default_config_path().parent
+                              / "articulation_pad.wav")
             try:
                 legacy.write_wav_pcm16(local_path, pcm, cur_rate)
             except OSError as exc:
@@ -2442,6 +2482,11 @@ class MainWindow(QMainWindow):
             def _upload_failed(_exc):
                 self.articulation_status.setText("干声上传失败 (本地已保存)")
 
+            if self.mode == "local":
+                self.articulation_status.setText(
+                    f"本地服务干声: ✓ 有效 ({seconds:.1f} 秒, "
+                    f"峰值 {peak_db:.0f} dBFS, 电脑麦克风录制)")
+                return
             self.run_async(
                 "上传咬字干声",
                 lambda: cloud_mod.upload_articulation_pad(
@@ -2597,18 +2642,22 @@ class MainWindow(QMainWindow):
         self.append_cloud_log(f"识别登录指令: {parsed}")
 
     def cloud_test(self):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         self.run_async(
             "SSH 测试连接", lambda: cloud_mod.test_ssh(**kwargs),
             on_done=lambda msg: (self.append_cloud_log(msg),
                                  self.set_status(msg)))
 
     def cloud_detect_gpu(self):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
 
         def done(result):
             name = result.get("gpu_name") or "(未检测到)"
@@ -2627,9 +2676,11 @@ class MainWindow(QMainWindow):
                        on_done=done)
 
     def cloud_probe_dir(self):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
 
         def done(result):
             self._set_field("cloud_install_dir", result["install_dir"])
@@ -2649,9 +2700,11 @@ class MainWindow(QMainWindow):
         if self._deploy_running:
             self.set_status("正在一键部署, 请等待部署完成")
             return
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"].strip()
         if not install_dir:
             self._warn("缺少远程工作目录",
@@ -2747,9 +2800,11 @@ class MainWindow(QMainWindow):
                        on_error=failed)
 
     def cloud_service(self, action):
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"]
         labels = {"start": "启动服务", "stop": "停止服务",
                   "restart": "重启服务", "status": "刷新状态"}
@@ -2764,9 +2819,11 @@ class MainWindow(QMainWindow):
         if not self._ask("环境修复",
                          "将删除云端 venv 并重新安装依赖, 然后重启服务。继续?"):
             return
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"]
 
         def done(msg):
@@ -2792,9 +2849,11 @@ class MainWindow(QMainWindow):
             self, "保存云端日志", "rvclink-server.log", "日志 (*.log)")
         if not path:
             return
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         install_dir = self.s["cloud_install_dir"]
         self.run_async(
             "下载日志",
@@ -2816,9 +2875,11 @@ class MainWindow(QMainWindow):
                          f"将停止云端服务并删除整个安装目录:\n{install_dir}\n\n"
                          "其中的云端模型也会一并删除且不可恢复。确定继续?"):
             return
-        kwargs = self.require_ssh_info()
-        if kwargs is None:
-            return
+        kwargs = {}
+        if self.mode != "local":
+            kwargs = self.require_ssh_info()
+            if kwargs is None:
+                return
         self.run_async(
             "删除部署",
             lambda: cloud_mod.delete_deployment(
