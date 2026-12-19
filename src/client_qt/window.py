@@ -713,7 +713,6 @@ class MainWindow(QMainWindow):
         from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
         scale = 3
         pix = QPixmap(72 * scale, 72 * scale)
-        pix.setDevicePixelRatio(scale)
         pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix); painter.setRenderHint(
             QPainter.RenderHint.Antialiasing)
@@ -724,14 +723,15 @@ class MainWindow(QMainWindow):
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen); painter.setBrush(Qt.BrushStyle.NoBrush)
         if label._kind == "phone":
-            painter.drawRoundedRect(26, 16, 20, 40, 4, 4)
-            painter.drawLine(32, 50, 40, 50)
+            painter.drawRoundedRect(25, 15, 22, 42, 5, 5)
+            painter.setBrush(QColor("white"))
+            painter.drawEllipse(34, 50, 4, 4)
         else:
             for i, h in enumerate((10, 20, 32, 20, 10)):
                 x = 20 + i * 8
                 painter.drawLine(x, 36 - h // 2, x, 36 + h // 2)
         painter.end()
-        label.setPixmap(pix)
+        label.setPixmap(pix.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def _device_status_card(self):
         card, body = _card("设备状态")
@@ -946,6 +946,7 @@ class MainWindow(QMainWindow):
             segno.make(f"rvclink://{ip}:{port}?token={token}").save(
                 buf, kind="png", scale=6)
             pix = QPixmap(); pix.loadFromData(buf.getvalue())
+            self.qr_label.show()
             self.qr_label.setPixmap(pix)
         except Exception:
             self.qr_label.setText("二维码生成失败，请手动输入地址")
@@ -954,6 +955,11 @@ class MainWindow(QMainWindow):
         if self.b.streaming:
             self._stop_streaming()
         message = self._local_server().stop()
+        if hasattr(self, "qr_label"):
+            from PySide6.QtGui import QPixmap as _QP
+            self.qr_label.setPixmap(_QP())
+            self.qr_label.setText("")
+            self.qr_label.hide()
         self.local_status_label.setText("本地服务: 未启动")
         self.set_status(message)
         self._update_mode_buttons()
