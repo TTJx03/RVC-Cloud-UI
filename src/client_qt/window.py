@@ -450,7 +450,10 @@ class MainWindow(QMainWindow):
         card, body = _card("模型")
         self.model_list_layout = QVBoxLayout()
         self.model_list_layout.setSpacing(4)
-        body.addLayout(self.model_list_layout)
+        _mw = QWidget(); _mw.setLayout(self.model_list_layout)
+        _ms = QScrollArea(); _ms.setWidgetResizable(True)
+        _ms.setWidget(_mw); _ms.setMaximumHeight(220)
+        body.addWidget(_ms)
         self.import_model_btn = _btn("导入模型", self.import_model)
         self.delete_model_btn = _btn(
             "删除", self.delete_selected_model, "danger")
@@ -524,6 +527,8 @@ class MainWindow(QMainWindow):
             cell.addWidget(name); cell.addWidget(value)
             accel_row.addLayout(cell)
             self.accel_labels[key] = value
+            if key == "precision":
+                self.accel_precision_cell = cell
         accel_row.addStretch(1)
         self.accel_row_widget = QWidget(); self.accel_row_widget.setLayout(accel_row)
         body.addWidget(self.accel_row_widget)
@@ -992,6 +997,11 @@ class MainWindow(QMainWindow):
         if missing and root:
             self.local_status_label.setText(
                 "目录不完整, 缺少: " + ", ".join(missing))
+        if getattr(self, "accel_precision_cell", None) is not None:
+            for i in range(self.accel_precision_cell.count()):
+                w = self.accel_precision_cell.itemAt(i).widget()
+                if w is not None:
+                    w.setVisible(not local)
         self._refresh_articulation_gate()
         if getattr(self, "mode", "cloud") == "local":
             self.refresh_model_list()
@@ -1008,6 +1018,7 @@ class MainWindow(QMainWindow):
             self._warn("本地模式", "云端变声运行中, 请先停止变声再启动本地服务。")
             return
         root = self.local_root_entry.text().strip()
+        self.set_status("正在启动本地服务…")
         python = self._refresh_local_python()
         try:
             message = self._local_server().start(root, python)
@@ -1112,7 +1123,7 @@ class MainWindow(QMainWindow):
             self.fx_title_label.setText(
                 "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
                 else "效果机架（RVC 推理后，云端执行，默认全关）")
-        for attr in ("symmetric_check", "prec_cell", "accel_row_widget",
+        for attr in ("symmetric_check", "prec_cell",
                      "dev_grid_widget", "wasapi_check", "device_note",
                      "import_model_btn", "delete_model_btn",
                      "refresh_devices_btn"):
@@ -1135,6 +1146,11 @@ class MainWindow(QMainWindow):
         if getattr(self, "f0_card_title", None) is not None:
             self.f0_card_title.setText(
                 "音高算法" if local else "音高算法与推理精度")
+        if getattr(self, "accel_precision_cell", None) is not None:
+            for i in range(self.accel_precision_cell.count()):
+                w = self.accel_precision_cell.itemAt(i).widget()
+                if w is not None:
+                    w.setVisible(not local)
         self._refresh_articulation_gate()
         self.refresh_model_list()
         self._refresh_nav_status()
