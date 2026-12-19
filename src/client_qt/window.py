@@ -999,11 +999,8 @@ class MainWindow(QMainWindow):
         if missing and root:
             self.local_status_label.setText(
                 "目录不完整, 缺少: " + ", ".join(missing))
-        if getattr(self, "accel_precision_cell", None) is not None:
-            for i in range(self.accel_precision_cell.count()):
-                w = self.accel_precision_cell.itemAt(i).widget()
-                if w is not None:
-                    w.setVisible(not local)
+        # Precision-cell visibility is handled on mode switch
+        # (_apply_mode); do not touch it here.
         self._refresh_articulation_gate()
         if getattr(self, "mode", "cloud") == "local":
             self.refresh_model_list()
@@ -1021,8 +1018,8 @@ class MainWindow(QMainWindow):
             return
         root = self.local_root_entry.text().strip()
         self.set_status("正在启动本地服务…")
-        python = self._refresh_local_python()
         try:
+            python = self._refresh_local_python()
             message = self._local_server().start(root, python)
         except Exception as exc:
             self._warn("本地服务", str(exc))

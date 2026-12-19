@@ -118,6 +118,23 @@ class TestLocalMode(unittest.TestCase):
         self.assertIn("局域网延迟", window)
 
 
+    def test_refresh_local_python_no_undefined_local(self):
+        # Regression (build-86/88): a copy of the mode-switch
+        # precision-cell block landed in _refresh_local_python
+        # referencing undefined `local`; _start_local called it
+        # outside try/except, so 启动本地服务 silently did nothing
+        # and no QR appeared.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        body = window.split("def _refresh_local_python(self):", 1)[1].split(
+            "def _local_server", 1)[0]
+        self.assertNotIn("not local", body)
+        start = window.split("def _start_local(self):", 1)[1].split(
+            "def _show_qr", 1)[0]
+        self.assertIn("try:\n            python = "
+                      "self._refresh_local_python()", start)
+
     def test_find_model_files_weights_subfolder_and_indices(self):
         import tempfile
         from server.rvc_server import find_model_files, scan_models
