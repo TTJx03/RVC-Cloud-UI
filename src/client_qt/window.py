@@ -356,6 +356,8 @@ class MainWindow(QMainWindow):
         self.nav_stream = _label("未开始", wrap=True)
         self.nav_device = _label("—", wrap=True)
         self.nav_output = _label("—", wrap=True)
+        self.nav_conn_caption = None
+        self.nav_tunnel_caption = None
         for caption, value in (("模型", self.nav_model),
                                ("云端", self.nav_conn),
                                ("SSH 隧道", self.nav_tunnel),
@@ -363,6 +365,10 @@ class MainWindow(QMainWindow):
                                ("麦克风", self.nav_device),
                                ("音频输出", self.nav_output)):
             cap = QLabel(caption); cap.setObjectName("NavStatusHead")
+            if caption == "云端":
+                self.nav_conn_caption = cap
+            elif caption == "SSH 隧道":
+                self.nav_tunnel_caption = cap
             value.setObjectName("NavStatusValue")
             lay.addWidget(cap); lay.addWidget(value); lay.addSpacing(6)
         lay.addStretch(1)
@@ -410,6 +416,8 @@ class MainWindow(QMainWindow):
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
+            if key == "inference":
+                self.inference_caption = name
             value = QLabel("—"); value.setObjectName("StatValue")
             cell.addWidget(name); cell.addWidget(value)
             stats.addLayout(cell)
@@ -447,7 +455,7 @@ class MainWindow(QMainWindow):
             _btn("使用", self.use_selected_model, "primary"),
             _btn("删除", self.delete_selected_model, "danger"),
             _btn("打开目录", self.open_models_dir),
-            _btn("刷新云端模型", self.refresh_remote_models)))
+            self._refresh_models_btn()))
         # Visible upload progress (was status-bar text only, easy to
         # miss during a multi-minute model upload).
         self.upload_progress_label = _label("", muted=True)
@@ -623,6 +631,7 @@ class MainWindow(QMainWindow):
 
     def _fx_card(self):
         card, body = _card("效果机架（RVC 推理后，云端执行，默认全关）")
+        self.fx_title_label = card.findChild(QLabel, "SectionTitle")
         fx = self._fx_state()
         self._fx_checks = {}
         self._fx_sliders = {}
@@ -854,6 +863,10 @@ class MainWindow(QMainWindow):
         self._phone_connected_state = connected
         if hasattr(self, "device_count_label"):
             self.device_count_label.setText(f"已连接设备数: {count}")
+        if not connected and self._local_server().running:
+            from client.local_mode import lan_ip
+            srv = self._local_server()
+            self._show_qr(lan_ip(), srv.port, srv.token)
         if connected and hasattr(self, "qr_label"):
             self.qr_label.clear()
         if hasattr(self, "phone_circle"):
@@ -1039,6 +1052,24 @@ class MainWindow(QMainWindow):
         self._update_mode_buttons()
         if hasattr(self, "upload_model_btn"):
             self.upload_model_btn.setVisible(mode != "local")
+        # Console and params pages are shared between modes; their
+        # wording must follow the mode or local mode reads as cloud.
+        local = mode == "local"
+        if getattr(self, "nav_conn_caption", None) is not None:
+            self.nav_conn_caption.setText("本地服务" if local else "云端")
+        if getattr(self, "nav_tunnel_caption", None) is not None:
+            self.nav_tunnel_caption.setText(
+                "手机连接" if local else "SSH 隧道")
+        if getattr(self, "inference_caption", None) is not None:
+            self.inference_caption.setText(
+                "本地推理" if local else "云端推理")
+        if getattr(self, "refresh_models_btn", None) is not None:
+            self.refresh_models_btn.setText(
+                "刷新本地服务模型" if local else "刷新云端模型")
+        if getattr(self, "fx_title_label", None) is not None:
+            self.fx_title_label.setText(
+                "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
+                else "效果机架（RVC 推理后，云端执行，默认全关）")
         self.refresh_model_list()
         self._refresh_nav_status()
 
@@ -1393,8 +1424,17 @@ class MainWindow(QMainWindow):
         active = self.b.tunnel_active()
         connected = bool(self.b.client and self.b.client.connected)
         text = "已连接" if connected else ("隧道已建立" if active else "未连接")
-        self.nav_conn.setText(text)
-        self.nav_tunnel.setText("已建立" if active else "未建立")
+        if getattr(self, "mode", "cloud") == "local":
+            # Sidebar captions read 本地服务 / 手机连接 in local mode,
+            # so the values must describe those, not cloud/tunnel.
+            self.nav_conn.setText(
+                "运行中" if self._local_server().running else "未启动")
+            self.nav_tunnel.setText(
+                "已连接" if getattr(self, "_phone_connected_state", False)
+                else "未连接")
+        else:
+            self.nav_conn.setText(text)
+            self.nav_tunnel.setText("已建立" if active else "未建立")
         self.nav_stream.setText("变声中" if self.b.streaming else "未开始")
         self.conn_pill_text.setText(text)
         if hasattr(self, "conn_pill"):
@@ -1519,8 +1559,10 @@ class MainWindow(QMainWindow):
             rlay.addStretch(1)
             state = str(entry.get("state", "?"))
             in_use = "已加载" in state or "使用中" in state
-            if entry.get("source") == "本地":
-                state = "本地文件 · 未上传" if "可用" in state else state
+            if entry.get("source") == "本地" and "可用" in state:
+                state = ("本地文件 · 直接使用"
+                         if getattr(self, "mode", "cloud") == "local"
+                         else "本地文件 · 未上传")
             badge = QLabel("● 使用中" if in_use else state)
             badge.setObjectName("BadgeInUse" if in_use else "Badge")
             rlay.addWidget(badge)
@@ -1564,13 +1606,25 @@ class MainWindow(QMainWindow):
         def work():
             return self.b.ensure_client().request_models()
 
+        label = ("刷新本地服务模型"
+                 if getattr(self, "mode", "cloud") == "local"
+                 else "刷新云端模型")
+
         def done(models):
             self._set_remote_models(models)
-            self.set_status(f"云端模型 {len(models)} 个")
+            where = ("本地服务模型"
+                     if getattr(self, "mode", "cloud") == "local"
+                     else "云端模型")
+            self.set_status(f"{where} {len(models)} 个")
 
         self.ensure_tunnel_then(
-            "刷新云端模型",
-            lambda: self.run_cloud_action("刷新云端模型", work, on_done=done))
+            label,
+            lambda: self.run_cloud_action(label, work, on_done=done))
+
+    def _refresh_models_btn(self):
+        btn = _btn("刷新云端模型", self.refresh_remote_models)
+        self.refresh_models_btn = btn
+        return btn
 
     def _upload_btn(self):
         btn = _btn("上传到云端", self.upload_selected_model)
@@ -1627,12 +1681,18 @@ class MainWindow(QMainWindow):
             self._info("使用模型", "请先选择一个模型")
             return
         if entry.get("source") == "本地" and self.mode == "local":
-            import shutil
-            dest = Path.home() / ".rvclink" / "local-server" / "models"
-            dest.mkdir(parents=True, exist_ok=True)
-            for path in entry.get("files", []):
-                shutil.copy2(path, dest / Path(path).name)
             def work_local():
+                import shutil
+                dest = (Path.home() / ".rvclink" / "local-server"
+                        / "models")
+                dest.mkdir(parents=True, exist_ok=True)
+                for path in entry.get("files", []):
+                    target = dest / Path(path).name
+                    if (target.exists()
+                            and target.stat().st_size
+                            == Path(path).stat().st_size):
+                        continue
+                    shutil.copy2(path, target)
                 client = self.b.ensure_client()
                 return client.set_model(entry["name"]), client.request_models()
             def done_local(result):
@@ -1640,8 +1700,14 @@ class MainWindow(QMainWindow):
                 self._set_remote_models(models)
                 self.set_status(state.get("message", "已切换模型"))
                 self.warn_if_passthrough(state)
-            self.run_cloud_action(f"切换模型 {entry['name']}", work_local,
-                                  on_done=done_local)
+            # Gate first: without the local service running,
+            # ensure_client would dial whatever host/token is left
+            # in the fields (stale local token, or the cloud tunnel).
+            self.ensure_tunnel_then(
+                f"切换模型 {entry['name']}",
+                lambda: self.run_cloud_action(
+                    f"切换模型 {entry['name']}", work_local,
+                    on_done=done_local))
             return
         if entry.get("source") == "本地":
             if self._ask("使用模型",
@@ -1946,9 +2012,12 @@ class MainWindow(QMainWindow):
                   precision, "未检测") + f" ({mode})",
               precision in ("fp16", "fp32") and precision_ok is not False)
         if "articulation_pad_cloud" in status:
+            where = ("本地服务干声"
+                     if getattr(self, "mode", "cloud") == "local"
+                     else "云端干声")
             self.articulation_status.setText(
-                "云端干声: ✓ 有效" if status["articulation_pad_cloud"]
-                else "云端干声: 无 (请录制)")
+                f"{where}: ✓ 有效" if status["articulation_pad_cloud"]
+                else f"{where}: 无 (请录制)")
         problems = []
         if model_loaded and graph is False:
             problems.append("CUDA Graph 未启用, 推理会变慢")
@@ -2198,7 +2267,9 @@ class MainWindow(QMainWindow):
             worker = adapter.Worker(work, self)
             worker.succeeded.connect(
                 lambda _r: self.set_status(
-                    "✓ 参数已下发云端"
+                    ("✓ 参数已下发本地服务"
+                     if getattr(self, "mode", "cloud") == "local"
+                     else "✓ 参数已下发云端")
                     + (f": {self._last_param_change}"
                        if getattr(self, "_last_param_change", "")
                        else "")

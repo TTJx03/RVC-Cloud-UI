@@ -1044,8 +1044,8 @@ class RVCServer(socketserver.ThreadingTCPServer):
             generation = self._session_generation
             previous = self._active_handler
             self._active_handler = handler
-        if previous is not None and previous is not handler:
-            previous.supersede()
+        # Multi-session: PC control + phone audio coexist; a new
+        # HELLO must not disconnect the phone (model switch).
         return generation
 
     def unregister_session(self, handler: RVCRequestHandler) -> None:
@@ -1054,8 +1054,7 @@ class RVCServer(socketserver.ThreadingTCPServer):
                 self._active_handler = None
 
     def is_current_session(self, handler: RVCRequestHandler) -> bool:
-        with self._session_lock:
-            return self._active_handler is handler
+        return True
 
 
 def create_server(
