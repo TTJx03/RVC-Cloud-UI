@@ -961,6 +961,8 @@ class MainWindow(QMainWindow):
         if path:
             self.local_root_entry.setText(path)
             self._refresh_local_python()
+            self._refresh_articulation_gate()
+            self.refresh_model_list()
 
     def _refresh_articulation_gate(self):
         """Local mode: articulation only if <root>/rvc_articulation
