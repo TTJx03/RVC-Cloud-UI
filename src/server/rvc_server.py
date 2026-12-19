@@ -318,7 +318,15 @@ def scan_models(models_dir: Path, current_model: Optional[str] = None) -> list:
     """
     models_dir.mkdir(parents=True, exist_ok=True)
     entries = {}
-    for path in sorted(models_dir.iterdir()):
+    # Recursive: local mode points models_dir at assets/weights,
+    # whose models may live in subfolders.  Flat cloud dirs scan
+    # exactly as before.
+    paths = sorted(models_dir.rglob("*"),
+                   key=lambda q: (len(q.parts), str(q)))
+    indices_dir = models_dir.parent / "indices"
+    if models_dir.name == "weights" and indices_dir.is_dir():
+        paths += sorted(indices_dir.rglob("*.index"))
+    for path in paths:
         if not path.is_file() or path.name.endswith(".part"):
             continue
         suffix = path.suffix.lower()
@@ -352,10 +360,29 @@ def scan_models(models_dir: Path, current_model: Optional[str] = None) -> list:
 
 
 def find_model_files(models_dir: Path, name: str):
-    """Resolve a model name to (pth_path, index_path); either may be None."""
+    """Resolve a model name to (pth_path, index_path); either may be None.
+
+    Flat first (cloud), then subfolders of models_dir (local
+    assets/weights), with the same-stem .index also looked up in a
+    sibling assets/indices tree."""
     stem = Path(os.path.basename(str(name))).stem
     pth = models_dir / f"{stem}.pth"
+    if not pth.is_file():
+        found = sorted(models_dir.rglob(f"{stem}.pth"),
+                       key=lambda q: (len(q.parts), str(q)))
+        pth = found[0] if found else pth
     index = models_dir / f"{stem}.index"
+    if not index.is_file():
+        search = [models_dir]
+        if models_dir.name == "weights":
+            search.append(models_dir.parent / "indices")
+        for base in search:
+            if base.is_dir():
+                found = sorted(base.rglob(f"{stem}.index"),
+                               key=lambda q: (len(q.parts), str(q)))
+                if found:
+                    index = found[0]
+                    break
     return (pth if pth.is_file() else None, index if index.is_file() else None)
 
 

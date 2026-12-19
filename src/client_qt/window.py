@@ -411,11 +411,13 @@ class MainWindow(QMainWindow):
         body.addLayout(head)
         stats = QHBoxLayout(); stats.setSpacing(18)
         self.latency_labels = {}
+        self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
                            ("inference", "云端推理"), ("buffer", "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
+            self.stat_captions[key] = name
             if key == "inference":
                 self.inference_caption = name
             value = QLabel("—"); value.setObjectName("StatValue")
@@ -449,11 +451,14 @@ class MainWindow(QMainWindow):
         self.model_list_layout = QVBoxLayout()
         self.model_list_layout.setSpacing(4)
         body.addLayout(self.model_list_layout)
+        self.import_model_btn = _btn("导入模型", self.import_model)
+        self.delete_model_btn = _btn(
+            "删除", self.delete_selected_model, "danger")
         body.addWidget(_row(
-            _btn("导入模型", self.import_model),
+            self.import_model_btn,
             self._upload_btn(),
             _btn("使用", self.use_selected_model, "primary"),
-            _btn("删除", self.delete_selected_model, "danger"),
+            self.delete_model_btn,
             _btn("打开目录", self.open_models_dir),
             self._refresh_models_btn()))
         # Visible upload progress (was status-bar text only, easy to
@@ -469,6 +474,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(card)
 
         card, body = _card("音频设备与咬字")
+        self.audio_card_title = card.findChild(QLabel, "SectionTitle")
         self.mic_combo = QComboBox(); self.output_combo = QComboBox()
         dev_grid = QGridLayout(); dev_grid.setSpacing(8)
         for col, (label, combo, key) in enumerate((
@@ -498,8 +504,10 @@ class MainWindow(QMainWindow):
         # The label reflects the CLOUD pad (what inference pins),
         # updated from server engine_status; unknown until connected.
         self.articulation_status = _label("云端干声: 未检测", muted=True)
+        self.refresh_devices_btn = _btn(
+            "刷新设备", lambda: self.refresh_devices())
         body.addWidget(_row(self.wasapi_check,
-                            _btn("刷新设备", lambda: self.refresh_devices()),
+                            self.refresh_devices_btn,
                             self.articulation_check,
                             self.articulation_record_button,
                             self.articulation_status))
@@ -568,6 +576,7 @@ class MainWindow(QMainWindow):
 
         # F0 / precision in their own card, separated from sliders.
         card, body = _card("音高算法与推理精度")
+        self.f0_card_title = card.findChild(QLabel, "SectionTitle")
         grid = QGridLayout(); grid.setSpacing(12)
         f0_cell = QWidget(); flay = QVBoxLayout(f0_cell)
         flay.setContentsMargins(0, 0, 0, 0); flay.setSpacing(4)
@@ -863,6 +872,10 @@ class MainWindow(QMainWindow):
 
     def _apply_phone_status(self, count):
         connected = count > 0
+        if getattr(self, "mode", "cloud") == "local" and \
+                hasattr(self, "latency_labels"):
+            self.latency_labels["e2e"].setText(
+                "已连接" if connected else "未连接")
         self._phone_connected_state = connected
         if hasattr(self, "device_count_label"):
             self.device_count_label.setText(f"已连接设备数: {count}")
@@ -944,6 +957,29 @@ class MainWindow(QMainWindow):
             self.local_root_entry.setText(path)
             self._refresh_local_python()
 
+    def _refresh_articulation_gate(self):
+        """Local mode: articulation only if <root>/rvc_articulation
+        exists (official-only packages do not have it).  Checked on
+        root selection, not after a 5 s recording."""
+        if not hasattr(self, "articulation_check"):
+            return
+        if getattr(self, "mode", "cloud") != "local":
+            self.articulation_check.setEnabled(True)
+            self.articulation_record_button.setEnabled(True)
+            return
+        root = Path(self.local_root_entry.text().strip()) \
+            if hasattr(self, "local_root_entry") else Path()
+        folder = root / "rvc_articulation"
+        ok = bool(str(root)) and folder.is_dir()
+        self.articulation_check.setEnabled(ok)
+        self.articulation_record_button.setEnabled(ok)
+        self.articulation_record_button.setToolTip(
+            "用电脑麦克风录制约 5 秒干声 (不要用手机, 延迟会不足 5 秒), "
+            f"自动保存到 {folder}")
+        self.articulation_status.setText(
+            "本地服务干声: 已检测到咬字文件夹" if ok else
+            "未检测到咬字算法 (根目录下无 rvc_articulation 文件夹)")
+
     def _refresh_local_python(self):
         from client.local_mode import detect_python, validate_rvc_root
         root = self.local_root_entry.text().strip()
@@ -956,6 +992,9 @@ class MainWindow(QMainWindow):
         if missing and root:
             self.local_status_label.setText(
                 "目录不完整, 缺少: " + ", ".join(missing))
+        self._refresh_articulation_gate()
+        if getattr(self, "mode", "cloud") == "local":
+            self.refresh_model_list()
         return python
 
     def _local_server(self):
@@ -1074,13 +1113,29 @@ class MainWindow(QMainWindow):
                 "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
                 else "效果机架（RVC 推理后，云端执行，默认全关）")
         for attr in ("symmetric_check", "prec_cell", "accel_row_widget",
-                     "dev_grid_widget", "wasapi_check", "device_note"):
+                     "dev_grid_widget", "wasapi_check", "device_note",
+                     "import_model_btn", "delete_model_btn",
+                     "refresh_devices_btn"):
             w = getattr(self, attr, None)
             if w is not None:
                 w.setVisible(not local)
         if getattr(self, "tunnel_label", None) is not None:
             self.tunnel_label.setText(
                 "手机连接: 见设备状态" if local else "SSH 隧道: 未建立")
+        for key, text in (("e2e", "手机连接" if local else "端到端"),
+                          ("rtt", "局域网延迟" if local else "网络往返"),
+                          ("buffer", "播放缓冲"),
+                          ("drops", "丢块 / 欠载")):
+            cap = getattr(self, "stat_captions", {}).get(key)
+            if cap is not None:
+                cap.setText(text)
+        if getattr(self, "audio_card_title", None) is not None:
+            self.audio_card_title.setText(
+                "咬字（电脑麦克风录制）" if local else "音频设备与咬字")
+        if getattr(self, "f0_card_title", None) is not None:
+            self.f0_card_title.setText(
+                "音高算法" if local else "音高算法与推理精度")
+        self._refresh_articulation_gate()
         self.refresh_model_list()
         self._refresh_nav_status()
 
@@ -1532,21 +1587,27 @@ class MainWindow(QMainWindow):
                     scanned.append({
                         "name": pth.stem, "source": "本地",
                         "files": [str(pth)],
-                        "size_mb": pth.stat().st_size / 1048576,
+                        "size": pth.stat().st_size,
+                        "rel": str(pth.relative_to(weights)),
                         "state": "可用"})
             local_rows = scanned
         remote_rows = list(self.b.remote_models)
         rows = local_rows + remote_rows
-        if not rows:
-            self.model_list_layout.addWidget(_label(
-                "暂无模型, 点「导入模型」添加 .pth / .index 文件", muted=True))
+        if not rows or (self.mode == "local" and not local_rows):
+            text = ("本地暂无模型: 所选 RVC 根目录 assets\\weights 下"
+                    "没有 .pth, 请确认根目录后点「刷新本地服务模型」"
+                    if self.mode == "local" else
+                    "暂无模型, 点「导入模型」添加 .pth / .index 文件")
+            self.model_list_layout.addWidget(_label(text, muted=True))
+            self._refresh_nav_status()
+            return
             self._refresh_nav_status()
             return
         # Local and cloud models are separate sections: clicking a
         # local row must never look like selecting the cloud model.
         if self.mode == "local":
-            sections = (("本地模型", local_rows,
-                     "本地暂无模型, 点「导入模型」添加"))
+            sections = (("本地模型 (assets\\weights)", local_rows,
+                     "本地暂无模型"))
         else:
             sections = (("云端模型 (变声使用)", remote_rows,
                          "云端暂无模型, 从下方本地模型上传"),
@@ -1564,7 +1625,8 @@ class MainWindow(QMainWindow):
 
     def _add_model_row(self, entry):
         if True:
-            key = (entry.get("name"), entry.get("source"))
+            key = (entry.get("name"), entry.get("source"),
+                   entry.get("rel", ""))
             self._model_rows[key] = entry
             selected = key == self._selected_model_key
             row = QFrame(); row.setObjectName("InnerCard")
@@ -1575,7 +1637,7 @@ class MainWindow(QMainWindow):
             rlay.addWidget(_label("🎵", size=14))
             rlay.addWidget(_label(str(entry.get("name", "?")), bold=True))
             rlay.addWidget(_label(
-                f"{entry.get('source', '?')} · "
+                f"{entry.get('rel') or entry.get('source', '?')} · "
                 f"{self.b.format_size(int(entry.get('size', 0)))}",
                 muted=True))
             rlay.addStretch(1)
@@ -1616,7 +1678,14 @@ class MainWindow(QMainWindow):
 
     def open_models_dir(self):
         try:
-            self.b.open_models_dir()
+            if getattr(self, "mode", "cloud") == "local":
+                import os
+                weights = (Path(self.local_root_entry.text().strip())
+                           / "assets" / "weights")
+                weights.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(weights))  # Windows client
+            else:
+                self.b.open_models_dir()
         except OSError as exc:
             self._error("打开目录失败", str(exc))
 
@@ -1704,17 +1773,9 @@ class MainWindow(QMainWindow):
             return
         if entry.get("source") == "本地" and self.mode == "local":
             def work_local():
-                import shutil
-                dest = (Path.home() / ".rvclink" / "local-server"
-                        / "models")
-                dest.mkdir(parents=True, exist_ok=True)
-                for path in entry.get("files", []):
-                    target = dest / Path(path).name
-                    if (target.exists()
-                            and target.stat().st_size
-                            == Path(path).stat().st_size):
-                        continue
-                    shutil.copy2(path, target)
+                # Local service --models-dir is <root>/assets/weights
+                # itself: no copy to a fixed C: folder, and the server
+                # pairs the same-stem .index from assets/indices.
                 client = self.b.ensure_client()
                 return client.set_model(entry["name"]), client.request_models()
             def done_local(result):

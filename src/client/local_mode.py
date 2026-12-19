@@ -120,7 +120,10 @@ class LocalServer:
                 [python, "-c", bootstrap,
                  "--host", "0.0.0.0", "--port", str(self.port),
                  "--token-file", str(token_file),
-                 "--models-dir", str(work / "models"),
+                 "--models-dir", str(
+                     Path(root) / "assets" / "weights"
+                     if (Path(root) / "assets" / "weights").is_dir()
+                     else work / "models"),
                  "--rvc-package-root", str(root)],
                 cwd=str(work), env=env, stdout=log, stderr=log,
                 creationflags=creationflags)

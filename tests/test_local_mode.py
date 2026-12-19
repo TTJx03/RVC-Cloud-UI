@@ -93,6 +93,49 @@ class TestLocalMode(unittest.TestCase):
                 srv.start(str(root), "/bin/false")
             self.assertFalse(srv.running)
 
+    def test_local_mode_wording_and_model_gate(self):
+        # Regression (build-81 audit): shared console/params pages
+        # kept cloud wording in local mode (badge 未上传, 刷新云端模型,
+        # sidebar 云端/SSH 隧道, FX 云端执行), and selecting a local
+        # model before starting the local service copied on the UI
+        # thread then dialled whatever host/token was left over.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        self.assertIn("本地文件 · 直接使用", window)
+        self.assertIn("刷新本地服务模型", window)
+        self.assertIn("本地服务执行", window)
+        local_use = window.split(
+            'entry.get("source") == "本地" and self.mode == "local"',
+            1)[1].split('entry.get("source") == "本地":', 1)[0]
+        self.assertIn("self.ensure_tunnel_then(", local_use)
+        # Local use reads assets/weights in place: no copy to a
+        # fixed C: folder (Td's C drive is nearly full).
+        self.assertNotIn("shutil.copy2", local_use)
+        self.assertNotIn(".rvclink", local_use)
+        self.assertIn("_refresh_articulation_gate", window)
+        self.assertIn("未检测到咬字算法", window)
+        self.assertIn("局域网延迟", window)
+
+
+    def test_find_model_files_weights_subfolder_and_indices(self):
+        import tempfile
+        from server.rvc_server import find_model_files, scan_models
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            weights = root / "assets" / "weights" / "sub"
+            indices = root / "assets" / "indices"
+            weights.mkdir(parents=True); indices.mkdir(parents=True)
+            (weights / "voice.pth").write_bytes(b"x")
+            (indices / "voice.index").write_bytes(b"y")
+            pth, index = find_model_files(
+                root / "assets" / "weights", "voice")
+            self.assertEqual(pth, weights / "voice.pth")
+            self.assertEqual(index, indices / "voice.index")
+            rows = scan_models(root / "assets" / "weights")
+            self.assertEqual([r["name"] for r in rows], ["voice"])
+            self.assertTrue(rows[0]["has_index"])
+
 
 if __name__ == "__main__":
     unittest.main()
