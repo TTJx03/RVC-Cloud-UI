@@ -262,6 +262,7 @@ class MainWindow(QMainWindow):
         self.conn_dot = QLabel("●")
         self.conn_pill_text = QLabel("未连接")
         pill = QFrame(); pill.setObjectName("StatusPill")
+        self.conn_pill = pill
         pill_lay = QHBoxLayout(pill)
         pill_lay.setContentsMargins(11, 4, 11, 4); pill_lay.setSpacing(6)
         pill_lay.addWidget(self.conn_dot); pill_lay.addWidget(self.conn_pill_text)
@@ -442,7 +443,7 @@ class MainWindow(QMainWindow):
         body.addLayout(self.model_list_layout)
         body.addWidget(_row(
             _btn("导入模型", self.import_model),
-            _btn("上传到云端", self.upload_selected_model),
+            self._upload_btn(),
             _btn("使用", self.use_selected_model, "primary"),
             _btn("删除", self.delete_selected_model, "danger"),
             _btn("打开目录", self.open_models_dir),
@@ -1036,7 +1037,10 @@ class MainWindow(QMainWindow):
             "当前模式: 云端变声" if mode == "cloud"
             else "当前模式: 本地端手机变声")
         self._update_mode_buttons()
-
+        if hasattr(self, "upload_model_btn"):
+            self.upload_model_btn.setVisible(mode != "local")
+        self.refresh_model_list()
+        self._refresh_nav_status()
 
     def _param_row(self, definition):
         """Compact slider cell: label left, value right, thin track below."""
@@ -1393,6 +1397,8 @@ class MainWindow(QMainWindow):
         self.nav_tunnel.setText("已建立" if active else "未建立")
         self.nav_stream.setText("变声中" if self.b.streaming else "未开始")
         self.conn_pill_text.setText(text)
+        if hasattr(self, "conn_pill"):
+            self.conn_pill.setVisible(self.mode != "local")
         t = getattr(self, "_tokens", tokens_for("dark"))
         color = t["green"] if connected else t["amber"] if active else t["red"]
         self.conn_dot.setStyleSheet(f"color: {color};")
@@ -1565,6 +1571,12 @@ class MainWindow(QMainWindow):
         self.ensure_tunnel_then(
             "刷新云端模型",
             lambda: self.run_cloud_action("刷新云端模型", work, on_done=done))
+
+    def _upload_btn(self):
+        btn = _btn("上传到云端", self.upload_selected_model)
+        self.upload_model_btn = btn
+        btn.setVisible(getattr(self, "mode", "cloud") != "local")
+        return btn
 
     def upload_selected_model(self):
         entry = self._selected_model_entry()
