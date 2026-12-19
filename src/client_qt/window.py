@@ -1474,10 +1474,16 @@ class MainWindow(QMainWindow):
             return
         # Local and cloud models are separate sections: clicking a
         # local row must never look like selecting the cloud model.
-        sections = (("云端模型 (变声使用)", remote_rows,
-                     "云端暂无模型, 从下方本地模型上传"),
-                    ("本地模型 (需先上传到云端)", local_rows,
+        if self.mode == "local":
+            sections = (("本地服务模型 (变声使用)", remote_rows,
+                         "本地服务暂无模型, 从下方本地模型选择使用"),
+                        ("本地模型 (直接使用, 无需上传)", local_rows,
                      "本地暂无模型, 点「导入模型」添加"))
+        else:
+            sections = (("云端模型 (变声使用)", remote_rows,
+                         "云端暂无模型, 从下方本地模型上传"),
+                        ("本地模型 (需先上传到云端)", local_rows,
+                         "本地暂无模型, 点「导入模型」添加"))
         for title, entries, empty_text in sections:
             header = QLabel(title); header.setObjectName("StatName")
             self.model_list_layout.addWidget(header)
@@ -1607,6 +1613,23 @@ class MainWindow(QMainWindow):
         entry = self._selected_model_entry()
         if entry is None:
             self._info("使用模型", "请先选择一个模型")
+            return
+        if entry.get("source") == "本地" and self.mode == "local":
+            import shutil
+            dest = Path.home() / ".rvclink" / "local-server" / "models"
+            dest.mkdir(parents=True, exist_ok=True)
+            for path in entry.get("files", []):
+                shutil.copy2(path, dest / Path(path).name)
+            def work_local():
+                client = self.b.ensure_client()
+                return client.set_model(entry["name"]), client.request_models()
+            def done_local(result):
+                state, models = result
+                self._set_remote_models(models)
+                self.set_status(state.get("message", "已切换模型"))
+                self.warn_if_passthrough(state)
+            self.run_cloud_action(f"切换模型 {entry['name']}", work_local,
+                                  on_done=done_local)
             return
         if entry.get("source") == "本地":
             if self._ask("使用模型",
