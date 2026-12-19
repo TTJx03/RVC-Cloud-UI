@@ -711,12 +711,17 @@ class MainWindow(QMainWindow):
 
     def _paint_status_circle(self, label, color):
         from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
-        pix = QPixmap(72, 72); pix.fill(Qt.GlobalColor.transparent)
+        scale = 3
+        pix = QPixmap(72 * scale, 72 * scale)
+        pix.setDevicePixelRatio(scale)
+        pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix); painter.setRenderHint(
             QPainter.RenderHint.Antialiasing)
+        painter.scale(scale, scale)
         painter.setBrush(QColor(color)); painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(2, 2, 68, 68)
         pen = QPen(QColor("white")); pen.setWidth(3)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen); painter.setBrush(Qt.BrushStyle.NoBrush)
         if label._kind == "phone":
             painter.drawRoundedRect(26, 16, 20, 40, 4, 4)
@@ -759,20 +764,6 @@ class MainWindow(QMainWindow):
         body.addLayout(row)
         card.setVisible(self.mode == "local")
         self.device_status_card = card
-        # Gentle breathing pulse on both status circles.
-        from PySide6.QtCore import QEasingCurve, QPropertyAnimation
-        from PySide6.QtWidgets import QGraphicsOpacityEffect
-        self._pulse_anims = []
-        for circle in (self.phone_circle, self.engine_circle):
-            effect = QGraphicsOpacityEffect(circle)
-            circle.setGraphicsEffect(effect)
-            anim = QPropertyAnimation(effect, b"opacity", self)
-            anim.setDuration(1600)
-            anim.setStartValue(1.0); anim.setKeyValueAt(0.5, 0.55)
-            anim.setEndValue(1.0)
-            anim.setEasingCurve(QEasingCurve.Type.InOutSine)
-            anim.setLoopCount(-1); anim.start()
-            self._pulse_anims.append(anim)
         self._device_timer = QTimer(self)
         self._device_timer.timeout.connect(self._refresh_device_status)
         self._device_timer.start(2000)
@@ -811,11 +802,26 @@ class MainWindow(QMainWindow):
         self._phone_check_inflight = True
         threading.Thread(target=work, daemon=True).start()
 
+    def _animate_circle(self, label):
+        # 300ms scale bounce on state change.
+        from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize
+        anim = QPropertyAnimation(label, b"size", self)
+        anim.setDuration(300)
+        anim.setStartValue(QSize(60, 60))
+        anim.setEndValue(QSize(72, 72))
+        anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        anim.start()
+        label._anim = anim
+
     def _apply_phone_status(self, count):
         connected = count > 0
+        if connected != getattr(self, "_phone_connected_state", False):
+            self._animate_circle(self.phone_circle)
         self._phone_connected_state = connected
         if hasattr(self, "device_count_label"):
             self.device_count_label.setText(f"已连接设备数: {count}")
+        if connected and hasattr(self, "qr_label"):
+            self.qr_label.clear()
         if hasattr(self, "phone_circle"):
             self._paint_status_circle(
                 self.phone_circle, "#1b7a43" if connected else "#c62828")
