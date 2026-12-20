@@ -613,6 +613,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
             "output_queue_enter_mono": time.perf_counter(),
             "timing": timing,
         }
+        self.server_cfg.last_output_mono = time.perf_counter()
         dropped = self._out_q.put_audio(frame)
         if dropped:
             self._pipe.dropped_output += len(dropped)
@@ -825,7 +826,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         return True
 
     def _on_ping(self, meta: dict, _binary: bytes) -> bool:
-        last = getattr(self.server_cfg, "last_audio_mono", 0.0)
+        last = max(getattr(self.server_cfg, "last_audio_mono", 0.0), getattr(self.server_cfg, "last_output_mono", 0.0))
         age = (time.perf_counter() - last) if last else None
         self.send(
             proto.PONG,
@@ -1063,6 +1064,7 @@ class RVCServer(socketserver.ThreadingTCPServer):
         # control client tell "phone connected" apart from "phone
         # actually streaming" via PONG audio_active.
         self.last_audio_mono: float = 0.0
+        self.last_output_mono: float = 0.0
         super().__init__(address, RVCRequestHandler)
         # Warm the engine's lazy pipeline import in the background so
         # the first realtime blocks are not queued behind a multi-
