@@ -70,7 +70,7 @@ from client import cloud as cloud_mod  # noqa: E402
 from client.config import (  # noqa: E402
     F0_METHODS, GPU_TYPES, PARAM_DEFS, PRECISION_MODES,
     PRESET_NAMES, apply_preset,
-    build_server_config, clamp_params, default_config_path, load_config,
+    app_base_dir, build_server_config, clamp_params, default_config_path, load_config,
     normalize_gpu_type, preset_for_latency, save_config,
 )
 from client.protocol_client import ClientError, RVCClient, test_tcp_connection  # noqa: E402
@@ -469,7 +469,7 @@ class Backend(QObject):
             "wasapi_exclusive": bool(cfg.get("wasapi_exclusive", False)),
             "articulation_enabled": bool(cfg.get("articulation_enabled", False)),
             "local_models_dir": str(cfg.get("local_models_dir")
-                                    or Path.home() / "RVCLinkModels"),
+                                    or (app_base_dir().parent / "RVCCloudModels")),
             "cloud_host": str(cfg.get("cloud_host", "")),
             "cloud_port": str(cfg.get("cloud_port", 22)),
             "cloud_user": str(cfg.get("cloud_user", "root")),

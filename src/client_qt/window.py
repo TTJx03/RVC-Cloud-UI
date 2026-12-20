@@ -1158,6 +1158,7 @@ class MainWindow(QMainWindow):
             if self._local_server().running:
                 self._stop_local()
         self.mode = mode
+        self.b.remote_models = []
         self.s["mode"] = mode
         self.local_card.setVisible(mode == "local")
         self.device_status_card.setVisible(mode == "local")
@@ -1468,7 +1469,7 @@ class MainWindow(QMainWindow):
             if on_error is not None:
                 on_error(exc)
             else:
-                self._error("RVCLink", f"{label}失败:\n{exc}")
+                self._error("RVC Cloud", f"{label}失败:\n{exc}")
         return self.b.run_async(label, fn, on_done=on_done, on_error=failed)
 
     # ------------------------------------------------------------------ theme
@@ -2997,7 +2998,7 @@ class MainWindow(QMainWindow):
 
     def cloud_download_log(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存云端日志", "rvclink-server.log", "日志 (*.log)")
+            self, "保存云端日志", "rvccloud-server.log", "日志 (*.log)")
         if not path:
             return
         kwargs = {}

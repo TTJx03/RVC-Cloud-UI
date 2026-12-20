@@ -269,7 +269,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "wasapi_exclusive": False,
     # 咬字算法 switch （变声页）; persisted, sent in CONFIG.
     "articulation_enabled": False,
-    "local_models_dir": str(Path.home() / "RVCLinkModels"),
+    "local_models_dir": "",
     "cloud_host": "",
     "cloud_port": 22,
     "cloud_user": "root",
@@ -296,8 +296,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 def app_base_dir() -> Path:
     import sys
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / ".rvclink"
-    return Path.home() / ".rvclink"
+        return Path(sys.executable).parent / ".rvccloud"
+    return Path.home() / ".rvccloud"
 
 
 def default_config_path() -> Path:
@@ -354,3 +354,5 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
         merged.get("articulation_enabled", False))
     merged["gpu_type"] = normalize_gpu_type(merged.get("gpu_type"))
     return merged
+
+

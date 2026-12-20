@@ -889,7 +889,7 @@ class RVCLinkApp(ctk.CTk):
         self.articulation_status = tk.StringVar(
             value="未录制干声 (录制后自动上传云端)")
         self.local_models_dir = tk.StringVar(
-            value=str(cfg.get("local_models_dir") or Path.home() / "RVCLinkModels"))
+            value=str(cfg.get("local_models_dir") or Path.home() / "RVCCloudModels"))
         self.tunnel_info = tk.StringVar(
             value="SSH 隧道: 未建立 (点「一键建立隧道」, 或测试连接/上传模型/"
                   "开始变声时会自动建立)")
