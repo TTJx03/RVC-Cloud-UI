@@ -891,7 +891,7 @@ class MainWindow(QMainWindow):
                 "已连接" if connected else "未连接")
         self._phone_connected_state = connected
         if hasattr(self, "device_count_label"):
-            self.device_count_label.setText(f"已连接设备数: {count}")
+            self.device_count_label.setText(f"已连接设备数: {count} · 变声状态: {"运行中" if count else "已停止"}")
         if not connected and self._local_server().running:
             from client.local_mode import lan_ip
             srv = self._local_server()
