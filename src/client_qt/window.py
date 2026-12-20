@@ -458,9 +458,21 @@ class MainWindow(QMainWindow):
         lay.addWidget(card)
 
         card, body = _card("模型")
-        self.model_list_layout = QVBoxLayout()
+        self._model_card_body = body
+        # One row list, two containers: cloud mode is compact with
+        # no QScrollArea at all (build-65 style); local mode keeps
+        # its height-limited scrolling list. _apply_model_list_
+        # container() reparents the list on mode switch.
+        self.model_list_widget = QWidget()
+        self.model_list_layout = QVBoxLayout(self.model_list_widget)
+        self.model_list_layout.setContentsMargins(0, 0, 0, 0)
         self.model_list_layout.setSpacing(4)
-        body.addLayout(self.model_list_layout)
+        self.model_list_scroll = QScrollArea()
+        self.model_list_scroll.setWidgetResizable(True)
+        self.model_list_scroll.setFrameShape(QFrame.NoFrame)
+        self.model_list_scroll.setMaximumHeight(280)
+        self.model_list_scroll.hide()
+        body.addWidget(self.model_list_widget)
         self.import_model_btn = _btn("导入模型", self.import_model)
         self.delete_model_btn = _btn(
             "删除", self.delete_selected_model, "danger")
@@ -1221,6 +1233,7 @@ class MainWindow(QMainWindow):
                 if w is not None:
                     w.setVisible(not local)
         self._refresh_articulation_gate()
+        self._apply_model_list_container()
         self.refresh_model_list()
         self._refresh_nav_status()
 
@@ -1649,6 +1662,30 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     # ----------------------------------------------------------------- models
+    def _apply_model_list_container(self):
+        """Cloud: list directly in the card, no QScrollArea.
+        Local: same list inside the height-limited scroll area."""
+        body = self._model_card_body
+        widget = self.model_list_widget
+        scroll = self.model_list_scroll
+        if getattr(self, "mode", "cloud") == "local":
+            if scroll.widget() is not widget:
+                body.removeWidget(widget)
+                scroll.setWidget(widget)
+            if body.indexOf(scroll) < 0:
+                body.insertWidget(0, scroll)
+            scroll.show()
+            widget.show()
+        else:
+            if scroll.widget() is widget:
+                scroll.takeWidget()
+            scroll.hide()
+            if body.indexOf(scroll) >= 0:
+                body.removeWidget(scroll)
+            if body.indexOf(widget) < 0:
+                body.insertWidget(0, widget)
+            widget.show()
+
     def refresh_model_list(self):
         while self.model_list_layout.count():
             item = self.model_list_layout.takeAt(0)
@@ -1751,8 +1788,17 @@ class MainWindow(QMainWindow):
         return self._model_rows.get(self._selected_model_key)
 
     def import_model(self):
+        # Default to <program root>/RVCCloudModels (adapter state),
+        # created on demand; "" opened wherever Qt last was.
+        raw = str(self.b.state.get("local_models_dir") or "").strip()
+        if raw:
+            directory = Path(raw).expanduser()
+        else:
+            from client.config import app_base_dir
+            directory = app_base_dir().parent / "RVCCloudModels"
+        directory.mkdir(parents=True, exist_ok=True)
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "导入模型 (.pth / .index)", "",
+            self, "导入模型 (.pth / .index)", str(directory),
             "RVC 模型 (*.pth *.index);;所有文件 (*)")
         if not paths:
             return

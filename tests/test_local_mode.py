@@ -165,6 +165,30 @@ class TestLocalMode(unittest.TestCase):
             "def _find_under_root", 1)[0]
         self.assertIn("self._local_current_model = None", pick)
 
+    def test_model_list_container_is_mode_specific(self):
+        # Regression (build-100): removing the shared QScrollArea
+        # made cloud compact but also took away local mode's
+        # height-limited scrolling list, which Td said to keep.
+        # Cloud must not wrap the list in QScrollArea at all;
+        # local must. Import dialog defaults to RVCCloudModels.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        self.assertIn("def _apply_model_list_container(self):", window)
+        body = window.split(
+            "def _apply_model_list_container(self):", 1)[1].split(
+            "def refresh_model_list", 1)[0]
+        self.assertIn("scroll.setWidget(widget)", body)
+        self.assertIn("scroll.takeWidget()", body)
+        self.assertIn("body.insertWidget(0, widget)", body)
+        switch = window.split("def _switch_mode(self, mode):", 1)[1]
+        self.assertIn("self._apply_model_list_container()", switch)
+        imp = window.split("def import_model(self):", 1)[1].split(
+            "def open_models_dir", 1)[0]
+        self.assertIn('"RVCCloudModels"', imp)
+        self.assertIn("str(directory)", imp)
+        self.assertNotIn('".pth / .index)", ""', imp)
+
     def test_find_model_files_weights_subfolder_and_indices(self):
         import tempfile
         from server.rvc_server import find_model_files, scan_models
