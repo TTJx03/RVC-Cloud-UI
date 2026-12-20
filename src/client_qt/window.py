@@ -890,8 +890,8 @@ class MainWindow(QMainWindow):
             self.latency_labels["e2e"].setText(
                 "已连接" if connected else "未连接")
         self._phone_connected_state = connected
-        if hasattr(self, "device_count_label"):
-            self.device_count_label.setText(f"已连接设备数: {count} · 变声状态: {"运行中" if count else "已停止"}")
+        self._phone_count = count
+        self._update_conversion_label()
         if not connected and self._local_server().running:
             from client.local_mode import lan_ip
             srv = self._local_server()
@@ -908,6 +908,47 @@ class MainWindow(QMainWindow):
             self.phone_sub.setText(
                 "本地端手机已就绪" if connected else "等待手机连接")
 
+    def _update_conversion_label(self):
+        # 变声状态 reflects audio actually arriving at the local
+        # server (PONG audio_active), not mere TCP connection: a
+        # connected-but-idle phone, or one killed in background,
+        # must read 已停止.
+        if not hasattr(self, "device_count_label"):
+            return
+        count = getattr(self, "_phone_count", 0)
+        active = bool(getattr(self, "_audio_active", False))
+        self.device_count_label.setText(
+            f"已连接设备数: {count} · 变声状态: "
+            f"{'运行中' if active else '已停止'}")
+
+    def _poll_audio_active_async(self):
+        if getattr(self, "_audio_poll_inflight", False):
+            return
+        if not self._local_server().running:
+            self._audio_active = False
+            self._update_conversion_label()
+            return
+        self._audio_poll_inflight = True
+        import threading
+
+        def work():
+            active = False
+            try:
+                client = self.b.ensure_client()
+                client.ping(timeout=2.0)
+                active = bool(
+                    getattr(client, "last_pong", {}).get("audio_active"))
+            except Exception:
+                active = False
+            finally:
+                self._audio_poll_inflight = False
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(0, self, lambda: (
+                setattr(self, "_audio_active", active),
+                self._update_conversion_label()))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _refresh_device_status(self):
         if not hasattr(self, "phone_circle"):
             return
@@ -915,6 +956,7 @@ class MainWindow(QMainWindow):
             return  # card hidden in cloud mode; don't spawn netstat
         self._phone_connected_async(
             lambda connected: self._apply_phone_status(connected))
+        self._poll_audio_active_async()
         connected = getattr(self, "_phone_connected_state", False)
         self._set_circle_color(
             self.phone_circle, "#1b7a43" if connected else "#c62828")

@@ -825,6 +825,8 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         return True
 
     def _on_ping(self, meta: dict, _binary: bytes) -> bool:
+        last = getattr(self.server_cfg, "last_audio_mono", 0.0)
+        age = (time.perf_counter() - last) if last else None
         self.send(
             proto.PONG,
             {
@@ -832,6 +834,12 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
                 "client_ts": meta.get("client_ts"),
                 "server_ts": time.time(),
                 "inference_ms": self.last_inference_ms,
+                # True only while audio blocks are actually arriving
+                # (0.26 s cadence); connected-but-idle and a killed
+                # phone app both read False within ~2 s.
+                "audio_active": age is not None and age <= 2.0,
+                "last_audio_age_s": (round(age, 2)
+                                     if age is not None else None),
             },
         )
         return True
@@ -1001,6 +1009,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
                     self._pipe.seq_gap_blocks += seq - self._last_seq - 1
             self._last_seq = max(seq, self._last_seq or seq)
         self._pipe.received += 1
+        self.server_cfg.last_audio_mono = receive_mono
         job = {
             "kind": "audio",
             "meta": dict(meta),
@@ -1050,6 +1059,10 @@ class RVCServer(socketserver.ThreadingTCPServer):
         self._session_generation = 0
         self._active_handler: Optional[RVCRequestHandler] = None
         self.shared_config: dict = {}
+        # Last AUDIO_IN arrival (monotonic), any session. Lets a
+        # control client tell "phone connected" apart from "phone
+        # actually streaming" via PONG audio_active.
+        self.last_audio_mono: float = 0.0
         super().__init__(address, RVCRequestHandler)
         # Warm the engine's lazy pipeline import in the background so
         # the first realtime blocks are not queued behind a multi-
