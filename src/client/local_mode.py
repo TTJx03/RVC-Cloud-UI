@@ -65,7 +65,8 @@ def prepare_local_server_dir():
     src = _bundled_server_dir()
     if src is None:
         raise RuntimeError("找不到内置服务端代码")
-    dest = Path.home() / ".rvclink" / "local-server"
+    from client.config import app_base_dir
+    dest = app_base_dir() / "local-server"
     for name in ("server", "common"):
         target = dest / "src" / name
         if target.exists():

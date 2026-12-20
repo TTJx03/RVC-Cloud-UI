@@ -293,11 +293,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def app_base_dir() -> Path:
+    import sys
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / ".rvclink"
+    return Path.home() / ".rvclink"
+
+
 def default_config_path() -> Path:
     override = os.environ.get("RVCLINK_CONFIG")
     if override:
         return Path(override)
-    return Path.home() / ".rvclink" / "config.json"
+    return app_base_dir() / "config.json"
 
 
 def _strip_secrets(obj: Any) -> Any:
