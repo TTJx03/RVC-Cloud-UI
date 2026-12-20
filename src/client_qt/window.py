@@ -172,6 +172,15 @@ def _nav_icon(kind, color):
     return QIcon(pix)
 
 
+
+def _style_combo(combo):
+    combo.setStyleSheet(
+        "QComboBox{border:1px solid #555;border-radius:8px;"
+        "padding:6px 10px;background:#2a2a2a;color:#eee}"
+        "QComboBox:hover{border-color:#e75480}"
+        "QComboBox::drop-down{border:none;width:24px}")
+    return combo
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -479,7 +488,7 @@ class MainWindow(QMainWindow):
 
         card, body = _card("音频设备与咬字")
         self.audio_card_title = card.findChild(QLabel, "SectionTitle")
-        self.mic_combo = QComboBox(); self.output_combo = QComboBox()
+        self.mic_combo = _style_combo(QComboBox()); self.output_combo = _style_combo(QComboBox())
         dev_grid = QGridLayout(); dev_grid.setSpacing(8)
         for col, (label, combo, key) in enumerate((
                 ("麦克风输入", self.mic_combo, "mic_device"),
@@ -498,6 +507,10 @@ class MainWindow(QMainWindow):
         self.wasapi_check.toggled.connect(
             lambda v: self.s.__setitem__("wasapi_exclusive", bool(v)))
         self.articulation_check = QCheckBox("启用咬字算法")
+        self.articulation_check.setStyleSheet(
+            "QCheckBox::indicator{width:36px;height:20px;"
+            "border-radius:10px;background:#555}"
+            "QCheckBox::indicator:checked{background:#e75480}")
         self.articulation_check.setChecked(bool(self.s["articulation_enabled"]))
         self.articulation_check.toggled.connect(self._articulation_toggled)
         self.articulation_record_button = _btn(
@@ -587,7 +600,7 @@ class MainWindow(QMainWindow):
         f0_cell = QWidget(); flay = QVBoxLayout(f0_cell)
         flay.setContentsMargins(0, 0, 0, 0); flay.setSpacing(4)
         flay.addWidget(_label("音高算法", bold=True))
-        self.f0_combo = QComboBox()
+        self.f0_combo = _style_combo(QComboBox())
         self.f0_combo.addItems(adapter.F0_METHODS)
         self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
         self.f0_combo.currentTextChanged.connect(self._f0_changed)
@@ -601,7 +614,7 @@ class MainWindow(QMainWindow):
         prec_cell = QWidget(); play2 = QVBoxLayout(prec_cell)
         play2.setContentsMargins(0, 0, 0, 0); play2.setSpacing(4)
         play2.addWidget(_label("推理精度", bold=True))
-        self.precision_combo = QComboBox()
+        self.precision_combo = _style_combo(QComboBox())
         self.precision_combo.addItems(adapter.PRECISION_MODES)
         self.precision_combo.setCurrentText(
             self.s["params"].get("precision_mode", "auto"))
@@ -1027,6 +1040,9 @@ class MainWindow(QMainWindow):
             return
         root = self.local_root_entry.text().strip()
         self.set_status("正在启动本地服务…")
+        if hasattr(self, "qr_label"):
+            self.qr_label.show()
+            self.qr_label.setText("⏳ 正在启动本地服务…")
         try:
             python = self._refresh_local_python()
             message = self._local_server().start(root, python)
