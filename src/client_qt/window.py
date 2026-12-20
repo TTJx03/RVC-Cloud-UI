@@ -460,10 +460,7 @@ class MainWindow(QMainWindow):
         card, body = _card("模型")
         self.model_list_layout = QVBoxLayout()
         self.model_list_layout.setSpacing(4)
-        _mw = QWidget(); _mw.setLayout(self.model_list_layout)
-        _ms = QScrollArea(); _ms.setWidgetResizable(True)
-        _ms.setWidget(_mw); _ms.setMaximumHeight(220); self.model_scroll=_ms
-        body.addWidget(_ms)
+        body.addLayout(self.model_list_layout)
         self.import_model_btn = _btn("导入模型", self.import_model)
         self.delete_model_btn = _btn(
             "删除", self.delete_selected_model, "danger")
@@ -1653,12 +1650,6 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------------- models
     def refresh_model_list(self):
-        if hasattr(self, "model_scroll"):
-            from PySide6.QtCore import Qt as _Qt
-            local = getattr(self, "mode", "cloud") == "local"
-            self.model_scroll.setMaximumHeight(220 if local else 10000)
-            self.model_scroll.setVerticalScrollBarPolicy(
-                _Qt.ScrollBarAsNeeded if local else _Qt.ScrollBarAlwaysOff)
         while self.model_list_layout.count():
             item = self.model_list_layout.takeAt(0)
             if item.widget():
