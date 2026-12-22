@@ -425,7 +425,7 @@ class MainWindow(QMainWindow):
         self.latency_labels = {}
         self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
-                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
+                           ("inference", "云端推理"), ("buffer", "发送缓冲" if local else "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
@@ -1281,7 +1281,7 @@ class MainWindow(QMainWindow):
         # (model/tunnel/latency) are not bridge controls.
         self.device_status_card.setVisible(False)
         if getattr(self, "console_card", None) is not None:
-            self.console_card.setVisible(mode == "cloud")
+            self.console_card.setVisible(True)
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
         self.nav_buttons["cloud"].setVisible(mode == "cloud")
@@ -1322,7 +1322,7 @@ class MainWindow(QMainWindow):
                 "ESP32 连接" if local else "SSH 隧道")
         if getattr(self, "inference_caption", None) is not None:
             self.inference_caption.setText(
-                "本地推理" if local else "云端推理")
+                "发送状态" if local else "云端推理")
             # Bridge mode runs no inference here; hide the stat
             # instead of relabelling a cloud value.
             self.inference_caption.setVisible(not local)
@@ -1349,7 +1349,7 @@ class MainWindow(QMainWindow):
                 "ESP32 连接: 见桥接状态" if local else "SSH 隧道: 未建立")
         for key, text in (("e2e", "ESP32 连接" if local else "端到端"),
                           ("rtt", "局域网延迟" if local else "网络往返"),
-                          ("buffer", "播放缓冲"),
+                          ("buffer", "发送缓冲" if local else "播放缓冲"),
                           ("drops", "丢块 / 欠载")):
             cap = getattr(self, "stat_captions", {}).get(key)
             if cap is not None:
