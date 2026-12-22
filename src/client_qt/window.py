@@ -423,7 +423,7 @@ class MainWindow(QMainWindow):
         self.latency_labels = {}
         self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
-                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
+                           ("inference", "云端推理"), ("buffer", "发送缓冲" if local else "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
@@ -1262,6 +1262,8 @@ class MainWindow(QMainWindow):
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
         self.nav_buttons["cloud"].setVisible(mode == "cloud")
         self.nav_buttons["params"].setVisible(mode == "cloud")
+        self.nav_buttons["voice"].setVisible(mode == "cloud")
+        self.console_model_label.setVisible(mode == "cloud")
         self.model_card.setVisible(mode == "cloud")
         self.audio_card.setVisible(mode == "cloud")
         if mode == "local":
@@ -1281,7 +1283,7 @@ class MainWindow(QMainWindow):
             self.nav_conn_caption.setText("本地服务" if local else "云端")
         if getattr(self, "nav_tunnel_caption", None) is not None:
             self.nav_tunnel_caption.setText(
-                "手机连接" if local else "SSH 隧道")
+                "ESP32 连接" if local else "SSH 隧道")
         if getattr(self, "inference_caption", None) is not None:
             self.inference_caption.setText(
                 "本地推理" if local else "云端推理")
@@ -1301,10 +1303,10 @@ class MainWindow(QMainWindow):
                 w.setVisible(not local)
         if getattr(self, "tunnel_label", None) is not None:
             self.tunnel_label.setText(
-                "手机连接: 见设备状态" if local else "SSH 隧道: 未建立")
-        for key, text in (("e2e", "手机连接" if local else "端到端"),
+                "ESP32 连接: 见桥接状态" if local else "SSH 隧道: 未建立")
+        for key, text in (("e2e", "ESP32 连接" if local else "端到端"),
                           ("rtt", "局域网延迟" if local else "网络往返"),
-                          ("buffer", "播放缓冲"),
+                          ("buffer", "发送缓冲" if local else "播放缓冲"),
                           ("drops", "丢块 / 欠载")):
             cap = getattr(self, "stat_captions", {}).get(key)
             if cap is not None:
