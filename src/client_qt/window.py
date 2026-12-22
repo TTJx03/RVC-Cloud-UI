@@ -425,7 +425,7 @@ class MainWindow(QMainWindow):
         self.latency_labels = {}
         self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
-                           ("inference", "云端推理"), ("buffer", "发送缓冲" if local else "播放缓冲"),
+                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
