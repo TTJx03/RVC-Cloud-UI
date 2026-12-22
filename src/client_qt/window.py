@@ -899,10 +899,8 @@ class MainWindow(QMainWindow):
 
     def _apply_phone_status(self, count):
         connected = count > 0
-        if getattr(self, "mode", "cloud") == "local" and \
-                hasattr(self, "latency_labels"):
-            self.latency_labels["e2e"].setText(
-                "已连接" if connected else "未连接")
+        # Bridge mode: ESP32 row is driven by _refresh_bridge_stats,
+        # never by the old phone-connection count.
         self._phone_connected_state = connected
         self._phone_count = count
         self._update_conversion_label()
@@ -1037,14 +1035,39 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(
             0, self, lambda: self.local_status_label.setText(text))
 
+    def _refresh_bridge_stats(self):
+        """Local status row must show bridge truth, not cloud stats.
+
+        UDP has no reply yet, so ESP32 reception and LAN latency
+        stay honestly unconfirmed; buffer is the 10 ms packet
+        size, drops are local UDP send errors.
+        """
+        if getattr(self, "mode", "cloud") != "local" or \
+                not hasattr(self, "latency_labels"):
+            return
+        running = getattr(self, "_bridge_running", False)
+        values = {
+            "e2e": "发送中·未确认接收" if running else "未启动",
+            "rtt": "—（无回包）",
+            "buffer": "10 ms/包" if running else "—",
+            "drops": str(getattr(self, "_bridge_send_errors", 0)),
+        }
+        for key, text in values.items():
+            label = self.latency_labels.get(key)
+            if label is not None:
+                label.setText(text)
+                label.setStyleSheet("")
+
     def _bridge_tick(self):
         if not getattr(self, "_bridge_running", False):
             self._bridge_status_timer.stop()
+            self._refresh_bridge_stats()
             return
         self.local_status_label.setText(
             f"桥接发送中 → {self._bridge_ip}:8766 "
             f"(48k PCM，已发 {self._bridge_packets} 包，"
             "未确认 ESP32 接收)")
+        self._refresh_bridge_stats()
 
     def _start_bridge(self):
         if getattr(self, "_bridge_running", False):
@@ -1066,12 +1089,14 @@ class MainWindow(QMainWindow):
         self._bridge_stop = stop
         self._bridge_running = True
         self._bridge_packets = 0
+        self._bridge_send_errors = 0
         self._bridge_ip = ip
         if getattr(self, "_bridge_status_timer", None) is None:
             self._bridge_status_timer = QTimer(self)
             self._bridge_status_timer.timeout.connect(self._bridge_tick)
         self._bridge_status_timer.start(1000)
         self._refresh_nav_status()
+        self._refresh_bridge_stats()
         def work():
             sock = None
             try:
@@ -1087,6 +1112,8 @@ class MainWindow(QMainWindow):
                             (seq & 0xFFFFFFFF).to_bytes(4, "little") + pcm,
                             (ip, 8766))
                     except OSError:
+                        self._bridge_send_errors = getattr(
+                            self, "_bridge_send_errors", 0) + 1
                         return
                     seq += 1
                     self._bridge_packets = seq
@@ -1109,6 +1136,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_bridge(self):
+        self._bridge_running = False
         if hasattr(self, "_bridge_stop"):
             self._bridge_stop.set()
         timer = getattr(self, "_bridge_status_timer", None)
@@ -1116,6 +1144,7 @@ class MainWindow(QMainWindow):
             timer.stop()
         self.local_status_label.setText("桥接: 已停止")
         self._refresh_nav_status()
+        self._refresh_bridge_stats()
 
     def _pick_local_root(self):
         from PySide6.QtWidgets import QFileDialog
@@ -1369,6 +1398,8 @@ class MainWindow(QMainWindow):
         self._apply_model_list_container()
         self.refresh_model_list()
         self._refresh_nav_status()
+        if local:
+            self._refresh_bridge_stats()
 
     def _param_row(self, definition):
         """Compact slider cell: label left, value right, thin track below."""
@@ -2483,6 +2514,11 @@ class MainWindow(QMainWindow):
 
     def _update_latency_panel(self):
         if not hasattr(self, "latency_labels"):
+            return
+        if getattr(self, "mode", "cloud") == "local":
+            # Cloud RTT/buffer/drop values must never land in the
+            # bridge status row under ESP32/发送缓冲 captions.
+            self._refresh_bridge_stats()
             return
         audio = self.b.audio
         rtt = self.b.client.last_rtt_ms if self.b.client else None
