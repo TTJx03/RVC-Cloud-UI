@@ -458,6 +458,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(card)
 
         card, body = _card("模型")
+        self.model_card = card
         self._model_card_body = body
         # One row list, two containers: cloud mode is compact with
         # no QScrollArea at all (build-65 style); local mode keeps
@@ -496,6 +497,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(card)
 
         card, body = _card("音频设备与咬字")
+        self.audio_card = card
         self.audio_card_title = card.findChild(QLabel, "SectionTitle")
         self.mic_combo = _style_combo(QComboBox()); self.output_combo = _style_combo(QComboBox())
         dev_grid = QGridLayout(); dev_grid.setSpacing(8)
@@ -1252,6 +1254,9 @@ class MainWindow(QMainWindow):
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
         self.nav_buttons["cloud"].setVisible(mode == "cloud")
+        self.nav_buttons["params"].setVisible(mode == "cloud")
+        self.model_card.setVisible(mode == "cloud")
+        self.audio_card.setVisible(mode == "cloud")
         if mode == "local":
             # Leave the cloud deploy page immediately; staying there
             # left its buttons clickable in local mode.
