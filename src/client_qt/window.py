@@ -1799,7 +1799,7 @@ class MainWindow(QMainWindow):
             text = ("本地暂无模型: 所选 RVC 根目录 assets\\weights 下"
                     "没有 .pth, 请确认根目录后点「刷新本地服务模型」"
                     if self.mode == "local" else
-                    "暂无模型, 点「导入模型」添加 .pth / .index 文件")
+                    "暂无模型, 点「导入模型」添加 .pth 文件")
             self.model_list_layout.addWidget(_label(text, muted=True))
             self._refresh_nav_status()
             return
