@@ -436,6 +436,7 @@ class MainWindow(QMainWindow):
             self.latency_labels[key] = value
         stats.addStretch(1)
         body.addLayout(stats)
+        self.console_card = card
         lay.addWidget(card)
 
         lay.addWidget(self._device_status_card())
@@ -1230,7 +1231,8 @@ class MainWindow(QMainWindow):
     def _switch_mode(self, mode):
         if mode == self.mode:
             return
-        running = self.b.streaming or self._local_server().running
+        running = (self.b.streaming or self._local_server().running
+                   or getattr(self, "_bridge_running", False))
         if running:
             from PySide6.QtWidgets import QMessageBox
             current = "云端变声" if self.mode == "cloud" else "本地端手机变声"
@@ -1244,13 +1246,18 @@ class MainWindow(QMainWindow):
                 self.toggle_streaming()
             if self._local_server().running:
                 self._stop_local()
+            if getattr(self, "_bridge_running", False):
+                self._stop_bridge()
         self.mode = mode
         self.b.remote_models = []
         self.s["mode"] = mode
         self.local_card.setVisible(mode == "local")
-        self.device_status_card.setVisible(mode == "local")
-        if mode == "local":
-            self._refresh_device_status()
+        # Bridge mode keeps only the bridge card: the old phone/
+        # engine device-status card and the cloud console card
+        # (model/tunnel/latency) are not bridge controls.
+        self.device_status_card.setVisible(False)
+        if getattr(self, "console_card", None) is not None:
+            self.console_card.setVisible(mode == "cloud")
         self.cloud_conn_card.setVisible(mode == "cloud")
         self.nav_buttons["cloud"].setEnabled(mode == "cloud")
         self.nav_buttons["cloud"].setVisible(mode == "cloud")
