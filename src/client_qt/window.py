@@ -368,6 +368,7 @@ class MainWindow(QMainWindow):
         self.nav_output = _label("—", wrap=True)
         self.nav_conn_caption = None
         self.nav_tunnel_caption = None
+        self.nav_status_rows = {}
         for caption, value in (("模型", self.nav_model),
                                ("云端", self.nav_conn),
                                ("SSH 隧道", self.nav_tunnel),
@@ -380,6 +381,7 @@ class MainWindow(QMainWindow):
             elif caption == "SSH 隧道":
                 self.nav_tunnel_caption = cap
             value.setObjectName("NavStatusValue")
+            self.nav_status_rows[caption] = (cap, value)
             lay.addWidget(cap); lay.addWidget(value); lay.addSpacing(6)
         lay.addStretch(1)
         return nav
@@ -423,7 +425,7 @@ class MainWindow(QMainWindow):
         self.latency_labels = {}
         self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
-                           ("inference", "云端推理"), ("buffer", "发送缓冲" if local else "播放缓冲"),
+                           ("inference", "云端推理"), ("buffer", "播放缓冲"),
                            ("drops", "丢块 / 欠载")):
             cell = QHBoxLayout(); cell.setSpacing(6)
             name = QLabel(label); name.setObjectName("StatName")
@@ -1015,6 +1017,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         body.addWidget(_row("音频输出设备", self.bridge_device_combo))
+        self.bridge_device_combo.currentIndexChanged.connect(
+            lambda _i: self._refresh_nav_status())
         self.bridge_ip_entry = QLineEdit(str(self.s.get("esp32_ip", "")))
         self.bridge_ip_entry.setPlaceholderText("ESP32 IP，如 192.168.1.50")
         body.addWidget(_row("ESP32 地址", self.bridge_ip_entry))
@@ -1032,6 +1036,15 @@ class MainWindow(QMainWindow):
         # Worker/audio threads must not touch widgets directly.
         QTimer.singleShot(
             0, self, lambda: self.local_status_label.setText(text))
+
+    def _bridge_tick(self):
+        if not getattr(self, "_bridge_running", False):
+            self._bridge_status_timer.stop()
+            return
+        self.local_status_label.setText(
+            f"桥接发送中 → {self._bridge_ip}:8766 "
+            f"(48k PCM，已发 {self._bridge_packets} 包，"
+            "未确认 ESP32 接收)")
 
     def _start_bridge(self):
         if getattr(self, "_bridge_running", False):
@@ -1053,6 +1066,12 @@ class MainWindow(QMainWindow):
         self._bridge_stop = stop
         self._bridge_running = True
         self._bridge_packets = 0
+        self._bridge_ip = ip
+        if getattr(self, "_bridge_status_timer", None) is None:
+            self._bridge_status_timer = QTimer(self)
+            self._bridge_status_timer.timeout.connect(self._bridge_tick)
+        self._bridge_status_timer.start(1000)
+        self._refresh_nav_status()
         def work():
             sock = None
             try:
@@ -1084,6 +1103,7 @@ class MainWindow(QMainWindow):
                 self._bridge_status(f"桥接失败: {exc}")
             finally:
                 self._bridge_running = False
+                QTimer.singleShot(0, self, self._refresh_nav_status)
                 if sock is not None:
                     sock.close()
         threading.Thread(target=work, daemon=True).start()
@@ -1091,7 +1111,11 @@ class MainWindow(QMainWindow):
     def _stop_bridge(self):
         if hasattr(self, "_bridge_stop"):
             self._bridge_stop.set()
+        timer = getattr(self, "_bridge_status_timer", None)
+        if timer is not None:
+            timer.stop()
         self.local_status_label.setText("桥接: 已停止")
+        self._refresh_nav_status()
 
     def _pick_local_root(self):
         from PySide6.QtWidgets import QFileDialog
@@ -1279,14 +1303,33 @@ class MainWindow(QMainWindow):
         # Console and params pages are shared between modes; their
         # wording must follow the mode or local mode reads as cloud.
         local = mode == "local"
+        # The sidebar start button starts cloud streaming; in
+        # bridge mode it must not be reachable at all.
+        if getattr(self, "start_button", None) is not None:
+            self.start_button.setVisible(not local)
+        # Sidebar status rows are shared widgets: bridge mode has
+        # no model/stream/mic to report, so hide those rows rather
+        # than leaving 未选择/未开始 cloud values on screen.
+        for caption in ("模型", "变声", "麦克风"):
+            row = getattr(self, "nav_status_rows", {}).get(caption)
+            if row is not None:
+                row[0].setVisible(not local)
+                row[1].setVisible(not local)
         if getattr(self, "nav_conn_caption", None) is not None:
-            self.nav_conn_caption.setText("本地服务" if local else "云端")
+            self.nav_conn_caption.setText("桥接" if local else "云端")
         if getattr(self, "nav_tunnel_caption", None) is not None:
             self.nav_tunnel_caption.setText(
                 "ESP32 连接" if local else "SSH 隧道")
         if getattr(self, "inference_caption", None) is not None:
             self.inference_caption.setText(
                 "本地推理" if local else "云端推理")
+            # Bridge mode runs no inference here; hide the stat
+            # instead of relabelling a cloud value.
+            self.inference_caption.setVisible(not local)
+            inference_value = getattr(
+                self, "latency_labels", {}).get("inference")
+            if inference_value is not None:
+                inference_value.setVisible(not local)
         if getattr(self, "refresh_models_btn", None) is not None:
             self.refresh_models_btn.setText(
                 "刷新本地服务模型" if local else "刷新云端模型")
@@ -1306,7 +1349,7 @@ class MainWindow(QMainWindow):
                 "ESP32 连接: 见桥接状态" if local else "SSH 隧道: 未建立")
         for key, text in (("e2e", "ESP32 连接" if local else "端到端"),
                           ("rtt", "局域网延迟" if local else "网络往返"),
-                          ("buffer", "发送缓冲" if local else "播放缓冲"),
+                          ("buffer", "播放缓冲"),
                           ("drops", "丢块 / 欠载")):
             cap = getattr(self, "stat_captions", {}).get(key)
             if cap is not None:
@@ -1673,13 +1716,14 @@ class MainWindow(QMainWindow):
         connected = bool(self.b.client and self.b.client.connected)
         text = "已连接" if connected else ("隧道已建立" if active else "未连接")
         if getattr(self, "mode", "cloud") == "local":
-            # Sidebar captions read 本地服务 / 手机连接 in local mode,
-            # so the values must describe those, not cloud/tunnel.
-            self.nav_conn.setText(
-                "运行中" if self._local_server().running else "未启动")
+            # Sidebar captions read 桥接 / ESP32 连接 in bridge mode,
+            # so the values must describe those, not the old local
+            # server / phone connection. UDP has no reply yet, so
+            # ESP32 reception is honestly unconfirmed, never 已连接.
+            bridge_running = getattr(self, "_bridge_running", False)
+            self.nav_conn.setText("发送中" if bridge_running else "未启动")
             self.nav_tunnel.setText(
-                "已连接" if getattr(self, "_phone_connected_state", False)
-                else "未连接")
+                "未确认接收（UDP 无回包）" if bridge_running else "—")
         else:
             self.nav_conn.setText(text)
             self.nav_tunnel.setText("已建立" if active else "未建立")
@@ -1696,7 +1740,13 @@ class MainWindow(QMainWindow):
             self.console_model_label.setText(
                 str(entry["name"]) if entry else "未选择模型")
         self.nav_device.setText(self.s["mic_device"] or "—")
-        self.nav_output.setText(self.s["output_device"] or "—")
+        if getattr(self, "mode", "cloud") == "local":
+            combo = getattr(self, "bridge_device_combo", None)
+            self.nav_output.setText(
+                combo.currentText() if combo is not None
+                and combo.currentText() else "—")
+        else:
+            self.nav_output.setText(self.s["output_device"] or "—")
 
     def _toggle_token(self):
         visible = self.token_entry.echoMode() == QLineEdit.EchoMode.Password
