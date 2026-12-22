@@ -997,9 +997,18 @@ class MainWindow(QMainWindow):
         self.bridge_device_combo = QComboBox(); _style_combo(self.bridge_device_combo)
         try:
             import sounddevice as sd
+            hostapis = sd.query_hostapis()
             for i, d in enumerate(sd.query_devices()):
-                if d.get("max_output_channels", 0) > 0:
-                    self.bridge_device_combo.addItem(f"[{i}] {d['name']}", i)
+                if d.get("max_output_channels", 0) <= 0:
+                    continue
+                # WASAPI loopback only works on the WASAPI entry of a
+                # device; MME/DirectSound copies of the same output
+                # would fail to open, so do not offer them.
+                api = hostapis[d["hostapi"]]["name"]
+                if "wasapi" not in api.lower():
+                    continue
+                self.bridge_device_combo.addItem(
+                    f"[{i}] {d['name']} ({api})", i)
         except Exception:
             pass
         body.addWidget(_row("音频输出设备", self.bridge_device_combo))
@@ -1016,15 +1025,33 @@ class MainWindow(QMainWindow):
         self.local_card = card
         return card
 
+    def _bridge_status(self, text):
+        # Worker/audio threads must not touch widgets directly.
+        QTimer.singleShot(
+            0, self, lambda: self.local_status_label.setText(text))
+
     def _start_bridge(self):
+        if getattr(self, "_bridge_running", False):
+            self._error("桥接", "桥接已在运行，先停止再重新开始"); return
         ip = self.bridge_ip_entry.text().strip()
         if not ip:
             self._error("桥接", "请填写 ESP32 IP 地址"); return
-        self.s["esp32_ip"] = ip
+        import ipaddress
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            self._error("桥接", "ESP32 IP 地址格式不正确"); return
         device = self.bridge_device_combo.currentData()
+        if device is None:
+            self._error("桥接", "没有可用的 WASAPI 输出设备"); return
+        self.s["esp32_ip"] = ip
         import socket, threading
-        self._bridge_stop = threading.Event()
+        stop = threading.Event()
+        self._bridge_stop = stop
+        self._bridge_running = True
+        self._bridge_packets = 0
         def work():
+            sock = None
             try:
                 import sounddevice as sd, numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1033,16 +1060,29 @@ class MainWindow(QMainWindow):
                     nonlocal seq
                     mono = indata.mean(axis=1) if indata.ndim > 1 else indata
                     pcm = (np.clip(mono, -1, 1) * 32767).astype("<i2").tobytes()
-                    sock.sendto(seq.to_bytes(4, "little") + pcm, (ip, 8766))
+                    try:
+                        sock.sendto(
+                            (seq & 0xFFFFFFFF).to_bytes(4, "little") + pcm,
+                            (ip, 8766))
+                    except OSError:
+                        return
                     seq += 1
+                    self._bridge_packets = seq
                 settings = sd.WasapiSettings(loopback=True)
                 with sd.InputStream(device=device, samplerate=48000, channels=2,
                                     dtype="float32", blocksize=480,
                                     callback=cb, extra_settings=settings):
-                    self.local_status_label.setText(f"桥接中 → {ip}:8766 (48k PCM)")
-                    self._bridge_stop.wait()
+                    # UDP is fire-and-forget: this only proves local
+                    # capture+sending, not that the ESP32 received it.
+                    self._bridge_status(
+                        f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
+                    stop.wait()
             except Exception as exc:
-                self.local_status_label.setText(f"桥接失败: {exc}")
+                self._bridge_status(f"桥接失败: {exc}")
+            finally:
+                self._bridge_running = False
+                if sock is not None:
+                    sock.close()
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_bridge(self):
