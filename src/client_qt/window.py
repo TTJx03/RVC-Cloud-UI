@@ -991,28 +991,64 @@ class MainWindow(QMainWindow):
 
 
     def _local_card(self):
-        card, body = _card("本地端手机变声")
-        self.local_root_entry = QLineEdit(
-            str(self.s.get("local_rvc_root", "")))
-        self.local_root_entry.setPlaceholderText(
-            r"如 D:\RVC20260718Nvidia")
-        body.addWidget(_row("RVC 根目录", self.local_root_entry,
-                            _btn("选择目录", self._pick_local_root)))
-        self.local_python_label = _label("Python 环境: 未识别", muted=True)
-        body.addWidget(self.local_python_label)
-        self.local_status_label = _label("本地服务: 未启动", muted=True)
+        card, body = _card("桥接模式（电脑音频 → ESP32 → 手机 USB 麦克风）")
+        self.local_root_entry = QLineEdit("")
+        self.local_root_entry.hide()
+        self.bridge_device_combo = QComboBox(); _style_combo(self.bridge_device_combo)
+        try:
+            import sounddevice as sd
+            for i, d in enumerate(sd.query_devices()):
+                if d.get("max_output_channels", 0) > 0:
+                    self.bridge_device_combo.addItem(f"[{i}] {d['name']}", i)
+        except Exception:
+            pass
+        body.addWidget(_row("音频输出设备", self.bridge_device_combo))
+        self.bridge_ip_entry = QLineEdit(str(self.s.get("esp32_ip", "")))
+        self.bridge_ip_entry.setPlaceholderText("ESP32 IP，如 192.168.1.50")
+        body.addWidget(_row("ESP32 地址", self.bridge_ip_entry))
+        self.local_status_label = _label("桥接: 未启动", muted=True)
         body.addWidget(self.local_status_label)
         body.addWidget(_row(
-            _btn("启动本地服务", self._start_local, "primary"),
-            _btn("停止本地服务", self._stop_local)))
-        body.addWidget(_label(
-            "仅限同一局域网内使用，不要暴露到公网", muted=True))
-        self.qr_label = QLabel()
-        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body.addWidget(self.qr_label)
+            _btn("开始桥接", self._start_bridge, "primary"),
+            _btn("停止桥接", self._stop_bridge)))
+        self.qr_label = QLabel(); self.qr_label.hide()
         card.setVisible(self.mode == "local")
         self.local_card = card
         return card
+
+    def _start_bridge(self):
+        ip = self.bridge_ip_entry.text().strip()
+        if not ip:
+            self._error("桥接", "请填写 ESP32 IP 地址"); return
+        self.s["esp32_ip"] = ip
+        device = self.bridge_device_combo.currentData()
+        import socket, threading
+        self._bridge_stop = threading.Event()
+        def work():
+            try:
+                import sounddevice as sd, numpy as np
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                seq = 0
+                def cb(indata, frames, time_info, status):
+                    nonlocal seq
+                    mono = indata.mean(axis=1) if indata.ndim > 1 else indata
+                    pcm = (np.clip(mono, -1, 1) * 32767).astype("<i2").tobytes()
+                    sock.sendto(seq.to_bytes(4, "little") + pcm, (ip, 8766))
+                    seq += 1
+                settings = sd.WasapiSettings(loopback=True)
+                with sd.InputStream(device=device, samplerate=48000, channels=2,
+                                    dtype="float32", blocksize=480,
+                                    callback=cb, extra_settings=settings):
+                    self.local_status_label.setText(f"桥接中 → {ip}:8766 (48k PCM)")
+                    self._bridge_stop.wait()
+            except Exception as exc:
+                self.local_status_label.setText(f"桥接失败: {exc}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _stop_bridge(self):
+        if hasattr(self, "_bridge_stop"):
+            self._bridge_stop.set()
+        self.local_status_label.setText("桥接: 已停止")
 
     def _pick_local_root(self):
         from PySide6.QtWidgets import QFileDialog
