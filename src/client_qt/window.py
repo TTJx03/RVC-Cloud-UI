@@ -1140,7 +1140,7 @@ class MainWindow(QMainWindow):
                             sock.settimeout(0.001)
                             try:
                                 d,_=sock.recvfrom(64)
-                                if len(d)==4: self._bridge_rtt=(_t.time()-getattr(self,'_ack_t',_t.time()))*1000+200
+                                if len(d)==4: self._bridge_rtt=(_t.time()-getattr(self,'_ack_t',_t.time()))*1000
                             except Exception: pass
                             sock.settimeout(None)
             except Exception as exc:
