@@ -3,7 +3,7 @@
 # Install on Windows with:  py -m pip install -r requirements-qt.txt
 PySide6>=6.6            # Qt UI layer (src/client_qt)
 numpy>=1.24
-sounddevice>=0.4.6      # microphone/speaker streaming + device enumeration
+sounddevice>=0.5.0      # microphone/speaker streaming + device enumeration
 paramiko>=3.4           # SSH deploy / tunnel on the 云端 page
 soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
 segno>=1.6              # QR code for local-mode phone connect
