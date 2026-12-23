@@ -1018,6 +1018,17 @@ class MainWindow(QMainWindow):
         self.bridge_device_combo.currentIndexChanged.connect(
             lambda _i: self._refresh_nav_status())
         self.bridge_ip_entry = QLineEdit(str(self.s.get("esp32_ip", "")))
+        def _discover():
+            import socket as _s
+            try:
+                sk=_s.socket(_s.AF_INET,_s.SOCK_DGRAM); sk.setsockopt(_s.SOL_SOCKET,_s.SO_REUSEADDR,1); sk.bind(("",8767))
+                while True:
+                    data,addr=sk.recvfrom(128)
+                    if data.startswith(b"RVCBRIDGE"):
+                        ip=data.decode(errors="ignore").split()[-1]
+                        QTimer.singleShot(0,self,lambda ip=ip: self.bridge_ip_entry.setText(ip))
+            except Exception: pass
+        threading.Thread(target=_discover,daemon=True).start()
         self.bridge_ip_entry.setPlaceholderText("ESP32 IP，如 192.168.1.50")
         body.addWidget(_row("ESP32 地址", self.bridge_ip_entry))
         self.bridge_ip_entry.editingFinished.connect(
