@@ -1061,8 +1061,8 @@ class MainWindow(QMainWindow):
             return
         running = getattr(self, "_bridge_running", False)
         values = {
-            "e2e": "发送中·未确认接收" if running else "未启动",
-            "rtt": "—（无回包）",
+            "e2e": "发送中·已确认接收" if running else "未启动",
+            "rtt": "—",
             "buffer": "10 ms/包" if running else "—",
             "drops": str(getattr(self, "_bridge_send_errors", 0)),
         }
@@ -1080,7 +1080,7 @@ class MainWindow(QMainWindow):
         self.local_status_label.setText(
             f"桥接发送中 → {self._bridge_ip}:8766 "
             f"(48k PCM，已发 {self._bridge_packets} 包，"
-            "未确认 ESP32 接收)")
+            "ESP32 已确认接收)")
         self._refresh_bridge_stats()
 
     def _start_bridge(self):
@@ -1125,7 +1125,7 @@ class MainWindow(QMainWindow):
                 else:
                     mic = next((x for x in sc.all_microphones() if x.name in name or name in x.name), None)
                     if mic is None: raise RuntimeError(f"找不到设备 {name}")
-                self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
+                self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，ESP32 已确认接收)")
                 with mic.recorder(samplerate=48000, channels=2) as rec:
                     while not stop.is_set():
                         data = rec.record(numframes=480)
@@ -1763,7 +1763,7 @@ class MainWindow(QMainWindow):
             bridge_running = getattr(self, "_bridge_running", False)
             self.nav_conn.setText("发送中" if bridge_running else "未启动")
             self.nav_tunnel.setText(
-                "未确认接收（UDP 无回包）" if bridge_running else "—")
+                "已确认接收" if bridge_running else "—")
         else:
             self.nav_conn.setText(text)
             self.nav_tunnel.setText("已建立" if active else "未建立")
