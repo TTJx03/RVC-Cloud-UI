@@ -1103,32 +1103,20 @@ class MainWindow(QMainWindow):
         def work():
             sock = None
             try:
-                import sounddevice as sd, numpy as np
+                import soundcard as sc, numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 seq = 0
-                def cb(indata, frames, time_info, status):
-                    nonlocal seq
-                    mono = indata.mean(axis=1) if indata.ndim > 1 else indata
-                    pcm = (np.clip(mono, -1, 1) * 32767).astype("<i2").tobytes()
-                    try:
-                        sock.sendto(
-                            (seq & 0xFFFFFFFF).to_bytes(4, "little") + pcm,
-                            (ip, 8766))
-                    except OSError:
-                        self._bridge_send_errors = getattr(
-                            self, "_bridge_send_errors", 0) + 1
-                        return
-                    seq += 1
-                    self._bridge_packets = seq
-                settings = sd.WasapiSettings(loopback=True)
-                with sd.InputStream(device=device, samplerate=48000, channels=2,
-                                    dtype="float32", blocksize=480,
-                                    callback=cb, extra_settings=settings):
-                    # UDP is fire-and-forget: this only proves local
-                    # capture+sending, not that the ESP32 received it.
-                    self._bridge_status(
-                        f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
-                    stop.wait()
+                mic = sc.get_microphone(sc.default_speaker().id, include_loopback=True)
+                self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
+                with mic.recorder(samplerate=48000, channels=1) as rec:
+                    while not stop.is_set():
+                        data = rec.record(numframes=480)
+                        mono = data[:,0] if data.ndim>1 else data
+                        pcm=(np.clip(mono,-1,1)*32767).astype("<i2").tobytes()
+                        try: sock.sendto((seq&0xFFFFFFFF).to_bytes(4,"little")+pcm,(ip,8766))
+                        except OSError:
+                            self._bridge_send_errors=getattr(self,"_bridge_send_errors",0)+1; continue
+                        seq+=1; self._bridge_packets=seq
             except Exception as exc:
                 self._bridge_status(f"桥接失败: {exc}")
             finally:

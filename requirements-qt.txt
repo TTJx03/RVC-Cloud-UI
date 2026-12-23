@@ -11,3 +11,4 @@ pyinstaller>=6.0        # build-only: packaging/RVCLinkQt.spec
 # NOTE: customtkinter/tkinter are NOT required. client_qt.adapter imports
 # the non-UI helpers from client.app and stubs tkinter/customtkinter if
 # they are absent; the Tkinter UI is never instantiated.
+SoundCard>=0.4.2
