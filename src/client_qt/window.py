@@ -1106,12 +1106,16 @@ class MainWindow(QMainWindow):
                 import soundcard as sc, numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 seq = 0
-                mic = sc.get_microphone(sc.default_speaker().id, include_loopback=True)
+                sel = self.bridge_device_combo.currentText()
+                name = sel.split("] ",1)[-1].replace(" (Windows WASAPI)","")
+                spk = next((x for x in sc.all_speakers() if x.name in name or name in x.name), None)
+                if spk is None: raise RuntimeError(f"找不到设备 {name}, 可用: {[x.name for x in sc.all_speakers()]}")
+                mic = sc.get_microphone(spk.id, include_loopback=True)
                 self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
-                with mic.recorder(samplerate=48000, channels=1) as rec:
+                with mic.recorder(samplerate=48000, channels=2) as rec:
                     while not stop.is_set():
                         data = rec.record(numframes=480)
-                        mono = data[:,0] if data.ndim>1 else data
+                        mono = data.mean(axis=1) if data.ndim>1 else data
                         pcm=(np.clip(mono,-1,1)*32767).astype("<i2").tobytes()
                         try: sock.sendto((seq&0xFFFFFFFF).to_bytes(4,"little")+pcm,(ip,8766))
                         except OSError:
