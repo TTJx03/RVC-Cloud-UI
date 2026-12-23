@@ -1020,6 +1020,9 @@ class MainWindow(QMainWindow):
         self.bridge_ip_entry = QLineEdit(str(self.s.get("esp32_ip", "")))
         self.bridge_ip_entry.setPlaceholderText("ESP32 IP，如 192.168.1.50")
         body.addWidget(_row("ESP32 地址", self.bridge_ip_entry))
+        self.bridge_ip_entry.editingFinished.connect(
+            lambda: self.s.__setitem__(
+                "esp32_ip", self.bridge_ip_entry.text().strip()))
         self.local_status_label = _label("桥接: 未启动", muted=True)
         body.addWidget(self.local_status_label)
         body.addWidget(_row(
@@ -2477,6 +2480,9 @@ class MainWindow(QMainWindow):
         self.f0_combo.blockSignals(True)
         self.f0_combo.setCurrentText(self.s["params"]["f0_method"])
         self.f0_combo.blockSignals(False)
+        entry = getattr(self, "bridge_ip_entry", None)
+        if entry is not None:
+            entry.setText(str(self.s.get("esp32_ip", "")))
         self._sync_cloud_fields()
         self._update_gpu_info()
 
@@ -3268,6 +3274,9 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------------- misc
     def closeEvent(self, event):
+        entry = getattr(self, "bridge_ip_entry", None)
+        if entry is not None:
+            self.s["esp32_ip"] = entry.text().strip()
         try:
             self.b.save_config_file()
         except (OSError, ValueError):
