@@ -1002,7 +1002,7 @@ class MainWindow(QMainWindow):
             import sounddevice as sd
             hostapis = sd.query_hostapis()
             for i, d in enumerate(sd.query_devices()):
-                if d.get("max_output_channels", 0) <= 0:
+                if d.get("max_output_channels", 0) <= 0 and d.get("max_input_channels", 0) <= 0:
                     continue
                 # WASAPI loopback only works on the WASAPI entry of a
                 # device; MME/DirectSound copies of the same output
@@ -1109,8 +1109,11 @@ class MainWindow(QMainWindow):
                 sel = self.bridge_device_combo.currentText()
                 name = sel.split("] ",1)[-1].replace(" (Windows WASAPI)","")
                 spk = next((x for x in sc.all_speakers() if x.name in name or name in x.name), None)
-                if spk is None: raise RuntimeError(f"找不到设备 {name}, 可用: {[x.name for x in sc.all_speakers()]}")
-                mic = sc.get_microphone(spk.id, include_loopback=True)
+                if spk is not None:
+                    mic = sc.get_microphone(spk.id, include_loopback=True)
+                else:
+                    mic = next((x for x in sc.all_microphones() if x.name in name or name in x.name), None)
+                    if mic is None: raise RuntimeError(f"找不到设备 {name}")
                 self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，未确认 ESP32 接收)")
                 with mic.recorder(samplerate=48000, channels=2) as rec:
                     while not stop.is_set():
