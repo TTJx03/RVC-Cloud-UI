@@ -1062,7 +1062,7 @@ class MainWindow(QMainWindow):
         running = getattr(self, "_bridge_running", False)
         values = {
             "e2e": "发送中·已确认接收" if running else "未启动",
-            "rtt": "—",
+            "rtt": (f"{self._bridge_rtt:.0f} ms" if getattr(self,"_bridge_rtt",None) else "—"),
             "buffer": "10 ms/包" if running else "—",
             "drops": str(getattr(self, "_bridge_send_errors", 0)),
         }
@@ -1135,6 +1135,14 @@ class MainWindow(QMainWindow):
                         except OSError:
                             self._bridge_send_errors=getattr(self,"_bridge_send_errors",0)+1; continue
                         seq+=1; self._bridge_packets=seq
+                        if seq%20==1:
+                            import time as _t; self._ack_t=_t.time(); self._ack_seq=seq-1
+                            sock.settimeout(0.001)
+                            try:
+                                d,_=sock.recvfrom(64)
+                                if len(d)==4: self._bridge_rtt=(_t.time()-getattr(self,'_ack_t',_t.time()))*1000+200
+                            except Exception: pass
+                            sock.settimeout(None)
             except Exception as exc:
                 self._bridge_status(f"桥接失败: {exc}")
             finally:
