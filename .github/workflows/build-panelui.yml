@@ -1,0 +1,43 @@
+name: Build PanelUI
+
+# Builds the PanelUI C++ ImGui + DX11 project on a Windows runner
+# and uploads the executable as an artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cpp-ui/**'
+      - '.github/workflows/build-panelui.yml'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore NuGet packages (if any)
+        run: |
+          if (Test-Path cpp-ui\PanelUI.sln) {
+            nuget restore cpp-ui\PanelUI.sln -NonInteractive
+          }
+
+      - name: Build PanelUI (Release x64)
+        run: |
+          msbuild cpp-ui\PanelUI.sln /p:Configuration=Release /p:Platform=x64 /m
+
+      - name: Upload PanelUI.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanelUI-Release-x64
+          path: |
+            cpp-ui/bin/x64/Release/PanelUI.exe
+            cpp-ui/bin/Release/PanelUI.exe
+            cpp-ui/**/PanelUI.exe
+          if-no-files-found: warn
