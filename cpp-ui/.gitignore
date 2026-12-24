@@ -1,0 +1,17 @@
+# 构建产物
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+*.obj
+*.pdb
+*.ilk
+*.res
+*.log
+
+# 系统文件
+Thumbs.db
+desktop.ini

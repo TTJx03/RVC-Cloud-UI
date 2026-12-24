@@ -1,0 +1,945 @@
+#include "panel.h"
+#include "draw2d.h"
+#include "widgets.h"
+#include "icons.h"
+#include "sections.h"
+
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+
+namespace panel {
+
+namespace {
+
+using namespace panel::d2d;
+
+struct RailMetrics
+{
+    float thickness, button, gap, endPadding, groupGap, panelGap;
+
+    float Length() const
+    {
+        return 2 * endPadding + kRailButtonCount * button + (kRailButtonCount - 1) * gap + groupGap;
+    }
+};
+constexpr RailMetrics kVerticalRail{40, 30, 4, 7, 8, 18};
+constexpr RailMetrics kHorizontalRail{34, 26, 3, 7, 8, 10};
+
+RoundedBounds PixelBounds(ImVec2 mn, ImVec2 mx, float radius)
+{
+    return { (int)lroundf(mn.x), (int)lroundf(mn.y), (int)lroundf(mx.x),
+             (int)lroundf(mx.y), (int)lroundf(radius * 2.0f) };
+}
+
+struct UI
+{
+    FrameCtx*    c  = nullptr;
+    ImDrawList*  dl = nullptr;
+    const Theme* th = nullptr;
+    const Fonts* fn = nullptr;
+    UiState*     st = nullptr;
+
+    float  s  = 1.0f;    // 设计像素到客户区像素的比例，含界面缩放
+    float  ga = 1.0f;    // 全局入场透明度
+    ImVec2 scr;
+
+    ImVec2 pMin, pMax;   // 面板
+    ImVec2 rMin, rMax;   // 图标栏
+    float  radius   = 22.0f;
+    float  padX     = 30.0f;
+    float  headH    = 0.0f;
+    float  footH    = 0.0f;
+    float  bodyTop  = 0.0f;
+    float  bodyBot  = 0.0f;
+    float  bodyH    = 0.0f;
+    float  rowH     = 48.0f;
+    bool   railHoriz = false;
+    RailEdge dock = RailEdge::Left;
+
+    ImVec2 railBtnMin[kRailButtonCount];
+    ImVec2 railBtnMax[kRailButtonCount];
+    int    hoverRail    = -1;
+
+    bool requestQuit = false;
+
+    ImU32 A(ImU32 col, float k = 1.0f) const { return Fade(col, ga * k); }
+
+    void Run();
+    void Layout();
+    void UpdateTilt();
+    void UpdateHoverLight();
+    void PaintHoverLight(ImVec2 mn, ImVec2 mx, float rounding, float reach, float opacity);
+    void DrawGlass(ImVec2 mn, ImVec2 mx, float rounding);
+    void DrawPanel();
+    void DrawRail();
+    void DrawHead();
+    void DrawBody();
+    void DrawFoot();
+    void DrawRipples();
+    void DrawTooltip();
+    void HandleKeys();
+    void SelectSection(int idx);
+    void Row(int si, int ri, float top);
+};
+
+// ------------------------------------------------------------------ 布局
+void UI::Layout()
+{
+    scr = c->screen;
+    railHoriz = st->rows[S_LAYOUT][2].b;
+    dock = railHoriz ? st->horizontalEdge : st->verticalEdge;
+    if (dock != st->previousEdge)
+    {
+        for (auto& hint : st->railHints) hint = {};
+        for (float& hover : st->railHover) hover = 0;
+        for (auto& ripple : st->ripples) ripple.used = false;
+        st->hintCandidate = -1;
+        st->previousEdge = dock;
+        c->railMoved = true;
+    }
+    const float fit = fminf(scr.x / kDesignWidth, scr.y / kDesignHeight);
+    const bool animate = st->rows[S_MOTION][0].b && !st->reduceMotion;
+    st->displayedScale = animate ? Approach(st->displayedScale, st->uiScale, 34.0f, c->dt)
+                                 : st->uiScale;
+    if (fabsf(st->displayedScale - st->uiScale) < 0.01f) st->displayedScale = st->uiScale;
+    const float zoom = st->displayedScale / 100.0f;
+    s = fit * zoom;
+
+    const float margin = 18.0f * fit;
+    const RailMetrics& metrics = railHoriz ? kHorizontalRail : kVerticalRail;
+    const float rail = metrics.thickness * s;
+    const float gap = metrics.panelGap * s;
+    const float length = metrics.Length() * s;
+    const float panelW = (scr.x - (kDesignWidth - 830.0f) * fit) * zoom;
+    const float panelH = (scr.y - (kDesignHeight - 560.0f) * fit) * zoom;
+    const float centerY = (scr.y + (dock == RailEdge::Top ? rail + gap :
+                                   dock == RailEdge::Bottom ? -rail - gap : 0)) * 0.5f;
+    // 四条边分别到达固定边界后停住，继续放大不会反向挤小面板。
+    const float railLane = margin + rail + gap;
+    pMin = ImVec2(fmaxf((scr.x - panelW) * 0.5f, dock == RailEdge::Left ? railLane : margin),
+                  fmaxf(centerY - panelH * 0.5f, dock == RailEdge::Top ? railLane : margin));
+    pMax = ImVec2(fminf((scr.x + panelW) * 0.5f, scr.x - (dock == RailEdge::Right ? railLane : margin)),
+                  fminf(centerY + panelH * 0.5f, scr.y - (dock == RailEdge::Bottom ? railLane : margin)));
+
+    if (!railHoriz)
+    {
+        const float left = dock == RailEdge::Left ? pMin.x - gap - rail : pMax.x + gap;
+        const float top = (pMin.y + pMax.y - length) * 0.5f;
+        rMin = ImVec2(left, top);
+        rMax = ImVec2(left + rail, top + length);
+    }
+    else
+    {
+        const float top = dock == RailEdge::Top ? pMin.y - gap - rail : pMax.y + gap;
+        const float left = (pMin.x + pMax.x - length) * 0.5f;
+        rMin = ImVec2(left, top);
+        rMax = ImVec2(left + length, top + rail);
+    }
+
+    radius = st->radius * s;
+    padX   = st->rowPad * s;
+
+    float eS   = 10.0f * s;
+    float tS   = 24.0f * s;
+    float subS = 12.0f * s;
+    headH = 24.0f * s + eS * 1.34f + 7.0f * s + tS * 1.34f + 5.0f * s + subS * 1.34f + 18.0f * s;
+
+    float fS = st->rows[S_DATA][5].f * s;
+    footH = 12.0f * s + fS * 1.34f + 12.0f * s + 1.0f;
+
+    bodyTop = pMin.y + headH;
+    bodyBot = pMax.y - footH;
+    bodyH   = bodyBot - bodyTop;
+
+    // 入场：整体上浮 18px + 淡入
+    float rise = 1.0f;
+    if (animate)
+    {
+        float t = (float)(c->now - st->appStart) / 0.8f;
+        rise = EaseRise(t);
+    }
+    ga = rise;
+
+    float dy = (1.0f - rise) * 18.0f * s;
+    if (dy > 0.01f)
+    {
+        pMin.y += dy; pMax.y += dy;
+        rMin.y += dy; rMax.y += dy;
+        bodyTop += dy; bodyBot += dy;
+    }
+}
+
+void UI::UpdateTilt()
+{
+    auto& shape = c->shape;
+    shape.panel = PixelBounds(pMin, pMax, radius);
+    const float halfW = (shape.panel.right - shape.panel.left) * 0.5f;
+    const float halfH = (shape.panel.bottom - shape.panel.top) * 0.5f;
+    const bool enabled = c->canTilt && !st->reduceMotion && st->rows[S_GENERAL][G_TILT].b;
+    const float strength = st->rows[S_GENERAL][G_TILT_STRENGTH].f * 0.01f;
+    if (!enabled || strength <= 0 || halfW < 1 || halfH < 1)
+    {
+        st->tilt = {};
+        return;
+    }
+    // Sense the stationary footprint so moving the visible border cannot retrigger the tilt.
+    ImVec2 target{};
+    const ImVec2 mouse = c->proximityCursor, center = shape.Center();
+    if (ImGui::IsMousePosValid(&mouse))
+    {
+        const float dx = mouse.x - center.x, dy = mouse.y - center.y;
+        const float distance = hypotf(dx, dy);
+        if (distance > 0)
+        {
+            // Measure direction in screen pixels. The aspect ratio affects reach only.
+            const float radial = Saturate(fmaxf(fabsf(dx)/halfW, fabsf(dy)/halfH));
+            const float outside = hypotf(fmaxf(0, fabsf(dx)-halfW), fmaxf(0, fabsf(dy)-halfH));
+            const float proximity = Saturate(1 - outside / fmaxf(1, 20*s));
+            constexpr float maxAngle = 15.0f * 3.14159265f / 180.0f;
+            const float angle = maxAngle * strength * proximity * radial*radial * (3 - 2*radial);
+            target = {angle * dx/distance, angle * dy/distance};
+        }
+    }
+    // Hold the plane while the captured outgoing theme is on screen.
+    if (c->themeSwitchSeconds <= 0)
+    {
+        auto follow = [&](float value, float dest) {
+            const float next = Approach(value, dest, 13.0f, c->dt);
+            return fabsf(next - dest) < 0.00008f ? dest : next;
+        };
+        st->tilt.x = follow(st->tilt.x, target.x);
+        st->tilt.y = follow(st->tilt.y, target.y);
+    }
+    const float angle = hypotf(st->tilt.x, st->tilt.y);
+    if (angle <= 0) return;
+    const float ux = st->tilt.x / angle, uy = st->tilt.y / angle;
+    const float shorten = cosf(angle) - 1;
+    const float depth = sinf(angle) / (3.0f * fmaxf(halfW, halfH));
+    auto& plane = shape.projection;
+    plane = {1 + shorten*ux*ux, shorten*ux*uy, 1 + shorten*uy*uy, depth*ux, depth*uy};
+
+    // Only fit when a projected corner would cross the viewport or navigation rail.
+    const float left = dock == RailEdge::Left ? rMax.x + 2*s : 0;
+    const float right = dock == RailEdge::Right ? rMin.x - 2*s : scr.x;
+    const float top = dock == RailEdge::Top ? rMax.y + 2*s : 0;
+    const float bottom = dock == RailEdge::Bottom ? rMin.y - 2*s : scr.y;
+    float fit = 1;
+    for (float x : {-halfW, halfW})
+        for (float y : {-halfH, halfH})
+        {
+            const ImVec2 p = plane.Forward({x, y});
+            if (p.x < 0) fit = fminf(fit, (left - center.x)/p.x);
+            if (p.x > 0) fit = fminf(fit, (right - center.x)/p.x);
+            if (p.y < 0) fit = fminf(fit, (top - center.y)/p.y);
+            if (p.y > 0) fit = fminf(fit, (bottom - center.y)/p.y);
+        }
+    plane.xx *= fit;
+    plane.xy *= fit;
+    plane.yy *= fit;
+}
+
+void UI::UpdateHoverLight()
+{
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool over = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                      (ImGui::IsMouseHoveringRect(rMin, rMax) || ImGui::IsMouseHoveringRect(pMin, pMax));
+    const bool animate = st->rows[S_MOTION][0].b && !st->reduceMotion;
+    if (over)
+    {
+        if (!animate || st->lightAlpha < 0.01f) st->lightPos = mouse;
+        else
+        {
+            st->lightPos.x = Approach(st->lightPos.x, mouse.x, 48.0f, c->dt);
+            st->lightPos.y = Approach(st->lightPos.y, mouse.y, 48.0f, c->dt);
+        }
+    }
+    const float target = over ? 1.0f : 0.0f;
+    st->lightAlpha = animate ? Approach(st->lightAlpha, target, over ? 30.0f : 18.0f, c->dt) : target;
+}
+
+void UI::PaintHoverLight(ImVec2 mn, ImVec2 mx, float rounding, float reach, float opacity)
+{
+    if (!c->hoverLight || st->lightAlpha < 0.005f) return;
+    const ImVec2 pos = dl == c->dl ? st->lightPos : c->shape.Map(st->lightPos, true);
+    ImVec2 lo(pos.x - reach, pos.y - reach), hi(pos.x + reach, pos.y + reach);
+    if (lo.x >= mx.x || lo.y >= mx.y || hi.x <= mn.x || hi.y <= mn.y) return;
+    const float inv = 0.5f / reach;
+    const ImVec2 uv0((mn.x - lo.x) * inv, (mn.y - lo.y) * inv);
+    const ImVec2 uv1((mx.x - lo.x) * inv, (mx.y - lo.y) * inv);
+    dl->PushClipRect(lo, hi, true);
+    dl->AddImageRounded(c->hoverLight, mn, mx, uv0, uv1,
+                        A(Rgba(240, 247, 255, opacity * st->lightAlpha)), rounding);
+    dl->PopClipRect();
+}
+
+// ------------------------------------------------------------------ 面板
+void UI::DrawGlass(ImVec2 mn, ImVec2 mx, float rounding)
+{
+    const bool textured = st->rows[S_GENERAL][G_BLUR].b && c->blurTex;
+    const float opacity = Saturate(st->glassOpacity * 0.01f) * ga;
+    const float tintAlpha = opacity * (1.0f - (textured ? c->blurMix * (1.0f - AlphaOf(th->glassTop)) : 0.0f));
+    if (textured && opacity > tintAlpha)
+    {
+        // Source-over: tintAlpha + (1 - tintAlpha) * textureAlpha == opacity.
+        const float textureAlpha = (opacity - tintAlpha) / (1.0f - tintAlpha);
+        ImVec2 uv0(mn.x / scr.x, mn.y / scr.y);
+        ImVec2 uv1(mx.x / scr.x, mx.y / scr.y);
+        dl->AddImageRounded(c->blurTex, mn, mx, uv0, uv1,
+                            WithAlpha(IM_COL32_WHITE, textureAlpha), rounding);
+    }
+    FillRoundRectVGradient(dl, mn, mx, rounding,
+                           WithAlpha(th->glassTop, tintAlpha), WithAlpha(th->glassBot, tintAlpha));
+}
+
+void UI::DrawPanel()
+{
+    c->headerBottom = pMin.y + headH;
+    c->panelVisibility = ga;
+    DrawGlass(pMin, pMax, radius);
+
+    // 细颗粒噪点
+    if (st->rows[S_LOOK][3].b && c->noiseTex)
+    {
+        ImU32 col = th->night ? Rgba(255, 255, 255, 0.038f * ga) : Rgba(40, 46, 54, 0.03f * ga);
+        dl->PushClipRect(pMin, pMax, true);
+        dl->AddImageRounded(c->noiseTex, pMin, pMax, ImVec2(0, 0), ImVec2(1, 1), col, radius);
+        dl->PopClipRect();
+    }
+
+    PaintHoverLight(pMin, pMax, radius, 78.0f * s, th->night ? 0.075f : 0.22f);
+    // 描边
+    StrokeRoundRect(dl, pMin, pMax, radius, A(th->glassLine), 1.0f);
+    if (st->rows[S_LOOK][0].b)
+        TopInnerHighlight(dl, pMin, pMax, radius, A(Rgba(255, 255, 255, 0.075f)));
+
+    // 雪花
+    if (st->snowOn && c->snow)
+    {
+        dl->PushClipRect(pMin, pMax, true);
+        c->snow->Draw(dl, pMin, radius, Fade(th->snow, ga));
+        dl->PopClipRect();
+    }
+}
+
+// ------------------------------------------------------------------ 图标栏
+void UI::DrawRail()
+{
+    float k  = s;
+    const RailMetrics& metrics = railHoriz ? kHorizontalRail : kVerticalRail;
+    const float rr = metrics.thickness * 0.5f * k;
+
+    c->shape.rail = PixelBounds(rMin, rMax, rr);
+    DrawGlass(rMin, rMax, rr);
+    PaintHoverLight(rMin, rMax, rr, 44.0f * k, th->night ? 0.18f : 0.24f);
+    StrokeRoundRect(dl, rMin, rMax, rr, A(th->railLine), 1.0f);
+
+    const float btnS = metrics.button * k;
+    auto onRail = [&](float along, float across) {
+        return railHoriz ? ImVec2(rMin.x + along, (rMin.y+rMax.y)*0.5f + across)
+                         : ImVec2((rMin.x+rMax.x)*0.5f + across, rMin.y + along);
+    };
+    const float separator = (metrics.endPadding + static_cast<float>(kSectionCount)*(metrics.button + metrics.gap)
+                             + (metrics.groupGap - metrics.gap)*0.5f) * k;
+    dl->AddLine(onRail(separator, -7*k), onRail(separator, 7*k), A(th->hair), k);
+
+    ImGuiIO& io = ImGui::GetIO();
+    float dt = io.DeltaTime;
+    const bool animateHover = st->rows[S_MOTION][0].b && !st->reduceMotion;
+    const ImVec2 cursor = c->proximityCursor;
+    const bool trackProximity = !railHoriz && ImGui::IsMousePosValid(&cursor);
+
+    for (int i = 0; i < kRailButtonCount; ++i)
+    {
+        const bool isTheme = i == kThemeButton;
+        const bool isSide = i == kRailSideButton;
+        const bool active = i == st->section;
+        const float along = metrics.endPadding + metrics.button*0.5f + i*(metrics.button+metrics.gap)
+                            + (i >= kSectionCount ? metrics.groupGap : 0);
+        const ImVec2 c0 = onRail(along*k, 0);
+        const ImVec2 mn(c0.x-btnS*0.5f, c0.y-btnS*0.5f);
+        const ImVec2 mx(c0.x+btnS*0.5f, c0.y+btnS*0.5f);
+        railBtnMin[i] = mn;
+        railBtnMax[i] = mx;
+
+        char id[24];
+        snprintf(id, sizeof(id), "##rail%d", i);
+        ImGui::SetCursorScreenPos(mn);
+        ImGui::InvisibleButton(id, ImVec2(btnS, btnS));
+        bool hovered = ImGui::IsItemHovered();
+        bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+        float& hv = st->railHover[i];
+        if (isTheme) c->themeOrigin = clicked ? io.MousePos : c0;
+        float light = railHoriz && hovered && !active ? 1.0f : 0.0f;
+        if (trackProximity)
+        {
+            const float dx = cursor.x - c0.x, dy = cursor.y - c0.y;
+            const float t = Saturate(1.0f - sqrtf(dx * dx + dy * dy) / (56.0f * k));
+            light = t * t * (3.0f - 2.0f * t);
+        }
+        hv = animateHover ? Approach(hv, light, railHoriz ? 14.0f : (light > hv ? 11.0f : 9.0f), dt) : light;
+
+        if (hovered)
+        {
+            hoverRail = i;
+            if (!isTheme || c->themeSwitchSeconds <= 0.0f)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+
+        // activePop 动画
+        float scale = 1.0f;
+        if (i < kSectionCount && st->railPop[i] > 0.0f)
+        {
+            float p = 1.0f - st->railPop[i];
+            if (p < 0.6f) scale = 0.86f + 0.20f * EaseSpring(p / 0.6f);
+            else          scale = 1.06f - 0.06f * ((p - 0.6f) / 0.4f);
+            st->railPop[i] -= dt / 0.45f;
+            if (st->railPop[i] < 0.0f) st->railPop[i] = 0.0f;
+        }
+
+        float bw = btnS * scale;
+        float bh = btnS * scale;
+        ImVec2 bmn(c0.x - bw * 0.5f, c0.y - bh * 0.5f);
+        ImVec2 bmx(c0.x + bw * 0.5f, c0.y + bh * 0.5f);
+
+        if (active)
+        {
+            FillRoundRect(dl, bmn, bmx, 10.0f * k, A(th->railActive));
+        }
+        if (hv > 0.01f && (!active || !railHoriz))
+        {
+            FillRoundRect(dl, bmn, bmx, 10.0f * k, A(th->railHover, hv * (active ? 0.55f : 1.0f)));
+        }
+
+        // 左侧指示条
+        if (active && !railHoriz)
+        {
+            const float bx = dock == RailEdge::Right ? rMax.x - 5.0f*k : rMin.x + 2.0f*k;
+            ImVec2 b0(bx, c0.y - 8.0f * k);
+            ImVec2 b1(bx + 3.0f * k, c0.y + 8.0f * k);
+            SoftBlob(dl, c0, 14.0f * k, A(Rgba(190, 205, 225, 0.30f)), 8);
+            FillRoundRectVGradient(dl, b0, b1, 2.0f * k, A(th->accentA), A(th->accentB));
+        }
+        else if (active && railHoriz)
+        {
+            const float y = dock == RailEdge::Bottom ? bmn.y + k : bmx.y - 3*k;
+            FillRoundRect(dl, ImVec2(c0.x - 5*k, y), ImVec2(c0.x + 5*k, y + 2*k), k, A(th->accentA));
+        }
+
+        const IconId themeIcon = th->night ? IconId::Sun : IconId::Moon;
+        const IconId sideIcon = railHoriz ? IconId::ArrowsVertical : IconId::ArrowsHorizontal;
+        const IconId icon = isTheme ? themeIcon : (isSide ? sideIcon : kSections[i].icon);
+        ImU32 iconCol = active ? A(th->ink) : A(LerpColor(th->railIcon, th->ink, hv));
+        DrawIcon(dl, icon, c0, 17.0f * k * scale, iconCol);
+
+        if (clicked && isSide)
+        {
+            if (railHoriz)
+                st->horizontalEdge = dock == RailEdge::Top ? RailEdge::Bottom : RailEdge::Top;
+            else
+                st->verticalEdge = dock == RailEdge::Left ? RailEdge::Right : RailEdge::Left;
+        }
+        else if (clicked && (!isTheme || c->RequestThemeSwitch()))
+        {
+            st->SpawnRipple(io.MousePos, mn, mx);
+            if (!isTheme) SelectSection(i);
+        }
+    }
+}
+
+void UI::SelectSection(int idx)
+{
+    if (idx < 0 || idx >= kSectionCount) return;
+    st->section  = idx;
+    st->sectionT = c->now;
+    st->railPop[idx] = 1.0f;
+}
+
+// ------------------------------------------------------------------ 头部
+void UI::DrawHead()
+{
+    const SectionDef& sec = kSections[st->section];
+    float left = pMin.x + padX;
+    float y = pMin.y + 24.0f * s;
+
+    // 小标题
+    float eS = 10.0f * s;
+    bool upper = st->rows[S_TYPE][1].b;
+    const char* eyebrow = upper ? "PANEL" : "Panel";
+    TextSpaced(dl, fn->ui, eS, ImVec2(left, y), A(th->ink3), eyebrow, 0.34f * eS);
+    y += eS * 1.34f + 7.0f * s;
+
+    // 标题
+    float tS = 24.0f * s;
+    float spacing = st->rows[S_TYPE][2].b ? 0.05f * tS : 0.0f;
+    if (spacing > 0.0f)
+        TextSpaced(dl, fn->uiBold, tS, ImVec2(left, y), A(th->ink), sec.title, spacing);
+    else
+        Text(dl, fn->uiBold, tS, ImVec2(left, y), A(th->ink), sec.title);
+    y += tS * 1.34f + 5.0f * s;
+
+    // 副标题
+    Text(dl, fn->ui, 12.0f * s, ImVec2(left, y), A(th->ink2), sec.sub);
+
+    // ---- 右上角（从右往左排：指示灯 / 序号 / 时钟 / 版本）----
+    float right  = pMax.x - padX;
+    float metaCy = pMin.y + 24.0f * s + 4.0f * s + 12.0f * s;
+
+    // 呼吸指示灯（最右）
+    if (st->rows[S_DATA][1].b)
+    {
+        float period = st->rows[S_DATA][4].f;
+        if (period < 0.5f) period = 0.5f;
+        float ph = (float)fmod((double)c->now, (double)period) / period;
+        float pulse = 0.5f - 0.5f * cosf(ph * 6.2831853f);
+
+        ImVec2 dc(right - 3.5f * s, metaCy);
+        SoftBlob(dl, dc, (7.0f + 5.0f * pulse) * s, A(Rgba(150, 165, 185, 0.45f)), 10);
+        dl->AddCircleFilled(dc, 3.5f * s, A(th->accentB), 24);
+        right -= 7.0f * s + 9.0f * s;
+    }
+
+    // 分组序号
+    if (st->rows[S_DATA][3].b)
+    {
+        char idx[16];
+        snprintf(idx, sizeof(idx), "%02d / %02d", st->section + 1, kSectionCount);
+        float fs = 11.0f * s;
+        ImVec2 ts = Measure(fn->mono, fs, idx);
+        float w = ts.x + 18.0f * s;
+        float h = fs * 1.34f + 8.0f * s;
+        ImVec2 mn(right - w, metaCy - h * 0.5f), mx(right, metaCy + h * 0.5f);
+        FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
+        StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
+        TextCentered(dl, fn->mono, fs, mn, mx, A(th->ink2), idx);
+        right -= w + 9.0f * s;
+    }
+
+    // 时钟
+    {
+        char clock[16];
+        time_t tt = time(nullptr);
+        struct tm lt;
+        localtime_s(&lt, &tt);
+        snprintf(clock, sizeof(clock), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+
+        float fs = 12.0f * s;
+        ImFont* f = st->rows[S_TYPE][0].b ? fn->mono : fn->ui;
+        ImVec2 ts = Measure(f, fs, clock);
+        float w = ts.x + 20.0f * s;
+        float h = fs * 1.34f + 8.0f * s;
+        ImVec2 mn(right - w, metaCy - h * 0.5f), mx(right, metaCy + h * 0.5f);
+        FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
+        StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
+        TextCentered(dl, f, fs, mn, mx, A(th->ink), clock);
+        right -= w + 9.0f * s;
+    }
+
+    // 版本号（最左）
+    if (st->rows[S_DATA][0].b)
+    {
+        float fs = 11.0f * s;
+        ImVec2 ts = Measure(fn->mono, fs, "v0.3");
+        float w = ts.x + 18.0f * s;
+        float h = fs * 1.34f + 8.0f * s;
+        ImVec2 mn(right - w, metaCy - h * 0.5f), mx(right, metaCy + h * 0.5f);
+        FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
+        StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
+        TextCentered(dl, fn->mono, fs, mn, mx, A(th->ink2), "v0.3");
+        right -= w + 9.0f * s;
+    }
+
+    // 分隔线
+    dl->AddLine(ImVec2(pMin.x, pMin.y + headH), ImVec2(pMax.x, pMin.y + headH),
+                A(th->hair), 1.0f);
+}
+
+// ------------------------------------------------------------------ 行
+void UI::Row(int si, int ri, float top)
+{
+    const RowDef& def = kSections[si].rows[ri];
+    RowRuntime&   rt  = st->rows[si][ri];
+
+    bool trans = st->rows[S_MOTION][0].b && !st->reduceMotion;
+    float ra = 1.0f;
+    if (trans)
+    {
+        float t = (float)((c->now - st->sectionT) - (0.02 + 0.04 * ri)) / 0.5f;
+        ra = EaseRise(t);
+    }
+    float dy = (1.0f - ra) * 8.0f * s;
+
+    ImVec2 mn(pMin.x, top + dy);
+    ImVec2 mx(pMax.x, top + rowH + dy);
+    float cy = (mn.y + mx.y) * 0.5f;
+
+    // 悬停底色
+    bool hovered = ImGui::IsMouseHoveringRect(mn, mx);
+    rt.hover = Approach(rt.hover, hovered ? 1.0f : 0.0f, 14.0f, c->dt);
+    if (rt.hover > 0.01f)
+    {
+        float k = st->rows[S_MOTION][5].f / 45.0f;
+        float a = AlphaOf(th->rowHover) * rt.hover * k;
+        FillRoundRect(dl, mn, mx, 0.0f, A(WithAlpha(th->rowHover, a)));
+    }
+
+    // 分隔线
+    if (ri > 0 && st->rows[S_LAYOUT][1].b)
+        dl->AddLine(ImVec2(pMin.x + padX, top), ImVec2(pMax.x - padX, top), A(th->hair), 1.0f);
+
+    // 文字
+    float nameS = st->nameSize * s;
+    float descS = 12.0f * s;
+    float gap   = st->lineGap * s;
+    ImFont* nf  = (st->nameWeight >= 600.0f) ? fn->uiBold : fn->ui;
+    float nameH = nameS * 1.34f;
+    float descH = descS * 1.34f;
+    float blockH = def.desc[0] ? nameH + gap + descH : nameH;
+    float ty = cy - blockH * 0.5f;
+
+    ImVec2 namePos(pMin.x + padX, ty);
+    Text(dl, nf, nameS, namePos, A(th->ink, ra), def.name);
+    if (st->nameWeight >= 700.0f)
+        Text(dl, nf, nameS, ImVec2(namePos.x + 0.55f, namePos.y), A(th->ink, ra), def.name);
+
+    Text(dl, fn->ui, descS, ImVec2(pMin.x + padX, ty + nameH + gap), A(th->ink3, ra), def.desc);
+
+    // ---- 控件 ----
+    float ctrlRight = pMax.x - padX;
+
+    if (def.kind == RowKind::Toggle)
+    {
+        float sw = 54.0f * s, sh = 30.0f * s;
+        ImVec2 a(ctrlRight - sw, cy - sh * 0.5f);
+        ImVec2 b(ctrlRight, cy + sh * 0.5f);
+
+        bool on = (def.ref != Ref::None) ? st->RefBool(def.ref, si, ri) : rt.b;
+        char id[32];
+        snprintf(id, sizeof(id), "##sw%d_%d", si, ri);
+
+        bool hv = false, held = false;
+        bool clicked = wg::SwitchInput(id, a, b, hv, held);
+        if (clicked)
+        {
+            on = !on;
+            if (def.ref != Ref::None) st->SetRefBool(def.ref, on);
+            else                      rt.b = on;
+            const ImVec2 mouse = ImGui::GetIO().MousePos;
+            rt.rippleOffset = ImVec2((mouse.x - a.x) / sw, (mouse.y - a.y) / sh);
+            rt.rippleTime = c->now;
+        }
+        rt.press = Approach(rt.press, held ? 1.0f : 0.0f, 26.0f, c->dt);
+        wg::SwitchDraw(dl, a, b, s, on, rt.knob, rt.knobVel, rt.press, *th, hv,
+                       st->rows[S_MOTION][1].b);
+        const float phase = float((c->now - rt.rippleTime) / 0.62);
+        if (phase >= 0 && phase < 1)
+        {
+            dl->PushClipRect(a, b, true);
+            wg::Ripple(dl, ImVec2(a.x + rt.rippleOffset.x * sw, a.y + rt.rippleOffset.y * sh),
+                       a, b, phase, *th);
+            dl->PopClipRect();
+        }
+    }
+    else if (def.kind == RowKind::Slider)
+    {
+        float ctrlW = 330.0f * s;
+        float maxW  = (pMax.x - padX) - (pMin.x + padX) - 180.0f * s;
+        if (ctrlW > maxW) ctrlW = maxW;
+        if (ctrlW < 160.0f * s) ctrlW = 160.0f * s;
+
+        ImVec2 a(ctrlRight - ctrlW, cy - 13.0f * s);
+        ImVec2 b(ctrlRight, cy + 13.0f * s);
+
+        float v = st->RefFloat(def.ref, si, ri);
+        char id[32];
+        snprintf(id, sizeof(id), "##sl%d_%d", si, ri);
+
+        bool hv = false, act = false;
+        const bool changed = wg::SliderInput(id, a, b, s, def.min, def.max, def.step,
+                                             &v, rt.pop, hv, act);
+        if (changed && def.ref != Ref::None)
+            st->SetRefFloat(def.ref, v);
+        rt.f = v;
+
+        char label[32];
+        FormatValue(def, v, label, sizeof(label));
+        const float shown = rt.slider.Sample(v, c->now, trans);
+        wg::SliderDraw(dl, a, b, s, *th, fn->mono, def.min, def.max, shown, label, rt.pop, hv, act);
+    }
+    else if (def.kind == RowKind::Key)
+    {
+        float x = ctrlRight;
+        for (int i = def.keyCount - 1; i >= 0; --i)
+        {
+            ImVec2 sz = wg::KbdSize(s, fn->mono, def.keys[i]);
+            ImVec2 a(x - sz.x, cy - sz.y * 0.5f);
+            ImVec2 b(x, cy + sz.y * 0.5f);
+            wg::Kbd(dl, a, b, s, *th, fn->mono, def.keys[i]);
+            x -= sz.x + 5.0f * s;
+        }
+    }
+    else if (def.kind == RowKind::Meta)
+    {
+        float fs = 12.5f * s;
+        ImFont* font = def.metaBold ? fn->uiBold : fn->ui;
+        ImVec2 ts = Measure(font, fs, def.meta);
+        Text(dl, font, fs, ImVec2(ctrlRight - ts.x, cy - ts.y * 0.5f), A(th->ink2, ra),
+             def.meta);
+    }
+}
+
+void UI::DrawBody()
+{
+    if (s <= 0 || bodyH <= 0) return;
+    const int rowCount = kSections[st->section].RowCount();
+    const int slots = st->section == S_GENERAL ? 7 : rowCount;
+    const float density = (st->rows[S_LAYOUT][0].b ? 0.80f : 1.0f) * st->rows[S_LAYOUT][3].f / 44;
+    const float textHeight = (st->nameSize + 12) * 1.34f + st->lineGap + 5;
+    rowH = fmaxf(textHeight * s, fmaxf(56 * s, (bodyH - 12 * s) / slots) * density);
+    const float content = rowH * rowCount + 12 * s;
+    const float limit = fmaxf(0, (content - bodyH) / s);
+    const ImVec2 lo(pMin.x, bodyTop), hi(pMax.x, bodyBot);
+    ImGui::PushClipRect(lo, hi, true);
+    dl->PushClipRect(lo, hi, true);
+    float& offset = st->scroll[st->section];
+    float& target = st->scrollTarget[st->section];
+    const auto& io = ImGui::GetIO();
+    if (ImGui::IsMouseHoveringRect(lo, hi) && !io.MouseDown[0])
+        target -= io.MouseWheel * (rowH / s) * 1.25f;
+    target = fmaxf(0, fminf(target, limit));
+    offset = fmaxf(0, fminf(offset, limit));
+    offset = st->reduceMotion ? target : Approach(offset, target, 22, c->dt);
+    if (fabsf(offset - target) < 0.05f) offset = target;
+    if (limit > 0 && bodyH > 24 * s)
+    {
+        const float trackTop = bodyTop + 5 * s, trackH = bodyH - 10 * s;
+        const float thumbH = fminf(trackH, fmaxf(20 * s, trackH * bodyH / content));
+        const float travel = trackH - thumbH, x = pMax.x - 8 * s;
+        float y = trackTop + travel * offset / limit;
+        ImGui::SetCursorScreenPos(ImVec2(x - 5 * s, trackTop));
+        ImGui::InvisibleButton("##settings-scroll", ImVec2(10 * s, trackH));
+        if (ImGui::IsItemActivated())
+            st->scrollGrab = io.MousePos.y >= y && io.MousePos.y < y + thumbH ? io.MousePos.y - y : thumbH * 0.5f;
+        if (ImGui::IsItemActive() && travel > 0)
+        {
+            offset = target = limit * Saturate((io.MousePos.y - trackTop - st->scrollGrab) / travel);
+            y = trackTop + travel * offset / limit;
+        }
+        FillRoundRect(dl, ImVec2(x - 1.5f * s, y), ImVec2(x + 1.5f * s, y + thumbH),
+                      1.5f * s, A(th->ink3, ImGui::IsItemHovered() || ImGui::IsItemActive() ? 0.85f : 0.46f));
+    }
+    const float rowsTop = bodyTop + 6 * s + fmaxf(0, bodyH - content) * 0.5f - offset * s;
+    for (int ri = 0; ri < rowCount; ++ri)
+        Row(st->section, ri, rowsTop + rowH * ri);
+    dl->PopClipRect();
+    ImGui::PopClipRect();
+}
+
+// ------------------------------------------------------------------ 页脚
+void UI::DrawFoot()
+{
+    float top = pMax.y - footH;
+    dl->AddRectFilled(ImVec2(pMin.x, top), pMax, A(th->footBg), radius,
+                      ImDrawFlags_RoundCornersBottom);
+    dl->AddLine(ImVec2(pMin.x, top), ImVec2(pMax.x, top), A(th->hair), 1.0f);
+
+    if (!st->rows[S_DATA][2].b) return;
+    constexpr char prefix[] = "个人主页：LNate.cn，UI原作者：";
+    const float size = st->rows[S_DATA][5].f * s;
+    const ImVec2 extent = Measure(fn->ui, size, prefix);
+    const ImVec2 pos(pMin.x + padX, top + (footH - extent.y) * 0.5f);
+    Text(dl, fn->ui, size, pos, A(th->ink2), prefix);
+    Text(dl, fn->uiBold, size, ImVec2(pos.x + extent.x, pos.y), A(th->ink2), "万宸舟");
+}
+
+// ------------------------------------------------------------------ 波纹
+void UI::DrawRipples()
+{
+    for (int i = 0; i < 8; ++i)
+    {
+        Ripple& rp = st->ripples[i];
+        if (!rp.used) continue;
+        float t = ((float)c->now - rp.start) / 0.62f;
+        if (t < 0.0f || t > 1.0f) { rp.used = false; continue; }
+        dl->PushClipRect(rp.mn, rp.mx, true);
+        wg::Ripple(dl, rp.pos, rp.mn, rp.mx, t, *th);
+        dl->PopClipRect();
+    }
+}
+
+// ------------------------------------------------------------------ 提示
+void UI::DrawTooltip()
+{
+    if (hoverRail != st->hintCandidate)
+    {
+        st->hintCandidate = hoverRail;
+        st->hintSince = c->now;
+    }
+    const bool animate = st->rows[S_MOTION][0].b && !st->reduceMotion;
+    for (int i = 0; i < kRailButtonCount; ++i)
+    {
+        auto& hint = st->railHints[i];
+        const bool over = i == hoverRail;
+        if (over) hint.lastHover = c->now;
+        if (!animate) hint.progress = over ? 1.0f : 0.0f;
+        else if (over && (hint.progress > 0.0f || c->now - st->hintSince >= 0.055))
+            hint.progress = Saturate(hint.progress + c->dt / 0.14f);
+        else if (!over && c->now - hint.lastHover >= 0.065)
+            hint.progress = Saturate(hint.progress - c->dt / 0.18f);
+    }
+
+    auto drawHint = [&](int button)
+    {
+        const float t = st->railHints[button].progress;
+        if (t <= 0.0f) return;
+        const float a = t * t * (3.0f - 2.0f * t);
+        const ImVec2 b0 = railBtnMin[button], b1 = railBtnMax[button];
+        const char* themeLabel = th->night ? "切换到浅色主题" : "切换到深色主题";
+        if (c->themeSwitchSeconds > 0.0f) themeLabel = "主题切换中";
+        const char* moveLabel = railHoriz ? (dock == RailEdge::Top ? "移到底部" : "移到顶部")
+                                          : (dock == RailEdge::Left ? "移到右侧" : "移到左侧");
+        const char* label = button == kThemeButton ? themeLabel :
+                            button == kRailSideButton ? moveLabel : kSections[button].label;
+        const float fs = 12.0f * s;
+        const float w = Measure(fn->ui, fs, label).x + 20.0f * s;
+        const float h = 30.0f * s;
+        const float gap = (6.0f + 3.0f * a) * s;
+        float x = (b0.x + b1.x - w) * 0.5f, y = (b0.y + b1.y - h) * 0.5f;
+        switch (dock)
+        {
+        case RailEdge::Left:   x = rMax.x + gap; break;
+        case RailEdge::Right:  x = rMin.x - gap - w; break;
+        case RailEdge::Top:    y = rMax.y + gap; break;
+        case RailEdge::Bottom: y = rMin.y - gap - h; break;
+        }
+        const float edge = 3.0f * s;
+        x = fmaxf(edge, fminf(x, scr.x - w - edge));
+        y = fmaxf(edge, fminf(y, scr.y - h - edge));
+        const ImVec2 mn(x, y), mx(x + w, y + h);
+        const float r = 8.0f * s;
+        const ImU32 bg = th->night ? Rgba(40, 43, 49, 0.98f) : Rgba(252, 253, 254, 0.98f);
+        c->shape.hints[button] = PixelBounds(mn, mx, r);
+        FillRoundRect(dl, mn, mx, r, A(bg, a));
+        StrokeRoundRect(dl, mn, mx, r, A(th->railLine, a), 1.0f);
+        TextCentered(dl, fn->ui, fs, mn, mx, A(th->ink, a), label);
+    };
+    // 离开的提示留在各自图标旁淡出；当前提示最后绘制。
+    for (int i = 0; i < kRailButtonCount; ++i)
+        if (i != hoverRail) drawHint(i);
+    if (hoverRail >= 0) drawHint(hoverRail);
+}
+
+// ------------------------------------------------------------------ 快捷键
+void UI::HandleKeys()
+{
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (io.KeyCtrl && io.KeyShift)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_T, false))
+        {
+            c->RequestThemeSwitch();
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false))
+        {
+            st->snowOn = !st->snowOn;
+            st->rows[S_LOOK][2].b = st->snowOn;
+            st->rows[S_LOOK][2].knob = st->snowOn ? 1.0f : 0.0f;
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+        {
+            st->glassOpacity = 58.0f;
+            st->blurRadius   = kDefaultBlurRadius;
+            st->rowPad       = 30.0f;
+            st->radius       = 22.0f;
+            st->nameSize     = 15.0f;
+            st->nameWeight   = 400.0f;
+            st->lineGap      = 3.0f;
+            st->uiScale      = 100.0f;
+            st->verticalEdge = RailEdge::Left;
+            st->horizontalEdge = RailEdge::Top;
+            st->snowDensity  = 45.0f;
+            st->snowSpeed    = 18.0f;
+            for (int si = 0; si < kSectionCount; ++si)
+            {
+                st->scroll[si] = st->scrollTarget[si] = 0;
+                for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
+                {
+                    const RowDef& df = kSections[si].rows[ri];
+                    st->rows[si][ri].f = df.f;
+                    st->rows[si][ri].slider = {df.f, df.f};
+                    st->rows[si][ri].b = df.b;
+                    st->rows[si][ri].knob = df.b ? 1.0f : 0.0f;
+                }
+            }
+            return;
+        }
+    }
+
+    if (!st->rows[S_KEYS][0].b) return;
+
+    if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) ||
+        ImGui::IsKeyPressed(ImGuiKey_Tab, false))
+    {
+        SelectSection((st->section + 1) % kSectionCount);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))
+    {
+        SelectSection((st->section + kSectionCount - 1) % kSectionCount);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        requestQuit = true;
+    }
+}
+
+// ------------------------------------------------------------------ 主流程
+void UI::Run()
+{
+    dl = c->dl;
+    th = &c->theme;
+    fn = &c->fonts;
+    st = c->st;
+
+    HandleKeys();
+    Layout();
+    UpdateTilt();
+    UpdateHoverLight();
+
+    // 雪花：尺寸 / 密度变化时重建，每帧推进
+    if (c->snow)
+    {
+        c->snow->Resize(pMax.x - pMin.x, pMax.y - pMin.y);
+        c->snow->SetDensity(st->snowDensity);
+        c->snow->Update(c->dt, st->snowSpeed, st->reduceMotion || !st->snowOn);
+    }
+
+    DrawRail();
+    dl = ImGui::GetBackgroundDrawList();
+    DrawPanel();
+    DrawHead();
+    auto& io = ImGui::GetIO();
+    const ImVec2 screenMouse = io.MousePos;
+    if (ImGui::IsMousePosValid(&screenMouse)) io.MousePos = c->shape.Map(screenMouse, true);
+    DrawBody();
+    io.MousePos = screenMouse;
+    DrawFoot();
+    dl = c->dl;
+    DrawRipples();
+    DrawTooltip();
+}
+
+} // namespace
+
+bool DrawFrame(FrameCtx& ctx)
+{
+    UI ui;
+    ui.c = &ctx;
+    ui.Run();
+    return ui.requestQuit;
+}
+
+} // namespace panel
