@@ -1061,8 +1061,8 @@ class MainWindow(QMainWindow):
             return
         running = getattr(self, "_bridge_running", False)
         values = {
-            "e2e": "发送中·已确认接收" if running else "未启动",
-            "rtt": (f"{self._bridge_rtt:.0f} ms" if getattr(self,"_bridge_rtt",None) else "—"),
+            "e2e": ("发送中·已确认接收" if getattr(self,"_bridge_ack",False) else "发送中·未确认接收") if running else "未启动",
+            "rtt": (f"{self._bridge_rtt:.0f} ms" if getattr(self,"_bridge_ack",False) and getattr(self,"_bridge_rtt",None) is not None else "—"),
             "buffer": "10 ms/包" if running else "—",
             "drops": str(getattr(self, "_bridge_send_errors", 0)),
         }
@@ -1080,7 +1080,7 @@ class MainWindow(QMainWindow):
         self.local_status_label.setText(
             f"桥接发送中 → {self._bridge_ip}:8766 "
             f"(48k PCM，已发 {self._bridge_packets} 包，"
-            "ESP32 已确认接收)")
+            + ("ESP32 已确认接收)" if getattr(self,"_bridge_ack",False) else "未确认接收)"))
         self._refresh_bridge_stats()
 
     def _start_bridge(self):
@@ -1104,6 +1104,8 @@ class MainWindow(QMainWindow):
         self._bridge_running = True
         self._bridge_packets = 0
         self._bridge_send_errors = 0
+        self._bridge_ack = False
+        self._bridge_rtt = None
         self._bridge_ip = ip
         if getattr(self, "_bridge_status_timer", None) is None:
             self._bridge_status_timer = QTimer(self)
@@ -1116,6 +1118,18 @@ class MainWindow(QMainWindow):
             try:
                 import soundcard as sc, numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                def ack_loop():
+                    import time as _t
+                    sock.settimeout(0.5)
+                    while not stop.is_set():
+                        try: d,_=sock.recvfrom(64)
+                        except Exception: continue
+                        if len(d)==4 and int.from_bytes(d,"little")==getattr(self,"_ack_seq",-1):
+                            rtt=(_t.monotonic()-self._ack_t)*1000
+                            prev=getattr(self,"_bridge_rtt",None)
+                            self._bridge_rtt=rtt if prev is None else prev*0.7+rtt*0.3
+                            self._bridge_ack=True
+                threading.Thread(target=ack_loop, daemon=True).start()
                 seq = 0
                 sel = self.bridge_device_combo.currentText()
                 name = sel.split("] ",1)[-1].replace(" (Windows WASAPI)","")
@@ -1125,24 +1139,19 @@ class MainWindow(QMainWindow):
                 else:
                     mic = next((x for x in sc.all_microphones() if x.name in name or name in x.name), None)
                     if mic is None: raise RuntimeError(f"找不到设备 {name}")
-                self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，ESP32 已确认接收)")
+                self._bridge_status(f"桥接发送中 → {ip}:8766 (48k PCM，未确认接收)")
                 with mic.recorder(samplerate=48000, channels=2) as rec:
                     while not stop.is_set():
                         data = rec.record(numframes=480)
                         mono = data.mean(axis=1) if data.ndim>1 else data
                         pcm=(np.clip(mono,-1,1)*32767).astype("<i2").tobytes()
+                        import time as _t
+                        if seq % 20 == 0:  # firmware acks these seqs
+                            self._ack_t = _t.monotonic(); self._ack_seq = seq
                         try: sock.sendto((seq&0xFFFFFFFF).to_bytes(4,"little")+pcm,(ip,8766))
                         except OSError:
                             self._bridge_send_errors=getattr(self,"_bridge_send_errors",0)+1; continue
                         seq+=1; self._bridge_packets=seq
-                        if seq%20==1:
-                            import time as _t; self._ack_t=_t.time(); self._ack_seq=seq-1
-                            sock.settimeout(0.001)
-                            try:
-                                d,_=sock.recvfrom(64)
-                                if len(d)==4: self._bridge_rtt=(_t.time()-getattr(self,'_ack_t',_t.time()))*1000
-                            except Exception: pass
-                            sock.settimeout(None)
             except Exception as exc:
                 self._bridge_status(f"桥接失败: {exc}")
             finally:
