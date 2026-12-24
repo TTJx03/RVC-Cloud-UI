@@ -1143,6 +1143,7 @@ class MainWindow(QMainWindow):
                 with mic.recorder(samplerate=48000, channels=2) as rec:
                     while not stop.is_set():
                         data = rec.record(numframes=480)
+                        import time as _pt; _now=_pt.perf_counter(); _next=getattr(self,'_next_pkt',_now); _next=max(_next+0.01,_now); self._next_pkt=_next; _pt.sleep(max(0,_next-_now))
                         mono = data.mean(axis=1) if data.ndim>1 else data
                         pcm=(np.clip(mono,-1,1)*32767).astype("<i2").tobytes()
                         import time as _t
