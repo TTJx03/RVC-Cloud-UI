@@ -53,8 +53,21 @@ void ShutdownSocket(SocketHandle s)
 
 std::string EnvOr(const char* name, const char* fallback)
 {
+#ifdef _WIN32
+    // getenv 在 MSVC + SDLCheck 下是 C4996 错误，用 _dupenv_s。
+    char* v = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&v, &len, name) == 0 && v)
+    {
+        std::string value(v);
+        std::free(v);
+        if (!value.empty()) return value;
+    }
+    return fallback;
+#else
     const char* v = std::getenv(name);
     return (v && *v) ? std::string(v) : std::string(fallback);
+#endif
 }
 
 // 把字符串转义成 JSON 字符串内容（不含外层引号）。
