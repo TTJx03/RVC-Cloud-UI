@@ -987,12 +987,39 @@ void UI::DrawRvcBody()
         const char* btnText = busy ? core.busy.c_str()
                               : (core.streaming ? "停止变声"
                                                 : "开始变声");
-        TextCentered(dl, fn->uiBold, 15.0f * s, mn, mx,
-                     A(core.streaming
-                           ? Rgba(255, 255, 255, 1.0f)
-                           : (th->night ? Rgba(24, 28, 34, 1.0f)
-                                        : Rgba(240, 244, 248, 1.0f))),
-                     btnText);
+        const ImU32 btnInk = core.streaming
+            ? Rgba(255, 255, 255, 1.0f)
+            : (th->night ? Rgba(24, 28, 34, 1.0f)
+                         : Rgba(240, 244, 248, 1.0f));
+        // 播放/停止图标：PanelUI 字体里没有对应字形，按其风格
+        // 矢量绘制（圆角三角 / 圆角方块），与文字一起居中。
+        const ImVec2 textExt = Measure(fn->uiBold, 15.0f * s, btnText);
+        const float iconW = busy ? 0.0f : 22.0f * s;
+        const float totalW = iconW + textExt.x;
+        const float startX = (mn.x + mx.x - totalW) * 0.5f;
+        const float centerY = (mn.y + mx.y) * 0.5f;
+        if (!busy)
+        {
+            if (core.streaming)
+            {
+                FillRoundRect(
+                    dl,
+                    ImVec2(startX, centerY - 6.0f * s),
+                    ImVec2(startX + 12.0f * s, centerY + 6.0f * s),
+                    3.0f * s, A(btnInk));
+            }
+            else
+            {
+                dl->AddTriangleFilled(
+                    ImVec2(startX + 1.0f * s, centerY - 7.0f * s),
+                    ImVec2(startX + 1.0f * s, centerY + 7.0f * s),
+                    ImVec2(startX + 13.0f * s, centerY),
+                    A(btnInk));
+            }
+        }
+        Text(dl, fn->uiBold, 15.0f * s,
+             ImVec2(startX + iconW, centerY - textExt.y * 0.5f),
+             A(btnInk), btnText);
         if (hover && ImGui::IsMouseClicked(0))
             send(core.streaming ? "stop_streaming" : "start_streaming",
                  "{}");
