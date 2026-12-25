@@ -1268,6 +1268,7 @@ void UI::DrawParamsBody()
     const float right = pMax.x - padX;
     const float width = right - left;
     static float scroll = 0.0f, scrollTarget = 0.0f;
+    static bool advancedOpen = false;
     static std::string dragKey;
     static double dragValue = 0.0;
     static double lastSent = 0.0;
@@ -1291,17 +1292,21 @@ void UI::DrawParamsBody()
 
     // 内容总高（用于滚动范围）
     const float rowH2 = 52.0f * s;
+    // 预设 + F0 + 精度 + 咬字开关 + 基础参数 + 独占开关 + 高级模式头
     float contentH = 18.0f * s + 24.0f * s + 34.0f * s + 18.0f * s
                    + 24.0f * s + 38.0f * s + 18.0f * s
-                   + 24.0f * s + 38.0f * s + 10.0f * s;
-    const char* pages[3] = { "basic", "rvc", "streaming" };
-    for (const char* page : pages)
-    {
-        contentH += 30.0f * s;
+                   + 24.0f * s + 38.0f * s + 18.0f * s
+                   + rowH2 + 10.0f * s;
+    auto pageHeight = [&](const char* page) {
+        float h = 30.0f * s;
         for (const auto& def : core.paramDefs)
-            if (def.page == page) contentH += rowH2;
-    }
-    contentH += 30.0f * s + 2 * rowH2 + 16.0f * s;
+            if (def.page == page) h += rowH2;
+        return h;
+    };
+    contentH += pageHeight("basic") + rowH2 + 10.0f * s
+              + 44.0f * s + 16.0f * s;
+    if (advancedOpen)
+        contentH += pageHeight("rvc") + pageHeight("streaming");
     const float limit = fmaxf(0.0f, contentH - bodyH);
     const auto& io = ImGui::GetIO();
     if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, bodyTop),
@@ -1382,6 +1387,29 @@ void UI::DrawParamsBody()
     segmented("推理精度", { "auto", "fp16", "fp32" },
               core.precisionMode, "precision_mode");
 
+    auto toggleRow = [&](const char* title, const char* desc,
+                         bool on, const char* method) {
+        ImVec2 mn(left, y), mx(right, y + rowH2 - 6.0f * s);
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(hover ? th->rowHover : th->chipBg, 0.55f));
+        label(title, 13.5f * s, A(th->ink),
+              mn.x + 14.0f * s, mn.y + 7.0f * s);
+        label(desc, 11.5f * s, A(th->ink2, 0.88f),
+              mn.x + 14.0f * s, mn.y + 26.0f * s);
+        ImVec2 tmn(mx.x - 58.0f * s, mn.y + 11.0f * s);
+        ImVec2 tmx(mx.x - 14.0f * s, mn.y + 35.0f * s);
+        FillRoundRect(dl, tmn, tmx, 12.0f * s,
+                      A(on ? th->accentB : th->track));
+        const float knobX = on ? tmx.x - 12.0f * s
+                               : tmn.x + 12.0f * s;
+        dl->AddCircleFilled(ImVec2(knobX, (tmn.y + tmx.y) * 0.5f),
+                            9.0f * s, A(Rgba(255, 255, 255, 1.0f)));
+        if (hover && ImGui::IsMouseClicked(0))
+            send(method, on ? "{\"value\":false}" : "{\"value\":true}");
+        y += rowH2;
+    };
+
     // ---- 参数滑杆 ----
     auto fmtValue = [](const BridgeParamDef& def, double v) {
         char buf[64];
@@ -1395,14 +1423,12 @@ void UI::DrawParamsBody()
         if (!def.unit.empty()) out += " " + def.unit;
         return out;
     };
-    const char* pageTitles[3] = { "基础参数", "RVC 参数", "流式高级" };
-    for (int pi = 0; pi < 3; ++pi)
-    {
-        label(pageTitles[pi], 13.0f * s, A(th->ink2), left, y + 4.0f * s);
+    auto drawPage = [&](const char* page, const char* title) {
+        label(title, 13.0f * s, A(th->ink2), left, y + 4.0f * s);
         y += 30.0f * s;
         for (const BridgeParamDef& def : core.paramDefs)
         {
-            if (def.page != pages[pi]) continue;
+            if (def.page != page) continue;
             double value = def.def;
             if (auto it = core.params.find(def.key);
                 it != core.params.end())
@@ -1484,37 +1510,51 @@ void UI::DrawParamsBody()
             }
             y += rowH2;
         }
-    }
+    };
 
-    // ---- 开关 ----
-    label("音频与算法", 13.0f * s, A(th->ink2), left, y + 4.0f * s);
-    y += 30.0f * s;
-    auto toggleRow = [&](const char* title, const char* desc,
-                         bool on, const char* method) {
-        ImVec2 mn(left, y), mx(right, y + rowH2 - 6.0f * s);
+    // 咬字算法：推理精度下面、基础参数上面
+    toggleRow("启用咬字算法", "改善咬字清晰度（云端/本地引擎执行）",
+              core.articulation, "set_articulation");
+    y += 10.0f * s;
+    drawPage("basic", "基础参数");
+    // WASAPI 独占：基础参数下面、高级模式上面
+    toggleRow("WASAPI 独占模式",
+              "降低延迟，独占输出设备（目前实测切屏等其他场景可能会有卡音）",
+              core.wasapiExclusive, "set_wasapi");
+    y += 10.0f * s;
+
+    // ---- 高级模式（RVC 参数 + 流式高级，默认收起）----
+    {
+        ImVec2 mn(left, y), mx(right, y + 38.0f * s);
         const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
         FillRoundRect(dl, mn, mx, 10.0f * s,
                       A(hover ? th->rowHover : th->chipBg, 0.55f));
-        label(title, 13.5f * s, A(th->ink),
-              mn.x + 14.0f * s, mn.y + 7.0f * s);
-        label(desc, 11.5f * s, A(th->ink3),
-              mn.x + 14.0f * s, mn.y + 26.0f * s);
-        ImVec2 tmn(mx.x - 58.0f * s, mn.y + 11.0f * s);
-        ImVec2 tmx(mx.x - 14.0f * s, mn.y + 35.0f * s);
-        FillRoundRect(dl, tmn, tmx, 12.0f * s,
-                      A(on ? th->accentB : th->track));
-        const float knobX = on ? tmx.x - 12.0f * s
-                               : tmn.x + 12.0f * s;
-        dl->AddCircleFilled(ImVec2(knobX, (tmn.y + tmx.y) * 0.5f),
-                            9.0f * s, A(Rgba(255, 255, 255, 1.0f)));
+        // 小三角（矢量绘制）：收起朝右，展开朝下
+        const ImVec2 c(mn.x + 20.0f * s, mn.y + 19.0f * s);
+        if (advancedOpen)
+            dl->AddTriangleFilled(
+                ImVec2(c.x - 5.0f * s, c.y - 3.0f * s),
+                ImVec2(c.x + 5.0f * s, c.y - 3.0f * s),
+                ImVec2(c.x, c.y + 4.0f * s), A(th->ink2));
+        else
+            dl->AddTriangleFilled(
+                ImVec2(c.x - 3.0f * s, c.y - 5.0f * s),
+                ImVec2(c.x - 3.0f * s, c.y + 5.0f * s),
+                ImVec2(c.x + 4.0f * s, c.y), A(th->ink2));
+        label("高级模式", 13.5f * s, A(th->ink),
+              mn.x + 36.0f * s, mn.y + 10.0f * s);
+        label("RVC 参数与流式高级，调错可能导致无声或音质变差",
+              11.5f * s, A(th->ink2, 0.88f),
+              mn.x + 110.0f * s, mn.y + 11.0f * s);
         if (hover && ImGui::IsMouseClicked(0))
-            send(method, on ? "{\"value\":false}" : "{\"value\":true}");
-        y += rowH2;
-    };
-    toggleRow("WASAPI 独占模式", "降低延迟，独占输出设备",
-              core.wasapiExclusive, "set_wasapi");
-    toggleRow("启用咬字算法", "改善咬字清晰度（云端/本地引擎执行）",
-              core.articulation, "set_articulation");
+            advancedOpen = !advancedOpen;
+        y += 44.0f * s;
+    }
+    if (advancedOpen)
+    {
+        drawPage("rvc", "RVC 参数");
+        drawPage("streaming", "流式高级");
+    }
 
     dl->PopClipRect();
 }
