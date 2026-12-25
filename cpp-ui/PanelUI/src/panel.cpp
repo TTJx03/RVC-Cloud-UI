@@ -760,8 +760,10 @@ void UI::DrawRvcBody()
                                      : (hover ? th->rowHover : th->chipBg)));
             StrokeRoundRect(dl, mn, mx, 10.0f * s,
                             A(selected ? th->accentB : th->hair), 1.0f);
-            const ImU32 ink = selected ? th->accentInk : th->ink;
-            const ImU32 sub = selected ? th->accentInk : th->ink2;
+            const ImU32 onAccent = th->night ? Rgba(24, 28, 34, 1.0f)
+                                             : Rgba(240, 244, 248, 1.0f);
+            const ImU32 ink = selected ? onAccent : th->ink;
+            const ImU32 sub = selected ? onAccent : th->ink2;
             TextCentered(dl, fn->uiBold, 14.0f * s,
                          ImVec2(mn.x, mn.y + 3.0f * s),
                          ImVec2(mx.x, mn.y + segH * 0.58f), A(ink),
@@ -871,7 +873,8 @@ void UI::DrawRvcBody()
                        mn.y + ((mx.y - mn.y) + badgeExtent.y) * 0.5f + 3.0f * s);
             FillRoundRect(dl, bmn, bmx, 7.0f * s, A(th->accentB));
             TextCentered(dl, fn->ui, 11.0f * s, bmn, bmx,
-                         A(th->accentInk), badge);
+                         A(th->night ? Rgba(24, 28, 34, 1.0f)
+                                     : Rgba(240, 244, 248, 1.0f)), badge);
             metaRight = bmn.x - 10.0f * s;
         }
         Text(dl, fn->ui, 12.0f * s,

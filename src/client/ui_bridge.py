@@ -108,6 +108,9 @@ class CoreBridgeHandler:
         directory = self._models_dir(cfg)
         entries: dict = {}
         try:
+            # 与 Backend.local_models 一致：目录不存在就建好，
+            # 用户不用手动创建 C:\Users\<user>\RVCCloudModels。
+            directory.mkdir(parents=True, exist_ok=True)
             paths = sorted(directory.iterdir())
         except OSError:
             return []
