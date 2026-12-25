@@ -205,6 +205,41 @@ class TestUiBridge(unittest.TestCase):
             self.assertEqual(state["local_models_dir"], str(expected))
             self.assertTrue(expected.is_dir())
 
+    def test_set_device_and_param_persist(self):
+        client = BridgeClient(self.start_server())
+        self.addCleanup(client.close)
+        self.hello(client)
+        reply = client.call(2, "set_device",
+                            {"kind": "mic", "label": "USB 麦克风"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(SAVED["mic_device"], "USB 麦克风")
+        reply = client.call(3, "set_param",
+                            {"key": "pitch_semitones", "value": 5})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(SAVED["params"]["pitch_semitones"], 5)
+        reply = client.call(4, "set_device",
+                            {"kind": "mars", "label": "x"})
+        self.assertFalse(reply["ok"])
+
+    def test_start_streaming_failure_surfaces_in_status(self):
+        import time
+        client = BridgeClient(self.start_server())
+        self.addCleanup(client.close)
+        self.hello(client)
+        reply = client.call(2, "start_streaming")
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["result"]["busy"], "开始变声")
+        # Async failure (nothing listening on 8765) is pushed as state.
+        deadline = time.time() + 10
+        status = ""
+        while time.time() < deadline:
+            event = client.read()
+            if event.get("event") == "state":
+                status = event["data"]["status_text"]
+                if not event["data"]["busy"]:
+                    break
+        self.assertIn("失败", status)
+
     def test_non_loopback_bind_rejected(self):
         with self.assertRaises(ValueError):
             UiBridgeServer(("0.0.0.0", 0),

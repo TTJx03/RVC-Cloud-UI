@@ -30,7 +30,23 @@ struct BridgeSnapshot
     std::string currentModel;  // 已选择的模型名（空 = 未选择）
     std::string lastError;     // 最近一次命令错误（空 = 无）
     std::string localModelsDir;
-    std::vector<BridgeModel> models;
+    std::vector<BridgeModel> models;        // 本地模型文件
+    std::vector<BridgeModel> remoteModels;  // 服务器上的模型
+    // 设备 / 会话状态
+    std::string micDevice;
+    std::string outputDevice;
+    std::vector<std::string> inputDevices;
+    std::vector<std::string> outputDevices;
+    bool        serverConnected = false;
+    bool        streaming = false;
+    bool        audioActive = false;
+    std::string busy;        // 正在执行的操作（空 = 空闲）
+    std::string statusText;  // 最近一条状态消息
+    double      rttMs = -1;
+    double      inferenceMs = -1;
+    double      bufferMs = 0;
+    long long   dropped = 0;
+    long long   underruns = 0;
 };
 
 class BridgeClient

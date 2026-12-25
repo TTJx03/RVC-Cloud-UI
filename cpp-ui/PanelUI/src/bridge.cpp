@@ -347,6 +347,10 @@ struct BridgeClient::Impl
         std::lock_guard<std::mutex> lock(mutex);
         snapshot.connected = false;
         snapshot.summary.clear();
+        snapshot.serverConnected = false;
+        snapshot.streaming = false;
+        snapshot.audioActive = false;
+        snapshot.busy.clear();
     }
 
     // 把一行响应/事件合并进快照。state 对象出现在 result（命令
@@ -382,10 +386,10 @@ struct BridgeClient::Impl
         if (const Json* v = state->Find("current_model"))
             snapshot.currentModel =
                 v->type == Json::String ? v->str : std::string();
-        if (const Json* v = state->Find("models");
-            v && v->type == Json::Array)
-        {
-            snapshot.models.clear();
+        auto readModels = [](const Json* v,
+                             std::vector<BridgeModel>& out) {
+            if (!v || v->type != Json::Array) return;
+            out.clear();
             for (const Json& m : v->items)
             {
                 BridgeModel model;
@@ -396,8 +400,56 @@ struct BridgeClient::Impl
                     size && size->type == Json::Number)
                     model.size = static_cast<std::int64_t>(size->number);
                 if (!model.name.empty())
-                    snapshot.models.push_back(std::move(model));
+                    out.push_back(std::move(model));
             }
+        };
+        readModels(state->Find("models"), snapshot.models);
+        readModels(state->Find("remote_models"), snapshot.remoteModels);
+        auto readStr = [&](const char* key, std::string& out) {
+            if (const Json* v = state->Find(key);
+                v && v->type == Json::String)
+                out = v->str;
+        };
+        auto readBool = [&](const char* key, bool& out) {
+            if (const Json* v = state->Find(key);
+                v && v->type == Json::Bool)
+                out = v->boolean;
+        };
+        auto readList = [&](const char* key,
+                            std::vector<std::string>& out) {
+            if (const Json* v = state->Find(key);
+                v && v->type == Json::Array)
+            {
+                out.clear();
+                for (const Json& item : v->items)
+                    if (item.type == Json::String)
+                        out.push_back(item.str);
+            }
+        };
+        readStr("mic_device", snapshot.micDevice);
+        readStr("output_device", snapshot.outputDevice);
+        readStr("busy", snapshot.busy);
+        readStr("status_text", snapshot.statusText);
+        readBool("connected", snapshot.serverConnected);
+        readBool("streaming", snapshot.streaming);
+        readBool("audio_active", snapshot.audioActive);
+        readList("input_devices", snapshot.inputDevices);
+        readList("output_devices", snapshot.outputDevices);
+        if (const Json* stats = state->Find("stats");
+            stats && stats->type == Json::Object)
+        {
+            auto num = [&](const char* key, double& out) {
+                if (const Json* v = stats->Find(key))
+                    out = v->type == Json::Number ? v->number : -1;
+            };
+            num("rtt_ms", snapshot.rttMs);
+            num("inference_ms", snapshot.inferenceMs);
+            num("buffer_ms", snapshot.bufferMs);
+            double dropped = 0, underruns = 0;
+            num("dropped", dropped);
+            num("underruns", underruns);
+            snapshot.dropped = static_cast<long long>(dropped);
+            snapshot.underruns = static_cast<long long>(underruns);
         }
     }
 

@@ -24,10 +24,9 @@ token.  The bridge binds to loopback only; the token exists so other
 local processes cannot drive the core when the launcher passes one
 through the environment.
 
-This module deliberately does not import the Qt adapter or the Tkinter
-client: importing it must stay cheap and must not create any window.
-The handler surface is injectable so the real Backend/AudioEngine can
-be wired in later without changing the protocol.
+The handler hosts the headless ``client.service.Backend`` (the same
+business layer the Qt window uses, minus Qt), so PanelUI drives the
+real devices / models / audio path.  No window is created here.
 """
 
 from __future__ import annotations
@@ -40,21 +39,21 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 from pathlib import Path
 
 from client.config import (
-    PARAM_DEFS, clamp_params, load_config, save_config,
+    F0_METHODS, PARAM_DEFS, PRECISION_MODES, PRESET_NAMES,
+    apply_preset, clamp_params, load_config, save_config,
 )
+from client.service import Backend
 
 PROTOCOL_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 MAX_LINE_BYTES = 1024 * 1024
 
-# Keep in sync with client.app.APP_VERSION.  Importing client.app here
-# would pull in tkinter/customtkinter and the whole legacy UI module,
-# which the bridge process must avoid.
-APP_VERSION = "2.0"
+from client.service import APP_VERSION  # noqa: E402
 
 
 class BridgeError(Exception):
@@ -74,31 +73,80 @@ def _summary(state: dict) -> str:
 
 
 class CoreBridgeHandler:
-    """Command surface exposed to PanelUI.
+    """Command surface exposed to PanelUI, backed by service.Backend.
 
-    Step 2 was the minimal loop (hello/ping/get_state); step 3 adds
-    mode switching and model selection.  Choices are persisted into
-    the same config file the Qt/Tkinter clients use, so every UI
-    sees the same mode/model.  Actually *using* a model on the
-    server (upload / SET_MODEL) and starting audio still need the
-    Backend/AudioEngine extraction; until then ``connected`` /
-    ``streaming`` honestly report idle and a selected model is a
-    recorded choice, not a claim that inference switched.
-
-    Secrets are never included: the config loader strips them and
-    this handler only copies an explicit allow-list of fields.
+    Long operations (connect / upload+use model / start streaming)
+    run on a worker thread; the command returns immediately with
+    ``busy`` set and progress arrives as pushed ``state`` events
+    (``status_text`` / ``busy`` / ``streaming`` ...).  Secrets are
+    never included in state: only an explicit allow-list is copied.
     """
 
     def __init__(self, config_loader=load_config,
-                 config_saver=save_config):
+                 config_saver=save_config, backend=None):
         self._config_loader = config_loader
         self._config_saver = config_saver
         self._lock = threading.Lock()
-        # PanelUI 在 hello 里报上自己的 exe 目录；模型文件夹建在
-        # exe 旁边（与 RVCCloud 打包版一致），不往 C 盘用户目录塞。
         self._client_exe_dir = ""
+        self.backend = backend or Backend(
+            cfg=config_loader(), config_saver=config_saver)
+        self.status_text = ""
+        self.busy = ""
+        self._last_stats: dict = {}
+        self._broadcast = None  # set by UiBridgeServer
+        self._last_broadcast = 0.0
+        b = self.backend
+        b.status.connect(self._on_status)
+        b.log.connect(self._on_status)
+        b.models_changed.connect(self._on_models)
+        b.stats.connect(self._on_stats)
+        b.disconnected.connect(self._on_disconnected)
+        # No interactive host-key dialog in PanelUI yet: refuse
+        # unknown host keys instead of hanging the worker thread.
+        b.confirm_host_key_handler = (
+            lambda host, key, fp: False)
 
-    # -- models --------------------------------------------------------
+    # -- backend event sinks -------------------------------------------
+    def _on_status(self, text):
+        if text.startswith("__upload_progress__:"):
+            # __upload_progress__:<pct>:<sent_mb>:<total_mb>:<name>
+            parts = text.split(":", 4)
+            if len(parts) == 5:
+                text = (f"上传模型 {parts[4]} {parts[1]}% "
+                        f"({parts[2]}/{parts[3]} MB)")
+        self.status_text = text
+        self._emit_state()
+
+    def _on_models(self, models):
+        self.backend.remote_models = list(models or [])
+        self._emit_state()
+
+    def _on_stats(self, meta):
+        if isinstance(meta, dict):
+            self._last_stats = meta
+        self._emit_state(throttle=1.0)
+
+    def _on_disconnected(self, reason):
+        b = self.backend
+        if b.streaming:
+            b.streaming = False
+            b.audio.stop()
+        self.status_text = f"连接已断开: {reason}"
+        self._emit_state()
+
+    def _emit_state(self, throttle=0.0):
+        if self._broadcast is None:
+            return
+        now = time.monotonic()
+        if throttle and now - self._last_broadcast < throttle:
+            return
+        self._last_broadcast = now
+        try:
+            self._broadcast("state", self.state())
+        except Exception:
+            pass
+
+    # -- models dir ------------------------------------------------------
     def _models_dir(self, cfg: dict) -> Path:
         raw = str(cfg.get("local_models_dir") or "").strip()
         if raw:
@@ -116,104 +164,238 @@ class CoreBridgeHandler:
         # 源码联调且 UI 还没报 exe 目录时，用仓库根目录。
         return Path(__file__).resolve().parents[2] / "RVCCloudModels"
 
-    def local_models(self, cfg: dict) -> list:
-        """Group .pth/.index files by stem, like Backend.local_models."""
-        directory = self._models_dir(cfg)
-        entries: dict = {}
-        try:
-            # 目录不存在就建好，用户不用手动创建。
-            directory.mkdir(parents=True, exist_ok=True)
-            paths = sorted(directory.iterdir())
-        except OSError:
-            return []
-        for path in paths:
-            if path.is_file() and path.suffix.lower() in (".pth", ".index"):
-                entry = entries.setdefault(path.stem, {
-                    "name": path.stem, "source": "本地", "size": 0,
-                    "state": "本地可用", "files": []})
-                try:
-                    entry["size"] += path.stat().st_size
-                except OSError:
-                    pass
-                entry["files"].append(str(path))
-        return list(entries.values())
+    def _sync_models_dir(self):
+        directory = self._models_dir(self.backend.state)
+        self.backend.state["local_models_dir"] = str(directory)
+        return directory
 
-    # -- state ---------------------------------------------------------
+    # -- state -----------------------------------------------------------
     def state(self) -> dict:
-        cfg = self._config_loader()
-        params = clamp_params(cfg.get("params", {}))
-        mode = cfg.get("mode") if cfg.get("mode") in ("cloud", "local") \
-            else "cloud"
-        current = cfg.get("current_model")
+        b = self.backend
+        s = b.state
+        self._sync_models_dir()
+        try:
+            local = b.local_models()
+        except OSError:
+            local = []
+        remote = []
+        for m in b.remote_models or []:
+            entry = dict(m)
+            entry.setdefault("source",
+                             "本地服务" if s.get("mode") == "local"
+                             else "云端")
+            entry.setdefault("size", 0)
+            remote.append(entry)
+        params = clamp_params(s.get("params", {}))
+        client = b.client
         state = {
             "app_version": APP_VERSION,
             "protocol": PROTOCOL_VERSION,
-            "mode": mode,
-            "server_host": str(cfg.get("server_host", "127.0.0.1")),
-            "server_port": int(cfg.get("server_port", 8765) or 8765),
-            "mic_device": str(cfg.get("mic_device", "")),
-            "output_device": str(cfg.get("output_device", "")),
-            "wasapi_exclusive": bool(cfg.get("wasapi_exclusive", False)),
+            "mode": s.get("mode") if s.get("mode") in ("cloud", "local")
+                    else "cloud",
+            "server_host": str(s.get("server_host", "127.0.0.1")),
+            "server_port": int(s.get("server_port") or 8765),
+            "mic_device": str(s.get("mic_device", "")),
+            "output_device": str(s.get("output_device", "")),
+            "input_devices": [d["label"] for d in b.input_devices],
+            "output_devices": [d["label"] for d in b.output_devices],
+            "wasapi_exclusive": bool(s.get("wasapi_exclusive", False)),
             "articulation_enabled": bool(
-                cfg.get("articulation_enabled", False)),
-            "local_rvc_root": str(cfg.get("local_rvc_root", "")),
-            "local_models_dir": str(self._models_dir(cfg)),
-            "esp32_ip": str(cfg.get("esp32_ip", "")),
+                s.get("articulation_enabled", False)),
+            "local_rvc_root": str(s.get("local_rvc_root", "")),
+            "local_models_dir": str(s.get("local_models_dir", "")),
+            "esp32_ip": str(s.get("esp32_ip", "")),
             "params": params,
             "param_defs": PARAM_DEFS,
-            "models": self.local_models(cfg),
-            "current_model": str(current) if current else None,
-            # Live-session fields.  They become real once the bridge
-            # hosts the Backend/AudioEngine; until then they report
-            # the honest idle state instead of pretending to stream.
-            "connected": False,
-            "streaming": False,
+            "f0_methods": F0_METHODS,
+            "precision_modes": PRECISION_MODES,
+            "preset_names": PRESET_NAMES,
+            "models": local,
+            "remote_models": remote,
+            "current_model": str(s.get("current_model") or "") or None,
+            "connected": bool(client is not None and client.connected),
+            "streaming": bool(b.streaming),
+            "audio_active": bool(b.audio.active),
+            "busy": self.busy,
+            "status_text": self.status_text,
+            "stats": {
+                "rtt_ms": client.last_rtt_ms if client else None,
+                "inference_ms": b.last_inference_ms,
+                "buffer_ms": round(b.audio.buffer_ms, 1),
+                "dropped": b.audio.dropped_blocks,
+                "underruns": b.audio.underruns,
+            },
         }
         state["summary"] = _summary(state)
+        if state["streaming"]:
+            state["summary"] += " · 变声中"
         return state
 
-    # -- persistence ---------------------------------------------------
-    def _update_config(self, **changes) -> dict:
+    # -- persistence -----------------------------------------------------
+    def _persist(self) -> dict:
         with self._lock:
-            cfg = dict(self._config_loader())
-            cfg.update(changes)
-            cfg["local_models_dir"] = str(self._models_dir(cfg))
-            self._config_saver(cfg)
+            self._sync_models_dir()
+            self.backend.save_config_file()
         return self.state()
 
-    # -- commands --------------------------------------------------------
+    # -- async ops ---------------------------------------------------------
+    def _run_async(self, label, fn):
+        if self.busy:
+            raise BridgeError("busy", f"正在{self.busy}, 请稍候")
+        self.busy = label
+        self.status_text = f"{label}…"
+
+        def work():
+            try:
+                message = fn()
+                if message:
+                    self.status_text = message
+            except Exception as exc:  # surfaced via status_text
+                self.status_text = f"{label}失败: {exc}"
+            finally:
+                self.busy = ""
+                self._emit_state()
+
+        snapshot = self.state()
+        threading.Thread(target=work, daemon=True,
+                         name=f"bridge-{label}").start()
+        return snapshot
+
+    # -- commands ----------------------------------------------------------
     def handle(self, method: str, params: dict) -> dict:
+        b = self.backend
+        s = b.state
         if method == "hello":
             return self._hello(params)
         if method == "ping":
-            state = self.state()
-            return {"pong": True, "summary": state["summary"]}
+            return {"pong": True, "summary": self.state()["summary"]}
         if method in ("get_state", "refresh_models"):
+            return self.state()
+        if method == "refresh_devices":
+            self.status_text = b.refresh_devices()
             return self.state()
         if method == "set_mode":
             return self._set_mode(params)
         if method == "select_model":
             return self._select_model(params)
+        if method == "use_model":
+            name = str(params.get("name", "")).strip()
+            if not name:
+                raise BridgeError("bad_params", "use_model 需要 name")
+            s["current_model"] = name
+            self._persist()
+            return self._run_async(
+                f"切换模型 {name}",
+                lambda: b.use_model(name, progress=self._upload_progress))
+        if method == "set_device":
+            kind = str(params.get("kind", ""))
+            label = str(params.get("label", ""))
+            key = {"mic": "mic_device",
+                   "output": "output_device"}.get(kind)
+            if key is None or not label:
+                raise BridgeError("bad_params",
+                                  "set_device 需要 kind=mic|output 与 label")
+            s[key] = label
+            return self._persist()
+        if method == "set_wasapi":
+            s["wasapi_exclusive"] = bool(params.get("value"))
+            return self._persist()
+        if method == "set_param":
+            return self._set_params({str(params.get("key", "")):
+                                     params.get("value")})
+        if method == "set_params":
+            values = params.get("values")
+            if not isinstance(values, dict):
+                raise BridgeError("bad_params", "set_params 需要 values 对象")
+            return self._set_params(values)
+        if method == "apply_preset":
+            name = str(params.get("name", ""))
+            if name not in PRESET_NAMES:
+                raise BridgeError("bad_params", f"未知预设: {name!r}")
+            rtt = b.client.last_rtt_ms if b.client else None
+            merged = apply_preset(b.current_params(), name, rtt_ms=rtt)
+            return self._set_params(merged)
+        if method == "connect":
+            def work():
+                client = b.ensure_client()
+                b.remote_models = client.request_models()
+                ready = client.ready_info or {}
+                return (f"连接成功: 引擎 {ready.get('engine', '?')}, "
+                        f"模型 {len(b.remote_models)} 个")
+            return self._run_async("连接服务器", work)
+        if method == "disconnect":
+            return self._run_async("断开连接", b.stop_streaming)
+        if method == "start_streaming":
+            return self._run_async("开始变声", b.start_streaming)
+        if method == "stop_streaming":
+            self.status_text = b.stop_streaming()
+            return self.state()
         raise BridgeError("unknown_method", f"未知命令: {method}")
+
+    def _upload_progress(self, sent, total, name=""):
+        pct = sent * 100 // max(total, 1)
+        self._on_status(
+            f"__upload_progress__:{pct}:{sent / 1048576:.1f}:"
+            f"{total / 1048576:.1f}:{name}")
 
     def _set_mode(self, params: dict) -> dict:
         mode = str(params.get("mode", ""))
         if mode not in ("cloud", "local"):
             raise BridgeError("bad_params",
                               f"mode 必须是 cloud 或 local, 收到: {mode!r}")
-        return self._update_config(mode=mode)
+        if self.backend.streaming:
+            raise BridgeError("busy", "变声中不能切换模式, 请先停止")
+        self.backend.state["mode"] = mode
+        return self._persist()
 
     def _select_model(self, params: dict) -> dict:
         name = str(params.get("name", "")).strip()
         if not name:
             raise BridgeError("bad_params", "select_model 需要 name")
-        cfg = self._config_loader()
-        known = {m["name"] for m in self.local_models(cfg)}
+        self._sync_models_dir()
+        known = {m["name"] for m in self.backend.local_models()}
+        known |= {m.get("name") for m in self.backend.remote_models or []}
         if name not in known:
             raise BridgeError(
                 "model_not_found",
-                f"本地模型目录里没有 {name!r}, 请先刷新模型列表")
-        return self._update_config(current_model=name)
+                f"模型列表里没有 {name!r}, 请先刷新模型列表")
+        self.backend.state["current_model"] = name
+        state = self._persist()
+        # Already connected: apply immediately (upload if needed).
+        client = self.backend.client
+        if client is not None and client.connected and not self.busy:
+            return self._run_async(
+                f"切换模型 {name}",
+                lambda: self.backend.use_model(
+                    name, progress=self._upload_progress))
+        return state
+
+    def _set_params(self, values: dict) -> dict:
+        b = self.backend
+        params = dict(b.state.get("params", {}))
+        known = {d["key"] for d in PARAM_DEFS}
+        known |= {"f0_method", "precision_mode", "fx"}
+        for key, value in values.items():
+            if key in known and value is not None:
+                params[key] = value
+        b.state["params"] = clamp_params(params)
+        b.audio.volume = float(
+            b.state["params"].get("local_output_volume", 1.0))
+        state = self._persist()
+        client = b.client
+        if client is not None and client.connected:
+            config = b.current_server_config()
+
+            def send():
+                try:
+                    client.send_config(config)
+                    self.status_text = "✓ 参数已下发"
+                except Exception as exc:
+                    self.status_text = f"参数下发失败: {exc}"
+                self._emit_state()
+
+            threading.Thread(target=send, daemon=True).start()
+        return state
 
     def _hello(self, params: dict) -> dict:
         protocol = params.get("protocol")
@@ -224,6 +406,21 @@ class CoreBridgeHandler:
         exe_dir = str(params.get("exe_dir", "")).strip()
         if exe_dir and len(exe_dir) < 1024:
             self._client_exe_dir = exe_dir
+        # Pick up config changes made by other UIs since last time,
+        # unless a session is live.
+        b = self.backend
+        if not b.streaming and not (
+                b.client is not None and b.client.connected):
+            try:
+                b.apply_loaded_config(self._config_loader())
+            except Exception:
+                pass
+            self._sync_models_dir()
+            if not b.input_devices and not b.output_devices:
+                try:
+                    b.refresh_devices()
+                except Exception:
+                    pass
         return {
             "protocol": PROTOCOL_VERSION,
             "app_version": APP_VERSION,
@@ -334,6 +531,7 @@ class UiBridgeServer(socketserver.ThreadingTCPServer):
             raise ValueError(
                 f"UI bridge 只允许绑定回环地址, 收到: {host!r}")
         self.bridge_handler = handler or CoreBridgeHandler()
+        self.bridge_handler._broadcast = self.broadcast
         self.token = token
         self._connections: set[_Connection] = set()
         self._connections_lock = threading.Lock()
@@ -383,6 +581,22 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     server = UiBridgeServer((args.host, args.port), token=args.token)
+
+    def watchdog():
+        # Same 1 s cadence as the Qt window's QTimer.
+        handler = server.bridge_handler
+        while True:
+            time.sleep(1.0)
+            try:
+                handler.backend.audio.watchdog_tick(
+                    handler.backend.streaming)
+                if handler.backend.streaming:
+                    handler._emit_state()
+            except Exception:
+                pass
+
+    threading.Thread(target=watchdog, daemon=True,
+                     name="bridge-watchdog").start()
     host, port = server.server_address[:2]
     print(f"UI bridge listening on {host}:{port} "
           f"(protocol {PROTOCOL_VERSION}, token "

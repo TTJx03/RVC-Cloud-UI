@@ -753,7 +753,8 @@ void UI::DrawRvcBody()
             ImVec2 mn(left + i * (segW + 10.0f * s), y);
             ImVec2 mx(mn.x + segW, y + segH);
             const bool selected = core.connected && core.mode == modes[i].id;
-            const bool hover = core.connected &&
+            const bool hover = core.connected && !core.streaming &&
+                               core.busy.empty() &&
                                ImGui::IsMouseHoveringRect(mn, mx);
             FillRoundRect(dl, mn, mx, 10.0f * s,
                           A(selected ? th->accentB
@@ -779,6 +780,67 @@ void UI::DrawRvcBody()
         y += segH + 20.0f * s;
     }
 
+    // ---- 设备（点击切换到下一个） ----
+    label("设备", 13.0f * s, A(th->ink2), left, y);
+    {
+        const char* refresh = "刷新设备";
+        const ImVec2 extent = Measure(fn->ui, 12.0f * s, refresh);
+        ImVec2 mn(right - extent.x - 20.0f * s, y - 3.0f * s);
+        ImVec2 mx(right, y + extent.y + 5.0f * s);
+        const bool hover = core.connected &&
+                           ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 8.0f * s,
+                      A(hover ? th->rowHover : th->chipBg));
+        TextCentered(dl, fn->ui, 12.0f * s, mn, mx, A(th->ink2), refresh);
+        if (hover && ImGui::IsMouseClicked(0))
+            send("refresh_devices", "{}");
+    }
+    y += 24.0f * s;
+    {
+        const float devH = 40.0f * s;
+        const float devW = (width - 10.0f * s) * 0.5f;
+        struct DevBox {
+            const char* kind; const char* title;
+            const std::string* current;
+            const std::vector<std::string>* list;
+        };
+        const DevBox boxes[2] = {
+            { "mic", "麦克风", &core.micDevice, &core.inputDevices },
+            { "output", "输出", &core.outputDevice, &core.outputDevices },
+        };
+        for (int i = 0; i < 2; ++i)
+        {
+            ImVec2 mn(left + i * (devW + 10.0f * s), y);
+            ImVec2 mx(mn.x + devW, y + devH);
+            const bool hover = core.connected && !core.streaming &&
+                               ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(hover ? th->rowHover : th->chipBg, 0.8f));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+            label(boxes[i].title, 11.0f * s, A(th->ink2),
+                  mn.x + 12.0f * s, mn.y + 4.0f * s);
+            const std::string shown = boxes[i].current->empty()
+                ? "未发现设备" : *boxes[i].current;
+            dl->PushClipRect(mn, ImVec2(mx.x - 8.0f * s, mx.y), true);
+            label(shown.c_str(), 12.5f * s, A(th->ink),
+                  mn.x + 12.0f * s, mn.y + 19.0f * s);
+            dl->PopClipRect();
+            if (hover && ImGui::IsMouseClicked(0) &&
+                boxes[i].list->size() > 1)
+            {
+                size_t idx = 0;
+                for (size_t k = 0; k < boxes[i].list->size(); ++k)
+                    if ((*boxes[i].list)[k] == *boxes[i].current) idx = k;
+                const std::string& next =
+                    (*boxes[i].list)[(idx + 1) % boxes[i].list->size()];
+                send("set_device",
+                     std::string("{\"kind\":\"") + boxes[i].kind +
+                     "\",\"label\":\"" + jsonEscape(next) + "\"}");
+            }
+        }
+        y += devH + 18.0f * s;
+    }
+
     // ---- 模型列表头 ----
     label("模型", 13.0f * s, A(th->ink2), left, y);
     {
@@ -802,20 +864,28 @@ void UI::DrawRvcBody()
               13.0f * s, A(th->ink2), left, y);
         return;
     }
-    if (core.models.empty())
+    // 服务器模型在前，本地文件在后；同名只显示服务器那条。
+    std::vector<BridgeModel> allModels = core.remoteModels;
+    for (const BridgeModel& m : core.models)
+    {
+        bool dup = false;
+        for (const BridgeModel& r : core.remoteModels)
+            if (r.name == m.name) dup = true;
+        if (!dup) allModels.push_back(m);
+    }
+    if (allModels.empty())
     {
         label("本地模型目录为空，把 .pth / .index 放进下面目录后点刷新：",
               13.0f * s, A(th->ink2), left, y);
-        y += 22.0f * s;
-        label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3), left, y);
-        return;
+        label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3),
+              left, y + 22.0f * s);
     }
 
     // ---- 模型行（可滚轮滚动） ----
     const float rowH2 = 46.0f * s;
     const float listTop = y;
-    const float listBot = bodyBot - 10.0f * s;
-    const float content = rowH2 * (float)core.models.size();
+    const float listBot = bodyBot - 104.0f * s;
+    const float content = rowH2 * (float)allModels.size();
     const float limit = fmaxf(0.0f, content - (listBot - listTop));
     float& offset = st->scroll[S_RVC];
     float& target = st->scrollTarget[S_RVC];
@@ -829,9 +899,9 @@ void UI::DrawRvcBody()
     if (fabsf(offset - target) < 0.05f) offset = target;
 
     dl->PushClipRect(ImVec2(pMin.x, listTop), ImVec2(pMax.x, listBot), true);
-    for (size_t i = 0; i < core.models.size(); ++i)
+    for (size_t i = 0; i < allModels.size(); ++i)
     {
-        const BridgeModel& model = core.models[i];
+        const BridgeModel& model = allModels[i];
         const float top = listTop + rowH2 * (float)i - offset;
         if (top + rowH2 < listTop || top > listBot) continue;
         ImVec2 mn(left, top + 3.0f * s);
@@ -865,7 +935,10 @@ void UI::DrawRvcBody()
         float metaRight = mx.x - 14.0f * s;
         if (selected)
         {
-            const char* badge = "已选择";
+            const bool loaded =
+                model.state.find("已加载") != std::string::npos ||
+                model.state.find("使用中") != std::string::npos;
+            const char* badge = loaded ? "使用中" : "已选择";
             const ImVec2 badgeExtent = Measure(fn->ui, 11.0f * s, badge);
             ImVec2 bmn(metaRight - badgeExtent.x - 16.0f * s,
                        mn.y + ((mx.y - mn.y) - badgeExtent.y) * 0.5f - 3.0f * s);
@@ -882,15 +955,63 @@ void UI::DrawRvcBody()
                     mn.y + ((mx.y - mn.y) - metaExtent.y) * 0.5f),
              A(th->ink2), meta);
 
-        if (hover && ImGui::IsMouseClicked(0) && !selected)
+        if (hover && ImGui::IsMouseClicked(0) && core.busy.empty())
             send("select_model", "{\"name\":\"" +
                  jsonEscape(model.name) + "\"}");
     }
     dl->PopClipRect();
 
-    if (!core.lastError.empty())
-        label(core.lastError.c_str(), 12.0f * s, A(Rgba(248, 113, 113, 1.0f)),
-              left, listBot - 18.0f * s);
+    // ---- 开始/停止 + 状态 ----
+    {
+        const float btnH = 42.0f * s;
+        const float btnY = bodyBot - 92.0f * s;
+        ImVec2 mn(left, btnY);
+        ImVec2 mx(right, btnY + btnH);
+        const bool busy = !core.busy.empty();
+        const bool hover = core.connected && !busy &&
+                           ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 12.0f * s,
+                      A(core.streaming ? Rgba(220, 38, 38, 1.0f)
+                                       : th->accentB,
+                        busy ? 0.55f : 1.0f));
+        const char* btnText = busy ? core.busy.c_str()
+                              : (core.streaming ? "■  停止变声"
+                                                : "▶  开始变声");
+        TextCentered(dl, fn->uiBold, 15.0f * s, mn, mx,
+                     A(core.streaming
+                           ? Rgba(255, 255, 255, 1.0f)
+                           : (th->night ? Rgba(24, 28, 34, 1.0f)
+                                        : Rgba(240, 244, 248, 1.0f))),
+                     btnText);
+        if (hover && ImGui::IsMouseClicked(0))
+            send(core.streaming ? "stop_streaming" : "start_streaming",
+                 "{}");
+
+        std::string status = !core.lastError.empty() ? core.lastError
+                             : core.statusText;
+        if (status.empty())
+            status = core.serverConnected ? "已连接服务器"
+                     : "未连接服务器（开始变声时自动连接）";
+        dl->PushClipRect(ImVec2(left, btnY + btnH),
+                         ImVec2(right, bodyBot), true);
+        label(status.c_str(), 12.0f * s,
+              A(!core.lastError.empty() ? Rgba(248, 113, 113, 1.0f)
+                                        : th->ink2),
+              left, btnY + btnH + 8.0f * s);
+        if (core.streaming)
+        {
+            char stats[160];
+            snprintf(stats, sizeof(stats),
+                     "往返 %.0f ms · 推理 %.0f ms · 缓冲 %.0f ms · "
+                     "丢块 %lld · 欠载 %lld",
+                     core.rttMs < 0 ? 0 : core.rttMs,
+                     core.inferenceMs < 0 ? 0 : core.inferenceMs,
+                     core.bufferMs, core.dropped, core.underruns);
+            label(stats, 11.5f * s, A(th->ink3), left,
+                  btnY + btnH + 28.0f * s);
+        }
+        dl->PopClipRect();
+    }
 }
 
 void UI::DrawBody()
