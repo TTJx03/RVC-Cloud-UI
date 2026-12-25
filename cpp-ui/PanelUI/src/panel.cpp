@@ -1761,6 +1761,9 @@ void UI::DrawCloudBody()
     contentH += rowH2 * 5 + 14.0f * s;                // SSH 字段
     contentH += 24.0f * s + 38.0f * s + 14.0f * s;   // 显卡
     contentH += 44.0f * s + 14.0f * s;                // 按钮
+    contentH += 24.0f * s + 92.0f * s + 14.0f * s;   // 部署进度
+    contentH += 44.0f * s * 2 + 14.0f * s;            // 部署按钮组
+    contentH += 24.0f * s + rowH2 + 14.0f * s;        // AutoDL
     contentH += 24.0f * s + 150.0f * s + 16.0f * s;  // 日志
     const float limit = fmaxf(0.0f, contentH - bodyH);
     if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, bodyTop),
@@ -1990,6 +1993,183 @@ void UI::DrawCloudBody()
                false, "cloud_test");
         y += 44.0f * s + 14.0f * s;
     }
+
+    // ---- 一键部署 ----
+    label("部署与服务", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    {
+        ImVec2 mn(left, y), mx(right, y + 92.0f * s);
+        FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        label("一键部署进度", 12.5f * s, A(th->ink),
+              mn.x + 14.0f * s, mn.y + 10.0f * s);
+        if (core.deployRunning || core.deployDone)
+        {
+            char elapsed[64];
+            snprintf(elapsed, sizeof(elapsed), "已用 %02d:%02d%s",
+                     core.deployElapsed / 60, core.deployElapsed % 60,
+                     core.deployDone ? " (总耗时)" : "");
+            const ImVec2 ext = Measure(fn->ui, 12.0f * s, elapsed);
+            label(elapsed, 12.0f * s, A(th->ink2),
+                  mx.x - ext.x - 14.0f * s, mn.y + 10.0f * s);
+        }
+        const std::string status = core.deployRunning
+            ? ("正在一键部署… " + core.deployStep)
+            : core.deployMessage;
+        dl->PushClipRect(mn, mx, true);
+        label(status.c_str(), 12.5f * s,
+              A(core.deployDone && !core.deployOk
+                    ? Rgba(235, 120, 120, 1.0f) : th->ink2),
+              mn.x + 14.0f * s, mn.y + 34.0f * s);
+        // 进度条：部署中为流动条，完成为满/空
+        ImVec2 bmn(mn.x + 14.0f * s, mn.y + 64.0f * s);
+        ImVec2 bmx(mx.x - 14.0f * s, mn.y + 72.0f * s);
+        FillRoundRect(dl, bmn, bmx, 4.0f * s, A(th->track));
+        if (core.deployRunning)
+        {
+            const float span = bmx.x - bmn.x;
+            const float seg = span * 0.3f;
+            float pos = fmodf((float)c->now * 0.35f, 1.3f) * span -
+                        seg;
+            FillRoundRect(dl,
+                          ImVec2(bmn.x + fmaxf(0.0f, pos), bmn.y),
+                          ImVec2(bmn.x + fminf(span, pos + seg),
+                                 bmx.y),
+                          4.0f * s, A(th->accentB));
+        }
+        else if (core.deployDone && core.deployOk)
+            FillRoundRect(dl, bmn, bmx, 4.0f * s, A(th->accentB));
+        dl->PopClipRect();
+        y += 92.0f * s + 14.0f * s;
+    }
+    {
+        static std::string confirmAction;
+        const struct { const char* text; const char* method;
+                       const char* params; int kind; } grid[10] = {
+            { "一键部署并启动云端", "cloud_deploy", "{}", 1 },
+            { "启动", "cloud_service",
+              "{\"action\":\"start\"}", 0 },
+            { "停止", "cloud_service",
+              "{\"action\":\"stop\"}", 0 },
+            { "重启", "cloud_service",
+              "{\"action\":\"restart\"}", 0 },
+            { "刷新状态", "cloud_service",
+              "{\"action\":\"status\"}", 0 },
+            { "环境修复", "confirm:cloud_repair", "{}", 0 },
+            { "下载日志", "cloud_download_log", "{}", 0 },
+            { "删除部署", "confirm:cloud_delete", "{}", 2 },
+            { "建立隧道", "toggle_tunnel", "{}", 0 },
+            { "测试连接", "cloud_test", "{}", 0 },
+        };
+        const float cellW = (width - gap * 4) / 5.0f;
+        for (int i = 0; i < 10; ++i)
+        {
+            const float bx = left + (float)(i % 5) * (cellW + gap);
+            const float by = y + (float)(i / 5) * 44.0f * s;
+            ImVec2 mn(bx, by), mx(bx + cellW, by + 38.0f * s);
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            const bool primary = grid[i].kind == 1;
+            const bool danger = grid[i].kind == 2;
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(primary ? th->accentB
+                                    : (hover ? th->rowHover
+                                             : th->chipBg)));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair),
+                            1.0f);
+            TextCentered(dl, fn->uiBold, 12.5f * s, mn, mx,
+                         A(primary ? (th->night
+                                          ? Rgba(24, 28, 34, 1.0f)
+                                          : Rgba(240, 244, 248, 1.0f))
+                                   : (danger
+                                          ? Rgba(235, 120, 120, 1.0f)
+                                          : th->ink)),
+                         grid[i].text);
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+                const std::string method = grid[i].method;
+                if (method.rfind("confirm:", 0) == 0)
+                    confirmAction = method.substr(8);
+                else
+                    send(method.c_str(), grid[i].params);
+            }
+        }
+        y += 44.0f * s * 2 + 14.0f * s;
+        // 危险操作确认弹窗
+        if (!confirmAction.empty())
+        {
+            const bool isDelete = confirmAction == "cloud_delete";
+            ImVec2 mn(pMin.x + 60.0f * s, bodyTop + 60.0f * s);
+            ImVec2 mx(pMax.x - 60.0f * s, bodyTop + 210.0f * s);
+            FillRoundRect(dl, ImVec2(pMin.x, bodyTop),
+                          ImVec2(pMax.x, bodyBot), 0,
+                          A(Rgba(0, 0, 0, 0.45f)));
+            FillRoundRectVGradient(dl, mn, mx, 14.0f * s,
+                                   A(th->glassTop), A(th->glassBot));
+            FillRoundRect(dl, mn, mx, 14.0f * s,
+                          A(th->night ? Rgba(10, 12, 16, 0.55f)
+                                      : Rgba(255, 255, 255, 0.45f)));
+            StrokeRoundRect(dl, mn, mx, 14.0f * s,
+                            A(th->glassLine), 1.0f);
+            label(isDelete ? "删除部署" : "环境修复",
+                  15.0f * s, A(th->ink), mn.x + 18.0f * s,
+                  mn.y + 16.0f * s);
+            label(isDelete
+                      ? "将停止云端服务并删除整个安装目录，"
+                        "其中的云端模型也会一并删除且不可恢复。"
+                      : "将删除云端 venv 并重新安装依赖，"
+                        "然后重启服务。",
+                  12.5f * s, A(th->ink2), mn.x + 18.0f * s,
+                  mn.y + 48.0f * s);
+            if (isDelete)
+                label(core.cloudInstallDir.c_str(), 12.5f * s,
+                      A(th->ink2), mn.x + 18.0f * s,
+                      mn.y + 70.0f * s);
+            const float btnW = (mx.x - mn.x - 46.0f * s) * 0.5f;
+            auto modalButton = [&](const char* text, float x,
+                                   bool primary, bool accept) {
+                ImVec2 bmn(x, mx.y - 54.0f * s);
+                ImVec2 bmx(x + btnW, mx.y - 16.0f * s);
+                const bool hover =
+                    ImGui::IsMouseHoveringRect(bmn, bmx);
+                FillRoundRect(dl, bmn, bmx, 10.0f * s,
+                              A(primary
+                                    ? Rgba(200, 80, 80, 1.0f)
+                                    : (hover ? th->rowHover
+                                             : th->chipBg)));
+                TextCentered(dl, fn->uiBold, 13.0f * s, bmn, bmx,
+                             A(primary
+                                   ? Rgba(255, 255, 255, 1.0f)
+                                   : th->ink),
+                             text);
+                if (hover && ImGui::IsMouseClicked(0))
+                {
+                    if (accept)
+                        send(confirmAction.c_str(), "{}");
+                    confirmAction.clear();
+                }
+            };
+            modalButton("取消", mn.x + 18.0f * s, false, false);
+            modalButton(isDelete ? "确定删除" : "继续",
+                        mn.x + 28.0f * s + btnW, true, true);
+        }
+    }
+
+    // ---- AutoDL ----
+    label("AutoDL 与日志", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    textField("autodl_token", "Token（仅本次会话）", "",
+              core.hasAutodlToken ? "已填写（重新输入可覆盖）"
+                                  : "AutoDL Token", true,
+              left, width * 0.36f, y);
+    textField("autodl_endpoint", "余额接口", core.autodlEndpoint,
+              "余额接口地址", false,
+              left + width * 0.36f + gap, width * 0.34f, y);
+    button("查询余额", left + width * 0.70f + gap * 2,
+           86.0f * s, y + 1.0f * s, false, "cloud_balance");
+    label(core.autodlBalance.c_str(), 12.5f * s, A(th->ink2),
+          left + width * 0.70f + gap * 2 + 94.0f * s,
+          y + 12.0f * s);
+    y += rowH2 + 14.0f * s;
 
     // ---- 日志 ----
     label("云端日志", 13.0f * s, A(th->ink2), left, y);

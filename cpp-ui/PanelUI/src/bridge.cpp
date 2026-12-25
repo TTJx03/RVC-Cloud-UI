@@ -554,6 +554,26 @@ struct BridgeClient::Impl
             clist("presets", snapshot.cloudPresets);
             clist("gpu_types", snapshot.gpuTypes);
             clist("log", snapshot.cloudLog);
+            cstr("autodl_endpoint", snapshot.autodlEndpoint);
+            cstr("autodl_balance", snapshot.autodlBalance);
+            cbool("has_autodl_token", snapshot.hasAutodlToken);
+            if (const Json* deploy = cloud->Find("deploy");
+                deploy && deploy->type == Json::Object)
+            {
+                auto dbool = [&deploy](const char* k, bool& out) {
+                    if (const Json* v = deploy->Find(k);
+                        v && v->type == Json::Bool)
+                        out = v->boolean;
+                };
+                dbool("running", snapshot.deployRunning);
+                dbool("done", snapshot.deployDone);
+                dbool("ok", snapshot.deployOk);
+                snapshot.deployStep = deploy->Str("step");
+                snapshot.deployMessage = deploy->Str("message");
+                if (const Json* v = deploy->Find("elapsed");
+                    v && v->type == Json::Number)
+                    snapshot.deployElapsed = (int)v->number;
+            }
             cbool("has_password", snapshot.hasPassword);
             cbool("has_token", snapshot.hasToken);
             cbool("tunnel_active", snapshot.tunnelActive);

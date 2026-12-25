@@ -81,6 +81,11 @@ struct BridgeSnapshot
     std::vector<std::string> cloudPresets, gpuTypes, cloudLog;
     bool hasPassword = false, hasToken = false, tunnelActive = false;
     std::string hostKeyHostname, hostKeyName, hostKeyFingerprint;
+    bool deployRunning = false, deployDone = false, deployOk = false;
+    int deployElapsed = 0;
+    std::string deployStep, deployMessage = "尚未部署";
+    std::string autodlEndpoint, autodlBalance = "余额: 未查询";
+    bool hasAutodlToken = false;
 };
 
 class BridgeClient

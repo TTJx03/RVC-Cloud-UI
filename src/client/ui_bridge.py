@@ -99,6 +99,10 @@ class CoreBridgeHandler:
         self._last_broadcast = 0.0
         b = self.backend
         self.cloud_log: list = []
+        self.deploy = {"running": False, "step": "",
+                       "started_at": 0.0, "done": False,
+                       "ok": False, "message": "尚未部署"}
+        self.autodl_balance = "余额: 未查询"
         self._host_key_prompt = None
         self._host_key_event = threading.Event()
         self._host_key_answer = False
@@ -262,6 +266,21 @@ class CoreBridgeHandler:
                 "tunnel_active": b.tunnel_active(),
                 "has_token": bool(s.get("server_token")),
                 "log": list(self.cloud_log),
+                "deploy": {
+                    "running": self.deploy["running"],
+                    "step": self.deploy["step"],
+                    "elapsed": int(time.monotonic()
+                                   - self.deploy["started_at"])
+                    if self.deploy["running"] else
+                    self.deploy.get("elapsed", 0),
+                    "done": self.deploy["done"],
+                    "ok": self.deploy["ok"],
+                    "message": self.deploy["message"],
+                },
+                "autodl_endpoint": str(
+                    s.get("autodl_endpoint", "")),
+                "has_autodl_token": bool(s.get("autodl_token")),
+                "autodl_balance": self.autodl_balance,
             },
             "host_key_prompt": self._host_key_prompt,
             "busy": self.busy,
@@ -403,7 +422,8 @@ class CoreBridgeHandler:
             allowed = {"cloud_host", "cloud_port", "cloud_user",
                        "cloud_password", "cloud_key_path",
                        "ssh_command", "cloud_install_dir",
-                       "server_token"}
+                       "server_token", "autodl_token",
+                       "autodl_endpoint"}
             if key not in allowed:
                 raise BridgeError("bad_params",
                                   f"未知云端字段: {key!r}")
@@ -441,8 +461,11 @@ class CoreBridgeHandler:
             self._host_key_event.set()
             return self.state()
         if method in ("cloud_test", "cloud_probe_dir",
-                      "cloud_detect_gpu", "toggle_tunnel"):
-            return self._cloud_action(method)
+                      "cloud_detect_gpu", "toggle_tunnel",
+                      "cloud_deploy", "cloud_service",
+                      "cloud_repair", "cloud_delete",
+                      "cloud_download_log", "cloud_balance"):
+            return self._cloud_action(method, params)
         if method == "connect":
             def work():
                 client = b.ensure_client()
@@ -460,7 +483,8 @@ class CoreBridgeHandler:
             return self.state()
         raise BridgeError("unknown_method", f"未知命令: {method}")
 
-    def _cloud_action(self, method):
+    def _cloud_action(self, method, params=None):
+        params = params or {}
         b = self.backend
         s = b.state
         if method == "toggle_tunnel" and b.tunnel_active():
@@ -504,6 +528,54 @@ class CoreBridgeHandler:
                     f"显卡检测: {name}, 推荐包类型: {recommended}"
                     " (已自动选中, 可手动改选)")
             return self._run_async("检测显卡", detect)
+        if method == "cloud_balance":
+            token = str(s.get("autodl_token", "")).strip()
+            endpoint = str(s.get("autodl_endpoint", "")).strip()
+
+            def balance():
+                self.autodl_balance = cloud_mod.autodl_balance(
+                    token, endpoint)
+                return self.autodl_balance
+            return self._run_async("查询 AutoDL 余额", balance)
+        install_dir = str(s.get("cloud_install_dir", "")).strip()
+        if method == "cloud_service":
+            action = str(params.get("action", ""))
+            labels = {"start": "启动服务", "stop": "停止服务",
+                      "restart": "重启服务", "status": "刷新状态"}
+            if action not in labels:
+                raise BridgeError("bad_params",
+                                  f"未知服务操作: {action!r}")
+            return self._run_async(
+                labels[action],
+                lambda: self._log_result(cloud_mod.service_action(
+                    action, install_dir=install_dir, **kwargs)))
+        if method == "cloud_repair":
+            def repair():
+                msg = cloud_mod.repair_environment(
+                    install_dir=install_dir,
+                    env_pack_url=str(
+                        s.get("cloud_env_pack_url", "")).strip(),
+                    log=lambda text: b.log.emit(text), **kwargs)
+                if "依赖验证失败" in msg or "未完全成功" in msg:
+                    msg = ("警告: 环境修复后依赖仍未就绪, "
+                           "引擎仍是直通假变声。\n" + msg)
+                return self._log_result(msg)
+            return self._run_async("环境修复", repair)
+        if method == "cloud_delete":
+            return self._run_async(
+                "删除部署",
+                lambda: self._log_result(
+                    cloud_mod.delete_deployment(
+                        install_dir=install_dir, **kwargs)))
+        if method == "cloud_download_log":
+            base = self._client_exe_dir or "."
+            path = str(Path(base) / "rvccloud-server.log")
+            return self._run_async(
+                "下载日志",
+                lambda: self._log_result(
+                    f"日志已保存到 {cloud_mod.download_log(path, install_dir=install_dir, **kwargs)}"))
+        if method == "cloud_deploy":
+            return self._cloud_deploy(kwargs, install_dir)
         # toggle_tunnel: 建立隧道 + 自动读取令牌（与 Qt 版一致）
         try:
             local_port = int(s.get("server_port") or 8765)
@@ -534,6 +606,94 @@ class CoreBridgeHandler:
             self._persist()
             return self._log_result(warning or message)
         return self._run_async("建立 SSH 隧道", establish)
+
+    def _cloud_deploy(self, kwargs, install_dir):
+        b = self.backend
+        s = b.state
+        if self.deploy["running"]:
+            raise BridgeError("busy", "正在一键部署, 请等待部署完成")
+        if not install_dir:
+            raise BridgeError(
+                "bad_params",
+                "请先填写「远程工作目录」: 选预设会预填, "
+                "也可点「探测目录」或手动填写。")
+        from client.config import normalize_gpu_type
+        gpu_type = normalize_gpu_type(s.get("gpu_type"))
+        package_url = cloud_mod.migrate_package_url(
+            s.get("cloud_package_url", ""), gpu_type)
+        env_pack_url = str(s.get("cloud_env_pack_url", "")).strip()
+        try:
+            cloud_mod.env_pack_from_url(env_pack_url)
+        except cloud_mod.CloudError as exc:
+            raise BridgeError("bad_params",
+                              f"环境包链接配置有误: {exc}")
+        self.deploy = {"running": True, "step": "连接 SSH 并准备部署",
+                       "started_at": time.monotonic(),
+                       "done": False, "ok": False,
+                       "message": "正在一键部署…"}
+
+        def deploy_log(text):
+            self.deploy["step"] = str(text)
+            b.log.emit(text)
+
+        def work():
+            try:
+                result = cloud_mod.deploy_and_start(
+                    install_dir=install_dir, gpu_type=gpu_type,
+                    package_url=package_url,
+                    env_pack_url=env_pack_url,
+                    log=deploy_log, **kwargs)
+            except Exception as exc:
+                self.deploy.update(
+                    running=False, done=True, ok=False,
+                    elapsed=int(time.monotonic()
+                                - self.deploy["started_at"]),
+                    message=f"部署失败: {exc}")
+                self._emit_state()
+                raise
+            s["server_token"] = result["token"]
+            s["server_host"] = "127.0.0.1"
+            s["server_port"] = str(result.get("port") or "8765")
+            self._on_log(f"部署完成, 状态: {result['status']}")
+            if result.get("gpu_name"):
+                self._on_log(
+                    f"显卡: {result['gpu_name']} (部署包类型: "
+                    f"{result.get('gpu_type')}, "
+                    f"{result.get('package_file')})")
+            if result.get("rvc_root"):
+                self._on_log(f"RVC 根目录: {result['rvc_root']}")
+            if result.get("deps_status"):
+                self._on_log(f"依赖状态: {result['deps_status']}")
+            if b.client is not None:
+                b.client.disconnect()
+                b.client = None
+            deps_ok = result.get("deps_ok", True)
+            # 自动建立隧道（与 Qt 版一致）
+            tunnel_note = ""
+            try:
+                if b.tunnel_active():
+                    b.tunnel.stop()
+                    b.tunnel = None
+                tunnel = cloud_mod.SSHTunnel(
+                    local_port=int(s["server_port"]),
+                    remote_port=8765, **kwargs)
+                tunnel.start()
+                b.tunnel = tunnel
+                tunnel_note = "SSH 隧道已自动建立"
+            except Exception as exc:
+                tunnel_note = f"SSH 隧道建立失败: {exc}"
+            self._persist()
+            message = ("云端服务已部署并启动, " + tunnel_note
+                       + ("" if deps_ok else
+                          " (警告: RVC 依赖未就绪, 引擎将直通"
+                          "假变声, 请点「环境修复」)"))
+            self.deploy.update(
+                running=False, done=True, ok=True,
+                elapsed=int(time.monotonic()
+                            - self.deploy["started_at"]),
+                message=message)
+            return self._log_result(message)
+        return self._run_async("一键部署并启动云端", work)
 
     def _log_result(self, message):
         if message:
