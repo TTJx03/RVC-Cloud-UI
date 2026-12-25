@@ -716,6 +716,11 @@ void UI::Row(int si, int ri, float top)
 void UI::DrawRvcBody()
 {
     const BridgeSnapshot& core = c->core;
+    // 设备下拉菜单状态（UI 对象每帧重建，用静态变量保存）
+    static int deviceMenu = -1;          // -1 关，0 麦克风，1 输出
+    static std::string deviceFilter;     // 搜索关键字
+    static float deviceMenuScroll = 0.0f;
+    static ImVec2 deviceMenuRect[2];
     const float left = pMin.x + padX;
     const float right = pMax.x - padX;
     const float width = right - left;
@@ -780,7 +785,7 @@ void UI::DrawRvcBody()
         y += segH + 20.0f * s;
     }
 
-    // ---- 设备（点击切换到下一个） ----
+    // ---- 设备（下拉列表选择） ----
     label("设备", 13.0f * s, A(th->ink2), left, y);
     {
         const char* refresh = "刷新设备";
@@ -825,17 +830,22 @@ void UI::DrawRvcBody()
             label(shown.c_str(), 12.5f * s, A(th->ink),
                   mn.x + 12.0f * s, mn.y + 19.0f * s);
             dl->PopClipRect();
-            if (hover && ImGui::IsMouseClicked(0) &&
-                boxes[i].list->size() > 1)
+            // 下拉箭头（矢量绘制，字体里没有这个字形）
             {
-                size_t idx = 0;
-                for (size_t k = 0; k < boxes[i].list->size(); ++k)
-                    if ((*boxes[i].list)[k] == *boxes[i].current) idx = k;
-                const std::string& next =
-                    (*boxes[i].list)[(idx + 1) % boxes[i].list->size()];
-                send("set_device",
-                     std::string("{\"kind\":\"") + boxes[i].kind +
-                     "\",\"label\":\"" + jsonEscape(next) + "\"}");
+                const ImVec2 c(mx.x - 16.0f * s,
+                               mn.y + devH * 0.5f);
+                dl->AddTriangleFilled(
+                    ImVec2(c.x - 5.0f * s, c.y - 3.0f * s),
+                    ImVec2(c.x + 5.0f * s, c.y - 3.0f * s),
+                    ImVec2(c.x, c.y + 4.0f * s), A(th->ink2));
+            }
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+                deviceMenu = (deviceMenu == i) ? -1 : i;
+                deviceFilter.clear();
+                deviceMenuScroll = 0.0f;
+                deviceMenuRect[0] = mn;
+                deviceMenuRect[1] = mx;
             }
         }
         y += devH + 18.0f * s;
@@ -975,8 +985,8 @@ void UI::DrawRvcBody()
                                        : th->accentB,
                         busy ? 0.55f : 1.0f));
         const char* btnText = busy ? core.busy.c_str()
-                              : (core.streaming ? "■  停止变声"
-                                                : "▶  开始变声");
+                              : (core.streaming ? "停止变声"
+                                                : "开始变声");
         TextCentered(dl, fn->uiBold, 15.0f * s, mn, mx,
                      A(core.streaming
                            ? Rgba(255, 255, 255, 1.0f)
@@ -994,10 +1004,48 @@ void UI::DrawRvcBody()
                      : "未连接服务器（开始变声时自动连接）";
         dl->PushClipRect(ImVec2(left, btnY + btnH),
                          ImVec2(right, bodyBot), true);
-        label(status.c_str(), 12.0f * s,
-              A(!core.lastError.empty() ? Rgba(248, 113, 113, 1.0f)
-                                        : th->ink2),
-              left, btnY + btnH + 8.0f * s);
+        {
+            // 状态文字按宽度折行（最多两行），小窗口也不溢出
+            const float maxW = width;
+            std::string line;
+            float lineY = btnY + btnH + 8.0f * s;
+            int lines = 0;
+            auto flush = [&]() {
+                if (line.empty() || lines >= 2) return;
+                label(line.c_str(), 12.0f * s,
+                      A(!core.lastError.empty()
+                            ? Rgba(248, 113, 113, 1.0f) : th->ink2),
+                      left, lineY);
+                lineY += 17.0f * s;
+                ++lines;
+                line.clear();
+            };
+            for (size_t i = 0; i < status.size();)
+            {
+                size_t len = 1;
+                const unsigned char ch =
+                    static_cast<unsigned char>(status[i]);
+                if (ch >= 0xF0) len = 4;
+                else if (ch >= 0xE0) len = 3;
+                else if (ch >= 0xC0) len = 2;
+                if (i + len > status.size()) len = status.size() - i;
+                const std::string next =
+                    line + status.substr(i, len);
+                if (!line.empty() &&
+                    Measure(fn->ui, 12.0f * s, next.c_str()).x > maxW)
+                {
+                    flush();
+                    if (lines >= 2) break;
+                    line = status.substr(i, len);
+                }
+                else
+                {
+                    line = next;
+                }
+                i += len;
+            }
+            flush();
+        }
         if (core.streaming)
         {
             char stats[160];
@@ -1008,9 +1056,181 @@ void UI::DrawRvcBody()
                      core.inferenceMs < 0 ? 0 : core.inferenceMs,
                      core.bufferMs, core.dropped, core.underruns);
             label(stats, 11.5f * s, A(th->ink3), left,
-                  btnY + btnH + 28.0f * s);
+                  bodyBot - 16.0f * s);
         }
         dl->PopClipRect();
+    }
+    // ---- 设备下拉菜单（覆盖层） ----
+    if (deviceMenu >= 0 && core.connected)
+    {
+        const bool isMic = deviceMenu == 0;
+        const std::vector<std::string>& list =
+            isMic ? core.inputDevices : core.outputDevices;
+        const std::string& current =
+            isMic ? core.micDevice : core.outputDevice;
+        const char* kind = isMic ? "mic" : "output";
+
+        // 键盘输入 -> 搜索关键字
+        const auto& io2 = ImGui::GetIO();
+        for (ImWchar ch : io2.InputQueueCharacters)
+        {
+            if (ch < 0x20) continue;
+            char buf[8];
+            int n = 0;
+            if (ch < 0x80) buf[n++] = (char)ch;
+            else if (ch < 0x800)
+            {
+                buf[n++] = (char)(0xC0 | (ch >> 6));
+                buf[n++] = (char)(0x80 | (ch & 0x3F));
+            }
+            else
+            {
+                buf[n++] = (char)(0xE0 | (ch >> 12));
+                buf[n++] = (char)(0x80 | ((ch >> 6) & 0x3F));
+                buf[n++] = (char)(0x80 | (ch & 0x3F));
+            }
+            deviceFilter.append(buf, (size_t)n);
+            deviceMenuScroll = 0.0f;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Backspace) &&
+            !deviceFilter.empty())
+        {
+            size_t pos = deviceFilter.size() - 1;
+            while (pos > 0 &&
+                   (static_cast<unsigned char>(deviceFilter[pos]) &
+                    0xC0) == 0x80)
+                --pos;
+            deviceFilter.resize(pos);
+            deviceMenuScroll = 0.0f;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+            deviceMenu = -1;
+
+        auto containsCI = [](const std::string& hay,
+                             const std::string& needle) {
+            if (needle.empty()) return true;
+            auto lower = [](std::string v) {
+                for (char& c : v)
+                    if (c >= 'A' && c <= 'Z') c += 32;
+                return v;
+            };
+            return lower(hay).find(lower(needle)) != std::string::npos;
+        };
+        std::vector<const std::string*> filtered;
+        for (const std::string& d : list)
+            if (containsCI(d, deviceFilter)) filtered.push_back(&d);
+
+        const float menuW = fminf(width, 560.0f * s);
+        const float rowH3 = 32.0f * s;
+        const float headH2 = 64.0f * s;
+        const float maxListH = 320.0f * s;
+        const float listH = fminf(maxListH,
+                                  rowH3 * (float)filtered.size());
+        ImVec2 mn(deviceMenuRect[0].x, deviceMenuRect[1].y + 6.0f * s);
+        if (mn.x + menuW > right) mn.x = right - menuW;
+        if (mn.y + headH2 + listH > bodyBot)
+            mn.y = deviceMenuRect[0].y - headH2 - listH - 6.0f * s;
+        ImVec2 mx(mn.x + menuW, mn.y + headH2 + listH);
+
+        FillRoundRect(dl, mn, mx, 12.0f * s,
+                      A(th->night ? Rgba(28, 32, 40, 0.98f)
+                                  : Rgba(250, 251, 253, 0.98f)));
+        StrokeRoundRect(dl, mn, mx, 12.0f * s, A(th->hair), 1.0f);
+
+        // 搜索框 + 常用筛选
+        {
+            ImVec2 smn(mn.x + 10.0f * s, mn.y + 8.0f * s);
+            ImVec2 smx(mx.x - 10.0f * s, mn.y + 34.0f * s);
+            FillRoundRect(dl, smn, smx, 8.0f * s, A(th->chipBg));
+            const std::string shown = deviceFilter.empty()
+                ? "输入关键字搜索设备…" : deviceFilter;
+            label(shown.c_str(), 12.5f * s,
+                  A(deviceFilter.empty() ? th->ink3 : th->ink),
+                  smn.x + 10.0f * s, smn.y + 5.0f * s);
+            const char* chips[] = { "全部", "WASAPI", "MME",
+                                    "DirectSound", "WDM-KS" };
+            float cx = mn.x + 10.0f * s;
+            for (const char* chip : chips)
+            {
+                const ImVec2 ext = Measure(fn->ui, 11.5f * s, chip);
+                ImVec2 cmn(cx, mn.y + 40.0f * s);
+                ImVec2 cmx(cx + ext.x + 18.0f * s, mn.y + 58.0f * s);
+                const bool active =
+                    (std::string(chip) == "全部" && deviceFilter.empty()) ||
+                    deviceFilter == chip;
+                const bool hover =
+                    ImGui::IsMouseHoveringRect(cmn, cmx);
+                FillRoundRect(dl, cmn, cmx, 7.0f * s,
+                              A(active ? th->accentB
+                                       : (hover ? th->rowHover
+                                                : th->chipBg)));
+                TextCentered(dl, fn->ui, 11.5f * s, cmn, cmx,
+                             A(active
+                                   ? (th->night
+                                          ? Rgba(24, 28, 34, 1.0f)
+                                          : Rgba(240, 244, 248, 1.0f))
+                                   : th->ink2),
+                             chip);
+                if (hover && ImGui::IsMouseClicked(0))
+                {
+                    deviceFilter =
+                        std::string(chip) == "全部" ? "" : chip;
+                    deviceMenuScroll = 0.0f;
+                }
+                cx = cmx.x + 6.0f * s;
+            }
+            char count[48];
+            snprintf(count, sizeof(count), "%zu / %zu",
+                     filtered.size(), list.size());
+            const ImVec2 ext = Measure(fn->ui, 11.5f * s, count);
+            label(count, 11.5f * s, A(th->ink3),
+                  mx.x - ext.x - 12.0f * s, mn.y + 42.0f * s);
+        }
+
+        // 列表（滚轮滚动）
+        const float listTop2 = mn.y + headH2;
+        const float limit2 =
+            fmaxf(0.0f, rowH3 * (float)filtered.size() - listH);
+        if (ImGui::IsMouseHoveringRect(mn, mx))
+            deviceMenuScroll -= io2.MouseWheel * rowH3 * 2.0f;
+        deviceMenuScroll =
+            fmaxf(0.0f, fminf(deviceMenuScroll, limit2));
+        dl->PushClipRect(ImVec2(mn.x, listTop2), mx, true);
+        for (size_t i = 0; i < filtered.size(); ++i)
+        {
+            const float top = listTop2 + rowH3 * (float)i -
+                              deviceMenuScroll;
+            if (top + rowH3 < listTop2 || top > mx.y) continue;
+            ImVec2 rmn(mn.x + 6.0f * s, top + 2.0f * s);
+            ImVec2 rmx(mx.x - 6.0f * s, top + rowH3 - 2.0f * s);
+            const bool selected = *filtered[i] == current;
+            const bool hover = ImGui::IsMouseHoveringRect(rmn, rmx);
+            if (selected || hover)
+                FillRoundRect(dl, rmn, rmx, 8.0f * s,
+                              A(selected ? th->chipBg : th->rowHover));
+            dl->PushClipRect(rmn, ImVec2(rmx.x - 8.0f * s, rmx.y),
+                             true);
+            label(filtered[i]->c_str(), 12.5f * s,
+                  A(selected ? th->ink : th->ink2),
+                  rmn.x + 10.0f * s, rmn.y + 6.0f * s);
+            dl->PopClipRect();
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+                send("set_device",
+                     std::string("{\"kind\":\"") + kind +
+                     "\",\"label\":\"" +
+                     jsonEscape(*filtered[i]) + "\"}");
+                deviceMenu = -1;
+            }
+        }
+        dl->PopClipRect();
+
+        // 点击菜单外关闭
+        if (ImGui::IsMouseClicked(0) &&
+            !ImGui::IsMouseHoveringRect(mn, mx) &&
+            !ImGui::IsMouseHoveringRect(deviceMenuRect[0],
+                                        deviceMenuRect[1]))
+            deviceMenu = -1;
     }
 }
 

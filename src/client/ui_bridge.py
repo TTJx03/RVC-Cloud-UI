@@ -272,7 +272,14 @@ class CoreBridgeHandler:
         if method in ("get_state", "refresh_models"):
             return self.state()
         if method == "refresh_devices":
-            self.status_text = b.refresh_devices()
+            note = b.refresh_devices()
+            if "失败" in note or "未安装" in note:
+                self.status_text = note
+            else:
+                self.status_text = (
+                    f"输入设备 {len(b.input_devices)} 个，"
+                    f"输出设备 {len(b.output_devices)} 个"
+                    "（优先选 WASAPI 版）")
             return self.state()
         if method == "set_mode":
             return self._set_mode(params)
