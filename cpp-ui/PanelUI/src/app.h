@@ -42,6 +42,8 @@ private:
     bool ApplyWindowShape(const WindowShape& shape);
     void LoadWindowPlacement();
     void SaveWindowPlacement();
+    void LoadSettings();
+    void SaveSettings();
     void PollSystemTheme();
 
     HINSTANCE    instance_ = nullptr;
