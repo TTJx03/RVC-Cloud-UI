@@ -116,9 +116,11 @@ bool App::Init(HINSTANCE instance)
 
     ImGui_ImplWin32_EnableDpiAwareness();
 
-    // 读取上次窗口位置和设置
+    // 读取上次窗口位置。设置必须等 state_.Init() 填好默认值之后再加载，
+    // 否则 Init() 会把刚读到的开关/滑杆值全部覆盖回默认值（这正是
+    // “设置不保存”的根因：文件写对了，启动时却被默认值冲掉，
+    // 随后定时保存又把默认值写回文件）。
     LoadWindowPlacement();
-    LoadSettings();
 
     WNDCLASSEXW wc = {};
     wc.cbSize        = sizeof(wc);
@@ -188,7 +190,8 @@ bool App::Init(HINSTANCE instance)
 
     startTime_ = ImGui::GetTime();
     state_.Init(startTime_);
-    theme_ = MakeNightTheme();
+    LoadSettings();
+    theme_ = state_.night ? MakeNightTheme() : MakeLightTheme();
 
     // 跟随系统主题时先取一次
     themePoll_ = 100;
@@ -415,6 +418,7 @@ void App::SaveWindowPlacement()
     swprintf_s(buf, L"%ld", rc.right - rc.left);  WritePrivateProfileStringW(L"window", L"w", buf, path.c_str());
     swprintf_s(buf, L"%ld", rc.bottom - rc.top);  WritePrivateProfileStringW(L"window", L"h", buf, path.c_str());
     WritePrivateProfileStringW(L"window", L"valid", L"1", path.c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -555,13 +559,16 @@ int App::Run()
         // 每秒检查一次系统主题
         PollSystemTheme();
 
-        // 定期保存设置（防止被任务管理器结束时丢失）
-        static double lastSave = 0;
-        double now = ImGui::GetTime();
-        if (now - lastSave > 2.0)
+        // 设置一变化就尽快落盘（最多每 0.25 秒写一次，拖动滑杆时不卡顿），
+        // 这样即使被任务管理器强制结束，最多丢最后 0.25 秒的改动；
+        // 没变化时不写文件，避免无谓的磁盘写入。
+        static double lastSaveCheck = 0;
+        const double now = ImGui::GetTime();
+        if (now - lastSaveCheck > 0.25)
         {
-            SaveSettings();
-            lastSave = now;
+            lastSaveCheck = now;
+            if (SettingsSnapshot() != lastSettingsSnapshot_)
+                SaveSettings();
         }
     }
     if (FAILED(renderError_))
@@ -578,22 +585,37 @@ int App::Run()
 // ---------------------------------------------------------------------------
 void App::LoadSettings()
 {
-    std::wstring path = SettingsPath();
+    const std::wstring path = SettingsPath();
     wchar_t buf[64] = {};
 
     // night theme
     GetPrivateProfileStringW(L"state", L"night", L"1", buf, 64, path.c_str());
     state_.night = (buf[0] == L'1');
 
-    // section
+    // section（钳制范围，防止 ini 被改坏后越界访问 kSections）
     GetPrivateProfileStringW(L"state", L"section", L"0", buf, 64, path.c_str());
     state_.section = _wtoi(buf);
+    if (state_.section < 0) state_.section = 0;
+    if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
+
+    // 图标栏停靠边
+    auto loadEdge = [&](const wchar_t* key, RailEdge fallback) {
+        GetPrivateProfileStringW(L"state", key, L"", buf, 64, path.c_str());
+        if (!buf[0]) return fallback;
+        const int v = _wtoi(buf);
+        return (v >= 0 && v <= 3) ? static_cast<RailEdge>(v) : fallback;
+    };
+    state_.verticalEdge   = loadEdge(L"verticalEdge", RailEdge::Left);
+    state_.horizontalEdge = loadEdge(L"horizontalEdge", RailEdge::Top);
 
     // rows
     for (int si = 0; si < kSectionCount; ++si)
     {
         for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
         {
+            const RowDef& d = kSections[si].rows[ri];
+            if (d.kind != RowKind::Toggle && d.kind != RowKind::Slider) continue;
+
             wchar_t key[32];
             swprintf_s(key, L"r%d_%d_b", si, ri);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
@@ -602,9 +624,13 @@ void App::LoadSettings()
             swprintf_s(key, L"r%d_%d_f", si, ri);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
             if (buf[0]) state_.rows[si][ri].f = (float)_wtof(buf);
+            if (d.kind == RowKind::Slider)
+            {
+                if (state_.rows[si][ri].f < d.min) state_.rows[si][ri].f = d.min;
+                if (state_.rows[si][ri].f > d.max) state_.rows[si][ri].f = d.max;
+            }
 
             // sync ref values
-            const RowDef& d = kSections[si].rows[ri];
             if (d.ref != Ref::None)
             {
                 if (d.kind == RowKind::Toggle) state_.SetRefBool(d.ref, state_.rows[si][ri].b);
@@ -614,30 +640,88 @@ void App::LoadSettings()
             state_.rows[si][ri].slider = {state_.rows[si][ri].f, state_.rows[si][ri].f};
         }
     }
+
+    state_.displayedScale = state_.uiScale;
+    state_.previousEdge = state_.rows[S_LAYOUT][2].b ? state_.horizontalEdge
+                                                     : state_.verticalEdge;
+    settingsReady_ = true;
+    lastSettingsSnapshot_ = SettingsSnapshot();
+}
+
+// 当前所有可持久化设置的快照。保存与“是否有变化”的判断共用同一份
+// 取值逻辑，保证 ref 绑定的开关/滑杆（如雪花、减弱动态、模糊半径）
+// 存的是全局状态的当前值，而不是行上可能过期的副本。
+std::string App::SettingsSnapshot()
+{
+    char buf[128];
+    std::string out;
+    out.reserve(1024);
+    snprintf(buf, sizeof(buf), "night=%d;section=%d;vEdge=%d;hEdge=%d;",
+             state_.night ? 1 : 0, state_.section,
+             static_cast<int>(state_.verticalEdge),
+             static_cast<int>(state_.horizontalEdge));
+    out += buf;
+    for (int si = 0; si < kSectionCount; ++si)
+    {
+        for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
+        {
+            const RowDef& d = kSections[si].rows[ri];
+            if (d.kind != RowKind::Toggle && d.kind != RowKind::Slider) continue;
+            const bool b = (d.kind == RowKind::Toggle && d.ref != Ref::None)
+                               ? state_.RefBool(d.ref, si, ri)
+                               : state_.rows[si][ri].b;
+            const float f = (d.kind == RowKind::Slider)
+                                ? state_.RefFloat(d.ref, si, ri)
+                                : state_.rows[si][ri].f;
+            snprintf(buf, sizeof(buf), "%d_%d=%d,%.4f;", si, ri, b ? 1 : 0, f);
+            out += buf;
+        }
+    }
+    return out;
 }
 
 void App::SaveSettings()
 {
-    std::wstring path = SettingsPath();
+    if (!settingsReady_) return;
+    const std::wstring path = SettingsPath();
     wchar_t buf[64];
 
     WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
     swprintf_s(buf, L"%d", state_.section);
     WritePrivateProfileStringW(L"state", L"section", buf, path.c_str());
+    swprintf_s(buf, L"%d", static_cast<int>(state_.verticalEdge));
+    WritePrivateProfileStringW(L"state", L"verticalEdge", buf, path.c_str());
+    swprintf_s(buf, L"%d", static_cast<int>(state_.horizontalEdge));
+    WritePrivateProfileStringW(L"state", L"horizontalEdge", buf, path.c_str());
 
     for (int si = 0; si < kSectionCount; ++si)
     {
         for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
         {
+            const RowDef& d = kSections[si].rows[ri];
+            if (d.kind != RowKind::Toggle && d.kind != RowKind::Slider) continue;
+
+            const bool b = (d.kind == RowKind::Toggle && d.ref != Ref::None)
+                               ? state_.RefBool(d.ref, si, ri)
+                               : state_.rows[si][ri].b;
+            const float f = (d.kind == RowKind::Slider)
+                                ? state_.RefFloat(d.ref, si, ri)
+                                : state_.rows[si][ri].f;
+
             wchar_t key[32];
             swprintf_s(key, L"r%d_%d_b", si, ri);
-            WritePrivateProfileStringW(L"rows", key, state_.rows[si][ri].b ? L"1" : L"0", path.c_str());
+            WritePrivateProfileStringW(L"rows", key, b ? L"1" : L"0", path.c_str());
 
             swprintf_s(key, L"r%d_%d_f", si, ri);
-            swprintf_s(buf, L"%.4f", state_.rows[si][ri].f);
+            swprintf_s(buf, L"%.4f", f);
             WritePrivateProfileStringW(L"rows", key, buf, path.c_str());
         }
     }
+
+    // WritePrivateProfileString 会缓存写入；传空参数强制刷盘，
+    // 否则进程被强制结束时缓存里的改动可能还没落到文件上。
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    lastSettingsSnapshot_ = SettingsSnapshot();
 }
 
 void App::Shutdown()

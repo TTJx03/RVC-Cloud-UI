@@ -11,7 +11,8 @@ namespace panel {
 enum class RailEdge { Left, Right, Top, Bottom };
 inline constexpr int kThemeButton = kSectionCount;
 inline constexpr int kRailSideButton = kThemeButton + 1;
-inline constexpr int kRailButtonCount = kRailSideButton + 1;
+inline constexpr int kRailCloseButton = kRailSideButton + 1;
+inline constexpr int kRailButtonCount = kRailCloseButton + 1;
 
 // 点击波纹
 struct Ripple

@@ -353,6 +353,7 @@ void UI::DrawRail()
     {
         const bool isTheme = i == kThemeButton;
         const bool isSide = i == kRailSideButton;
+        const bool isClose = i == kRailCloseButton;
         const bool active = i == st->section;
         const float along = metrics.endPadding + metrics.button*0.5f + i*(metrics.button+metrics.gap)
                             + (i >= kSectionCount ? metrics.groupGap : 0);
@@ -427,13 +428,32 @@ void UI::DrawRail()
             FillRoundRect(dl, ImVec2(c0.x - 5*k, y), ImVec2(c0.x + 5*k, y + 2*k), k, A(th->accentA));
         }
 
-        const IconId themeIcon = th->night ? IconId::Sun : IconId::Moon;
-        const IconId sideIcon = railHoriz ? IconId::ArrowsVertical : IconId::ArrowsHorizontal;
-        const IconId icon = isTheme ? themeIcon : (isSide ? sideIcon : kSections[i].icon);
-        ImU32 iconCol = active ? A(th->ink) : A(LerpColor(th->railIcon, th->ink, hv));
-        DrawIcon(dl, icon, c0, 17.0f * k * scale, iconCol);
+        if (isClose)
+        {
+            // 关闭按钮是图标栏的最后一个正式按钮（见 kRailCloseButton），
+            // 因此 Length() 会为它预留独立位置，不再与方向切换按钮重叠。
+            if (hovered)
+                FillRoundRect(dl, bmn, bmx, 10.0f * k, A(Rgba(230, 90, 90, 0.18f)));
+            const float r = 5.5f * k;
+            const ImU32 col = hovered ? A(Rgba(230, 90, 90, 1.0f)) : A(th->railIcon);
+            dl->AddLine(ImVec2(c0.x - r, c0.y - r), ImVec2(c0.x + r, c0.y + r), col, 1.5f * k);
+            dl->AddLine(ImVec2(c0.x + r, c0.y - r), ImVec2(c0.x - r, c0.y + r), col, 1.5f * k);
+        }
+        else
+        {
+            const IconId themeIcon = th->night ? IconId::Sun : IconId::Moon;
+            const IconId sideIcon = railHoriz ? IconId::ArrowsVertical : IconId::ArrowsHorizontal;
+            const IconId icon = isTheme ? themeIcon : (isSide ? sideIcon : kSections[i].icon);
+            ImU32 iconCol = active ? A(th->ink) : A(LerpColor(th->railIcon, th->ink, hv));
+            DrawIcon(dl, icon, c0, 17.0f * k * scale, iconCol);
+        }
 
-        if (clicked && isSide)
+        if (clicked && isClose)
+        {
+            st->SpawnRipple(io.MousePos, mn, mx);
+            requestQuit = true;
+        }
+        else if (clicked && isSide)
         {
             if (railHoriz)
                 st->horizontalEdge = dock == RailEdge::Top ? RailEdge::Bottom : RailEdge::Top;
@@ -444,36 +464,6 @@ void UI::DrawRail()
         {
             st->SpawnRipple(io.MousePos, mn, mx);
             if (!isTheme) SelectSection(i);
-        }
-    }
-
-    // 底部关闭按钮（跟其他图标栏按钮同风格）
-    {
-        const float btnS = metrics.button * k;
-        const float along = metrics.Length() - metrics.endPadding - metrics.button * 0.5f;
-        const ImVec2 c0 = onRail(along * k, 0);
-        const ImVec2 mn(c0.x - btnS * 0.5f, c0.y - btnS * 0.5f);
-        const ImVec2 mx(c0.x + btnS * 0.5f, c0.y + btnS * 0.5f);
-
-        ImGui::SetCursorScreenPos(mn);
-        ImGui::InvisibleButton("##rail_close", ImVec2(btnS, btnS));
-        bool hovered = ImGui::IsItemHovered();
-        bool clicked = ImGui::IsItemClicked();
-        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-
-        if (hovered)
-            FillRoundRect(dl, mn, mx, 10.0f * k, A(th->railHover, 0.8f));
-
-        // 画一个 X
-        float r = 5.5f * k;
-        ImU32 col = hovered ? A(Rgba(230, 90, 90, 1.0f)) : A(th->railIcon);
-        dl->AddLine(ImVec2(c0.x - r, c0.y - r), ImVec2(c0.x + r, c0.y + r), col, 1.5f * k);
-        dl->AddLine(ImVec2(c0.x + r, c0.y - r), ImVec2(c0.x - r, c0.y + r), col, 1.5f * k);
-
-        if (clicked)
-        {
-            st->SpawnRipple(io.MousePos, mn, mx);
-            requestQuit = true;
         }
     }
 }
@@ -653,8 +643,8 @@ void UI::Row(int si, int ri, float top)
         if (clicked)
         {
             on = !on;
+            rt.b = on;  // 与 ref 状态保持同步，持久化时读到的才是当前值
             if (def.ref != Ref::None) st->SetRefBool(def.ref, on);
-            else                      rt.b = on;
             const ImVec2 mouse = ImGui::GetIO().MousePos;
             rt.rippleOffset = ImVec2((mouse.x - a.x) / sw, (mouse.y - a.y) / sh);
             rt.rippleTime = c->now;
@@ -830,7 +820,8 @@ void UI::DrawTooltip()
         const char* moveLabel = railHoriz ? (dock == RailEdge::Top ? "移到底部" : "移到顶部")
                                           : (dock == RailEdge::Left ? "移到右侧" : "移到左侧");
         const char* label = button == kThemeButton ? themeLabel :
-                            button == kRailSideButton ? moveLabel : kSections[button].label;
+                            button == kRailSideButton ? moveLabel :
+                            button == kRailCloseButton ? "关闭" : kSections[button].label;
         const float fs = 12.0f * s;
         const float w = Measure(fn->ui, fs, label).x + 20.0f * s;
         const float h = 30.0f * s;
@@ -905,6 +896,8 @@ void UI::HandleKeys()
                     st->rows[si][ri].knob = df.b ? 1.0f : 0.0f;
                 }
             }
+            st->snowOn = true;
+            st->reduceMotion = false;
             return;
         }
     }

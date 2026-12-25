@@ -4,6 +4,7 @@
 #pragma once
 
 #include <windows.h>
+#include <string>
 #include <d3d11.h>
 #include <dcomp.h>
 #include <wrl/client.h>
@@ -44,6 +45,7 @@ private:
     void SaveWindowPlacement();
     void LoadSettings();
     void SaveSettings();
+    std::string SettingsSnapshot();
     void PollSystemTheme();
 
     HINSTANCE    instance_ = nullptr;
@@ -76,6 +78,8 @@ private:
     float headerBottom_ = 0.0f;
 
     int   themePoll_ = 0;
+    bool  settingsReady_ = false;
+    std::string lastSettingsSnapshot_;
     bool  ready_ = false;
     bool  quit_ = false;
     double startTime_ = 0.0;
