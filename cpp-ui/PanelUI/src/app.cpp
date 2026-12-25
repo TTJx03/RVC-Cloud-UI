@@ -196,6 +196,11 @@ bool App::Init(HINSTANCE instance)
     // 跟随系统主题时先取一次
     themePoll_ = 100;
     PollSystemTheme();
+
+    // 连接 Python 核心（后台线程自动重连，核心没启动时界面照常可用，
+    // 页脚会显示未连接状态）。
+    bridge_.Start();
+
     ready_ = true;
     RenderFrame();
     if (FAILED(renderError_)) return false;
@@ -481,6 +486,11 @@ void App::RenderFrame()
     fc.blurMix   = blurMix;
     fc.noiseTex  = state_.rows[S_LOOK][3].b ? backdrop_.Noise() : 0;
     fc.hoverLight = backdrop_.HoverLight();
+    {
+        const BridgeSnapshot core = bridge_.Snapshot();
+        fc.coreConnected = core.connected;
+        fc.coreSummary   = core.summary;
+    }
     POINT cursor;
     if (GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor))
         fc.proximityCursor = ImVec2((float)cursor.x, (float)cursor.y);
@@ -727,6 +737,7 @@ void App::SaveSettings()
 void App::Shutdown()
 {
     ready_ = false;
+    bridge_.Stop();
     SaveWindowPlacement();
     SaveSettings();
 

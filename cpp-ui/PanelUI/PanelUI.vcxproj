@@ -114,6 +114,7 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app.cpp" />
+    <ClCompile Include="src\bridge.cpp" />
     <ClCompile Include="src\backdrop.cpp" />
     <ClCompile Include="src\windowblur.cpp" />
     <ClCompile Include="src\themereveal.cpp" />
@@ -130,6 +131,7 @@
 
   <ItemGroup>
     <ClInclude Include="src\app.h" />
+    <ClInclude Include="src\bridge.h" />
     <ClInclude Include="src\backdrop.h" />
     <ClInclude Include="src\windowblur.h" />
     <ClInclude Include="src\themereveal.h" />

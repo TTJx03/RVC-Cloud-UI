@@ -19,6 +19,7 @@
 #include "themereveal.h"
 #include "panel.h"
 #include "paneltilt.h"
+#include "bridge.h"
 
 namespace panel {
 
@@ -69,6 +70,7 @@ private:
     Backdrop  backdrop_;
     WindowBlur windowBlur_;
     ThemeReveal themeReveal_;
+    BridgeClient bridge_;
     SliderTransition blurTransition_{kDefaultBlurRadius, kDefaultBlurRadius};
     PanelTilt panelTilt_;
     bool hasWindowBlur_ = false;

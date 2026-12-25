@@ -764,13 +764,31 @@ void UI::DrawFoot()
                       ImDrawFlags_RoundCornersBottom);
     dl->AddLine(ImVec2(pMin.x, top), ImVec2(pMax.x, top), A(th->hair), 1.0f);
 
-    if (!st->rows[S_DATA][2].b) return;
-    constexpr char prefix[] = "个人主页：LNate.cn，UI原作者：";
     const float size = st->rows[S_DATA][5].f * s;
-    const ImVec2 extent = Measure(fn->ui, size, prefix);
-    const ImVec2 pos(pMin.x + padX, top + (footH - extent.y) * 0.5f);
-    Text(dl, fn->ui, size, pos, A(th->ink2), prefix);
-    Text(dl, fn->uiBold, size, ImVec2(pos.x + extent.x, pos.y), A(th->ink2), "万宸舟");
+    if (st->rows[S_DATA][2].b)
+    {
+        constexpr char prefix[] = "个人主页：LNate.cn，UI原作者：";
+        const ImVec2 extent = Measure(fn->ui, size, prefix);
+        const ImVec2 pos(pMin.x + padX, top + (footH - extent.y) * 0.5f);
+        Text(dl, fn->ui, size, pos, A(th->ink2), prefix);
+        Text(dl, fn->uiBold, size, ImVec2(pos.x + extent.x, pos.y), A(th->ink2), "万宸舟");
+    }
+
+    // 右侧：Python 核心桥接状态（功能状态，不受“底部提示语”开关影响）
+    {
+        const char* label = c->coreConnected && !c->coreSummary.empty()
+                                ? c->coreSummary.c_str()
+                                : "核心未连接（等待 Python）";
+        const ImVec2 extent = Measure(fn->ui, size, label);
+        const float dotR = 3.5f * s;
+        const float right = pMax.x - padX;
+        const ImVec2 pos(right - extent.x, top + (footH - extent.y) * 0.5f);
+        const ImVec2 dot(pos.x - dotR - 7.0f * s, top + footH * 0.5f);
+        const ImU32 dotCol = c->coreConnected ? Rgba(74, 222, 128, 1.0f)
+                                              : Rgba(248, 113, 113, 0.9f);
+        dl->AddCircleFilled(dot, dotR, A(dotCol), 24);
+        Text(dl, fn->ui, size, pos, A(th->ink2), label);
+    }
 }
 
 // ------------------------------------------------------------------ 波纹

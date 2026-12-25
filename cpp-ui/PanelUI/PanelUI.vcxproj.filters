@@ -21,6 +21,7 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="src\app.cpp"><Filter>src</Filter></ClCompile>
+    <ClCompile Include="src\bridge.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="src\backdrop.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="src\windowblur.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="src\themereveal.cpp"><Filter>src</Filter></ClCompile>
@@ -36,6 +37,7 @@
 
   <ItemGroup>
     <ClInclude Include="src\app.h"><Filter>src</Filter></ClInclude>
+    <ClInclude Include="src\bridge.h"><Filter>src</Filter></ClInclude>
     <ClInclude Include="src\backdrop.h"><Filter>src</Filter></ClInclude>
     <ClInclude Include="src\windowblur.h"><Filter>src</Filter></ClInclude>
     <ClInclude Include="src\themereveal.h"><Filter>src</Filter></ClInclude>

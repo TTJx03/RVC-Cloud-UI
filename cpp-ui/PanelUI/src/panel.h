@@ -10,6 +10,7 @@
 #include "snow.h"
 #include <array>
 #include <cfloat>
+#include <string>
 
 namespace panel {
 
@@ -93,6 +94,10 @@ struct FrameCtx
     WindowShape shape;
     float headerBottom = 0.0f;
     float panelVisibility = 0.0f;
+
+    // Python 核心桥接状态（页脚显示，见 bridge.h）
+    bool        coreConnected = false;
+    std::string coreSummary;
 };
 
 // 绘制一帧界面；返回 true 表示请求退出
