@@ -38,11 +38,12 @@ import json
 import os
 import socket
 import socketserver
+import sys
 import threading
 from pathlib import Path
 
 from client.config import (
-    PARAM_DEFS, app_base_dir, clamp_params, load_config, save_config,
+    PARAM_DEFS, clamp_params, load_config, save_config,
 )
 
 PROTOCOL_VERSION = 1
@@ -93,23 +94,34 @@ class CoreBridgeHandler:
         self._config_loader = config_loader
         self._config_saver = config_saver
         self._lock = threading.Lock()
+        # PanelUI 在 hello 里报上自己的 exe 目录；模型文件夹建在
+        # exe 旁边（与 RVCCloud 打包版一致），不往 C 盘用户目录塞。
+        self._client_exe_dir = ""
 
     # -- models --------------------------------------------------------
-    @staticmethod
-    def _models_dir(cfg: dict) -> Path:
+    def _models_dir(self, cfg: dict) -> Path:
         raw = str(cfg.get("local_models_dir") or "").strip()
         if raw:
-            return Path(raw).expanduser()
-        # Same default as client_qt.adapter.Backend.
-        return app_base_dir().parent / "RVCCloudModels"
+            configured = Path(raw).expanduser()
+            # 旧默认是 ~/RVCCloudModels（C 盘用户目录）。配置里存的
+            # 若正是这个旧默认，视为未自定义，改走 exe 旁边的目录；
+            # 用户真正改过的自定义路径保持不变。
+            old_default = Path.home() / "RVCCloudModels"
+            if configured.resolve() != old_default.resolve():
+                return configured
+        if self._client_exe_dir:
+            return Path(self._client_exe_dir) / "RVCCloudModels"
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).parent / "RVCCloudModels"
+        # 源码联调且 UI 还没报 exe 目录时，用仓库根目录。
+        return Path(__file__).resolve().parents[2] / "RVCCloudModels"
 
     def local_models(self, cfg: dict) -> list:
         """Group .pth/.index files by stem, like Backend.local_models."""
         directory = self._models_dir(cfg)
         entries: dict = {}
         try:
-            # 与 Backend.local_models 一致：目录不存在就建好，
-            # 用户不用手动创建 C:\Users\<user>\RVCCloudModels。
+            # 目录不存在就建好，用户不用手动创建。
             directory.mkdir(parents=True, exist_ok=True)
             paths = sorted(directory.iterdir())
         except OSError:
@@ -165,6 +177,7 @@ class CoreBridgeHandler:
         with self._lock:
             cfg = dict(self._config_loader())
             cfg.update(changes)
+            cfg["local_models_dir"] = str(self._models_dir(cfg))
             self._config_saver(cfg)
         return self.state()
 
@@ -202,13 +215,15 @@ class CoreBridgeHandler:
                 f"本地模型目录里没有 {name!r}, 请先刷新模型列表")
         return self._update_config(current_model=name)
 
-    @staticmethod
-    def _hello(params: dict) -> dict:
+    def _hello(self, params: dict) -> dict:
         protocol = params.get("protocol")
         if protocol != PROTOCOL_VERSION:
             raise BridgeError(
                 "unsupported_protocol",
                 f"协议版本不匹配: UI={protocol!r} 核心={PROTOCOL_VERSION}")
+        exe_dir = str(params.get("exe_dir", "")).strip()
+        if exe_dir and len(exe_dir) < 1024:
+            self._client_exe_dir = exe_dir
         return {
             "protocol": PROTOCOL_VERSION,
             "app_version": APP_VERSION,

@@ -185,6 +185,26 @@ class TestUiBridge(unittest.TestCase):
             self.assertFalse(reply["ok"])
             self.assertEqual(reply["error"]["code"], "model_not_found")
 
+    def test_models_dir_next_to_exe_and_auto_created(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            # 配置里是旧默认 ~/RVCCloudModels，应被忽略，
+            # 改用 hello 里报的 exe 目录，并自动创建文件夹。
+            SAVED["local_models_dir"] = str(
+                Path.home() / "RVCCloudModels")
+            client = BridgeClient(self.start_server())
+            self.addCleanup(client.close)
+            SAVED["local_models_dir"] = str(
+                Path.home() / "RVCCloudModels")
+            reply = client.call(1, "hello", {
+                "protocol": PROTOCOL_VERSION, "client": "PanelUI",
+                "exe_dir": tmp})
+            self.assertTrue(reply["ok"], reply)
+            state = client.read()["data"]
+            expected = Path(tmp) / "RVCCloudModels"
+            self.assertEqual(state["local_models_dir"], str(expected))
+            self.assertTrue(expected.is_dir())
+
     def test_non_loopback_bind_rejected(self):
         with self.assertRaises(ValueError):
             UiBridgeServer(("0.0.0.0", 0),

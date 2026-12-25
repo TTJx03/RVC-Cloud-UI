@@ -74,6 +74,36 @@ std::string EnvOr(const char* name, const char* fallback)
 #endif
 }
 
+// 本进程 exe 所在目录（UTF-8）。模型文件夹建在 exe 旁边，
+// 与 RVCCloud 打包版一致，不往 C 盘用户目录塞。
+std::string ExeDirUtf8()
+{
+#ifdef _WIN32
+    wchar_t path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    std::wstring wide(path, n);
+    const size_t slash = wide.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) wide.resize(slash);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                          (int)wide.size(), nullptr, 0,
+                                          nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string out((size_t)bytes, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(),
+                        out.data(), bytes, nullptr, nullptr);
+    return out;
+#else
+    char path[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) return {};
+    std::string out(path, (size_t)n);
+    const size_t slash = out.find_last_of('/');
+    if (slash != std::string::npos) out.resize(slash);
+    return out;
+#endif
+}
+
 // 把字符串转义成 JSON 字符串内容（不含外层引号）。
 std::string JsonEscape(const std::string& in)
 {
@@ -417,6 +447,7 @@ struct BridgeClient::Impl
 
         const std::string helloParams =
             "{\"protocol\":1,\"client\":\"PanelUI\",\"client_version\":\"0.3\""
+            ",\"exe_dir\":\"" + JsonEscape(ExeDirUtf8()) + "\""
             ",\"token\":\"" + JsonEscape(token) + "\"}";
         bool ok = request("hello", helloParams) &&
                   request("get_state", "{}");
