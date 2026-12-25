@@ -880,7 +880,7 @@ void UI::DrawRvcBody()
     }
     if (allModels.empty())
     {
-        label("本地模型目录为空，把 .pth / .index 放进下面目录后点刷新：",
+        label("本地模型目录为空，把 .pth 放进下面目录后点刷新：",
               13.0f * s, A(th->ink2), left, y);
         label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3),
               left, y + 22.0f * s);
@@ -1105,39 +1105,7 @@ void UI::DrawRvcBody()
             isMic ? core.micDevice : core.outputDevice;
         const char* kind = isMic ? "mic" : "output";
 
-        // 键盘输入 -> 搜索关键字
         const auto& io2 = ImGui::GetIO();
-        for (ImWchar ch : io2.InputQueueCharacters)
-        {
-            if (ch < 0x20) continue;
-            char buf[8];
-            int n = 0;
-            if (ch < 0x80) buf[n++] = (char)ch;
-            else if (ch < 0x800)
-            {
-                buf[n++] = (char)(0xC0 | (ch >> 6));
-                buf[n++] = (char)(0x80 | (ch & 0x3F));
-            }
-            else
-            {
-                buf[n++] = (char)(0xE0 | (ch >> 12));
-                buf[n++] = (char)(0x80 | ((ch >> 6) & 0x3F));
-                buf[n++] = (char)(0x80 | (ch & 0x3F));
-            }
-            deviceFilter.append(buf, (size_t)n);
-            deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_Backspace) &&
-            !deviceFilter.empty())
-        {
-            size_t pos = deviceFilter.size() - 1;
-            while (pos > 0 &&
-                   (static_cast<unsigned char>(deviceFilter[pos]) &
-                    0xC0) == 0x80)
-                --pos;
-            deviceFilter.resize(pos);
-            deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
-        }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape))
             deviceMenu = -1;
 
@@ -1157,7 +1125,7 @@ void UI::DrawRvcBody()
 
         const float menuW = fminf(width, 560.0f * s);
         const float rowH3 = 32.0f * s;
-        const float headH2 = 64.0f * s;
+        const float headH2 = 38.0f * s;
         // 菜单限高且完全收在面板内：优先在框下方展开，
         // 下方不够且上方更宽敞时向上展开，高度按可用空间收缩。
         const float spaceBelow = bodyBot - deviceMenuRect[1].y - 12.0f * s;
@@ -1179,36 +1147,29 @@ void UI::DrawRvcBody()
                      fminf(mn.y, bodyBot - headH2 - listH - 6.0f * s));
         ImVec2 mx(mn.x + menuW, mn.y + headH2 + listH);
 
-        // 与面板一致的玻璃风格：渐变 + 描边 + 柔和阴影
-        FillRoundRect(dl, ImVec2(mn.x, mn.y + 6.0f * s),
-                      ImVec2(mx.x, mx.y + 6.0f * s), 14.0f * s,
-                      A(Rgba(0, 0, 0, th->night ? 0.35f : 0.16f)));
+        // 继承面板玻璃视觉：同一套渐变（半透，能透出面板的
+        // 模糊背景与星光），无阴影，顶部一条内高光。
         FillRoundRectVGradient(dl, mn, mx, 14.0f * s,
                                A(th->glassTop), A(th->glassBot));
-        // 玻璃渐变偏透，叠一层实底保证列表可读
         FillRoundRect(dl, mn, mx, 14.0f * s,
-                      A(th->night ? Rgba(24, 28, 36, 0.88f)
-                                  : Rgba(248, 250, 252, 0.90f)));
+                      A(th->night ? Rgba(10, 12, 16, 0.42f)
+                                  : Rgba(255, 255, 255, 0.30f)));
         StrokeRoundRect(dl, mn, mx, 14.0f * s, A(th->glassLine), 1.0f);
+        dl->AddLine(ImVec2(mn.x + 14.0f * s, mn.y + 1.0f),
+                    ImVec2(mx.x - 14.0f * s, mn.y + 1.0f),
+                    A(Rgba(255, 255, 255, th->night ? 0.10f : 0.45f)),
+                    1.0f);
 
-        // 搜索框 + 常用筛选
+        // 设备筛选标签（无搜索框）
         {
-            ImVec2 smn(mn.x + 10.0f * s, mn.y + 8.0f * s);
-            ImVec2 smx(mx.x - 10.0f * s, mn.y + 34.0f * s);
-            FillRoundRect(dl, smn, smx, 8.0f * s, A(th->chipBg));
-            const std::string shown = deviceFilter.empty()
-                ? "输入关键字搜索设备…" : deviceFilter;
-            label(shown.c_str(), 12.5f * s,
-                  A(deviceFilter.empty() ? th->ink3 : th->ink),
-                  smn.x + 10.0f * s, smn.y + 5.0f * s);
             const char* chips[] = { "全部", "WASAPI", "MME",
                                     "DirectSound", "WDM-KS" };
             float cx = mn.x + 10.0f * s;
             for (const char* chip : chips)
             {
                 const ImVec2 ext = Measure(fn->ui, 11.5f * s, chip);
-                ImVec2 cmn(cx, mn.y + 40.0f * s);
-                ImVec2 cmx(cx + ext.x + 18.0f * s, mn.y + 58.0f * s);
+                ImVec2 cmn(cx, mn.y + 10.0f * s);
+                ImVec2 cmx(cx + ext.x + 18.0f * s, mn.y + 28.0f * s);
                 const bool active =
                     (std::string(chip) == "全部" && deviceFilter.empty()) ||
                     deviceFilter == chip;
@@ -1238,7 +1199,7 @@ void UI::DrawRvcBody()
                      filtered.size(), list.size());
             const ImVec2 ext = Measure(fn->ui, 11.5f * s, count);
             label(count, 11.5f * s, A(th->ink3),
-                  mx.x - ext.x - 12.0f * s, mn.y + 42.0f * s);
+                  mx.x - ext.x - 12.0f * s, mn.y + 12.0f * s);
         }
 
         // 列表滚动：仅菜单展开且鼠标在菜单内时滚轮滚动，
