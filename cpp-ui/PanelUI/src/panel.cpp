@@ -550,6 +550,26 @@ void UI::DrawHead()
         right -= w + 9.0f * s;
     }
 
+    // 关闭按钮（最右上角）
+    {
+        float btn = 28.0f * s;
+        ImVec2 mn(pMax.x - padX - btn, pMin.y + 14.0f * s);
+        ImVec2 mx(mn.x + btn, mn.y + btn);
+        ImGui::SetCursorScreenPos(mn);
+        ImGui::InvisibleButton("##close", ImVec2(btn, btn));
+        bool hovered = ImGui::IsItemHovered();
+        bool clicked = ImGui::IsItemClicked();
+        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        float k = hovered ? 1.0f : 0.55f;
+        ImU32 col = A(hovered ? Rgba(220, 80, 80, 0.9f) : th->ink3, k);
+        float cx = (mn.x + mx.x) * 0.5f;
+        float cy = (mn.y + mx.y) * 0.5f;
+        float r = 5.0f * s;
+        dl->AddLine(ImVec2(cx - r, cy - r), ImVec2(cx + r, cy + r), col, 1.6f * s);
+        dl->AddLine(ImVec2(cx + r, cy - r), ImVec2(cx - r, cy + r), col, 1.6f * s);
+        if (clicked) requestQuit = true;
+    }
+
     // 分隔线
     dl->AddLine(ImVec2(pMin.x, pMin.y + headH), ImVec2(pMax.x, pMin.y + headH),
                 A(th->hair), 1.0f);
