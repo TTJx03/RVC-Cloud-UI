@@ -46,6 +46,16 @@ std::wstring PlacementPath()
     return dir + L"\\window.ini";
 }
 
+std::wstring SettingsPath()
+{
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::wstring dir = (n > 0) ? std::wstring(buf, n) : std::wstring(L".");
+    dir += L"\\PanelUI";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\settings.ini";
+}
+
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     static bool sizing = false;
@@ -106,8 +116,9 @@ bool App::Init(HINSTANCE instance)
 
     ImGui_ImplWin32_EnableDpiAwareness();
 
-    // 读取上次窗口位置
+    // 读取上次窗口位置和设置
     LoadWindowPlacement();
+    LoadSettings();
 
     WNDCLASSEXW wc = {};
     wc.cbSize        = sizeof(wc);
@@ -554,10 +565,77 @@ int App::Run()
     return 0;
 }
 
+
+// ---------------------------------------------------------------------------
+void App::LoadSettings()
+{
+    std::wstring path = SettingsPath();
+    wchar_t buf[64] = {};
+
+    // night theme
+    GetPrivateProfileStringW(L"state", L"night", L"1", buf, 64, path.c_str());
+    state_.night = (buf[0] == L'1');
+
+    // section
+    GetPrivateProfileStringW(L"state", L"section", L"0", buf, 64, path.c_str());
+    state_.section = _wtoi(buf);
+
+    // rows
+    for (int si = 0; si < kSectionCount; ++si)
+    {
+        for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
+        {
+            wchar_t key[32];
+            swprintf_s(key, L"r%d_%d_b", si, ri);
+            GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
+            if (buf[0]) state_.rows[si][ri].b = (buf[0] == L'1');
+
+            swprintf_s(key, L"r%d_%d_f", si, ri);
+            GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
+            if (buf[0]) state_.rows[si][ri].f = (float)_wtof(buf);
+
+            // sync ref values
+            const RowDef& d = kSections[si].rows[ri];
+            if (d.ref != Ref::None)
+            {
+                if (d.kind == RowKind::Toggle) state_.SetRefBool(d.ref, state_.rows[si][ri].b);
+                else                           state_.SetRefFloat(d.ref, state_.rows[si][ri].f);
+            }
+            state_.rows[si][ri].knob = state_.rows[si][ri].b ? 1.0f : 0.0f;
+            state_.rows[si][ri].slider = {state_.rows[si][ri].f, state_.rows[si][ri].f};
+        }
+    }
+}
+
+void App::SaveSettings()
+{
+    std::wstring path = SettingsPath();
+    wchar_t buf[64];
+
+    WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
+    swprintf_s(buf, L"%d", state_.section);
+    WritePrivateProfileStringW(L"state", L"section", buf, path.c_str());
+
+    for (int si = 0; si < kSectionCount; ++si)
+    {
+        for (int ri = 0; ri < kSections[si].RowCount(); ++ri)
+        {
+            wchar_t key[32];
+            swprintf_s(key, L"r%d_%d_b", si, ri);
+            WritePrivateProfileStringW(L"rows", key, state_.rows[si][ri].b ? L"1" : L"0", path.c_str());
+
+            swprintf_s(key, L"r%d_%d_f", si, ri);
+            swprintf_s(buf, L"%.4f", state_.rows[si][ri].f);
+            WritePrivateProfileStringW(L"rows", key, buf, path.c_str());
+        }
+    }
+}
+
 void App::Shutdown()
 {
     ready_ = false;
     SaveWindowPlacement();
+    SaveSettings();
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
