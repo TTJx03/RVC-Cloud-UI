@@ -86,6 +86,33 @@ PARAM_BY_KEY: Dict[str, dict] = {p["key"]: p for p in PARAM_DEFS}
 WIRE_INPUT_SAMPLE_RATE = 16000
 WIRE_OUTPUT_SAMPLE_RATE = 32000
 
+# 效果机架定义（与 Qt 版 window.py FX_DEFS 一致）：RVC 推理后执行，
+# 默认全关。params: (key, label, min, max, default, unit)
+FX_DEFS = [
+    ("deesser", "齿音抑制", [("amount", "抑制强度", 0, 100, 30, "%")]),
+    ("eq", "三段人声 EQ", [("low_cut_hz", "低切", 20, 250, 80, "Hz"),
+                           ("presence_db", "明晰 3.2k", -6, 6, 0, "dB"),
+                           ("high_shelf_db", "高频 6.5k", -12, 6, 0, "dB")]),
+    ("compressor", "轻压缩", [("threshold_db", "阈值", -36, 0, -18, "dB"),
+                              ("ratio", "压缩比", 1, 8, 2.5, ":1"),
+                              ("makeup_db", "补偿", 0, 12, 2, "dB")]),
+    ("limiter", "软限幅", [("ceiling_db", "天花板", -6, -0.3, -0.5, "dB")]),
+]
+
+
+def fx_state(params):
+    """补齐效果机架默认值，返回可直接下发的 fx 字典。"""
+    fx = params.get("fx") if isinstance(params, dict) else None
+    fx = dict(fx) if isinstance(fx, dict) else {}
+    for name, _label, defs in FX_DEFS:
+        node = dict(fx.get(name) or {})
+        node.setdefault("enabled", False)
+        for key, _l, _mn, _mx, default, _u in defs:
+            node.setdefault(key, default)
+        fx[name] = node
+    return fx
+
+
 F0_METHODS = ["pm", "rmvpe", "fcpe"]
 PRECISION_MODES = ["auto", "fp16", "fp32"]
 DEFAULT_PRECISION_MODE = "auto"

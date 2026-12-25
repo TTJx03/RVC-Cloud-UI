@@ -29,6 +29,18 @@ struct BridgeParamDef
     double min = 0, max = 1, step = 0.01, def = 0;
 };
 
+struct BridgeFxParam
+{
+    std::string key, label, unit;
+    double min = 0, max = 1, def = 0, value = 0;
+};
+struct BridgeFx
+{
+    std::string name, label;
+    bool enabled = false;
+    std::vector<BridgeFxParam> params;
+};
+
 struct BridgeSnapshot
 {
     bool        connected = false;
@@ -62,6 +74,7 @@ struct BridgeSnapshot
     std::vector<std::string> presetNames;
     bool        wasapiExclusive = false;
     bool        articulation = false;
+    std::vector<BridgeFx> fx;
 };
 
 class BridgeClient

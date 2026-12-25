@@ -1303,8 +1303,12 @@ void UI::DrawParamsBody()
             if (def.page == page) h += rowH2;
         return h;
     };
-    contentH += pageHeight("basic") + rowH2 + 10.0f * s
-              + 44.0f * s + 16.0f * s;
+    contentH += pageHeight("basic") + rowH2 + 10.0f * s;
+    // 效果机架：标题 + 预设行 + 每效果开关行与参数滑杆
+    contentH += 30.0f * s + 38.0f * s;
+    for (const auto& fx : core.fx)
+        contentH += rowH2 * (1.0f + (float)fx.params.size());
+    contentH += 44.0f * s + 16.0f * s;
     if (advancedOpen)
         contentH += pageHeight("rvc") + pageHeight("streaming");
     const float limit = fmaxf(0.0f, contentH - bodyH);
@@ -1523,6 +1527,142 @@ void UI::DrawParamsBody()
               core.wasapiExclusive, "set_wasapi");
     y += 10.0f * s;
 
+
+    // ---- 效果机架（RVC 推理后执行，默认全关）----
+    label(core.mode == "local"
+              ? "效果机架（RVC 推理后，本地服务执行，默认全关）"
+              : "效果机架（RVC 推理后，云端执行，默认全关）",
+          13.0f * s, A(th->ink2), left, y + 4.0f * s);
+    y += 30.0f * s;
+    {
+        const struct { const char* label; const char* preset; }
+            fxPresets[3] = { { "极简原声", "minimal" },
+                             { "连麦清透", "clear" },
+                             { "全部关闭", "off" } };
+        float cx = left;
+        for (const auto& preset : fxPresets)
+        {
+            const ImVec2 ext = Measure(fn->ui, 12.5f * s, preset.label);
+            ImVec2 mn(cx, y), mx(cx + ext.x + 24.0f * s, y + 30.0f * s);
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 9.0f * s,
+                          A(hover ? th->rowHover : th->chipBg));
+            StrokeRoundRect(dl, mn, mx, 9.0f * s, A(th->hair), 1.0f);
+            TextCentered(dl, fn->ui, 12.5f * s, mn, mx, A(th->ink),
+                         preset.label);
+            if (hover && ImGui::IsMouseClicked(0))
+                send("fx_preset",
+                     std::string("{\"preset\":\"") + preset.preset +
+                         "\"}");
+            cx = mx.x + 8.0f * s;
+        }
+        y += 38.0f * s;
+    }
+    for (const BridgeFx& fx : core.fx)
+    {
+        // 效果开关行
+        {
+            ImVec2 mn(left, y), mx(right, y + rowH2 - 6.0f * s);
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(hover ? th->rowHover : th->chipBg, 0.55f));
+            label(fx.label.c_str(), 13.5f * s, A(th->ink),
+                  mn.x + 14.0f * s, mn.y + 13.0f * s);
+            ImVec2 tmn(mx.x - 58.0f * s, mn.y + 11.0f * s);
+            ImVec2 tmx(mx.x - 14.0f * s, mn.y + 35.0f * s);
+            FillRoundRect(dl, tmn, tmx, 12.0f * s,
+                          A(fx.enabled ? th->accentB : th->track));
+            dl->AddCircleFilled(
+                ImVec2(fx.enabled ? tmx.x - 12.0f * s
+                                  : tmn.x + 12.0f * s,
+                       (tmn.y + tmx.y) * 0.5f),
+                9.0f * s, A(Rgba(255, 255, 255, 1.0f)));
+            if (hover && ImGui::IsMouseClicked(0))
+                send("set_fx",
+                     "{\"name\":\"" + fx.name +
+                         "\",\"key\":\"enabled\",\"value\":" +
+                         (fx.enabled ? "false" : "true") + "}");
+            y += rowH2;
+        }
+        // 效果参数滑杆（关时变淡，仍可预调）
+        for (const BridgeFxParam& param : fx.params)
+        {
+            const std::string dragId = "fx:" + fx.name + "." + param.key;
+            const bool dragging = dragKey == dragId;
+            double value = dragging ? dragValue : param.value;
+            ImVec2 mn(left, y), mx(right, y + rowH2 - 6.0f * s);
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            const float dim = fx.enabled ? 1.0f : 0.55f;
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(hover || dragging ? th->rowHover
+                                              : th->chipBg,
+                            0.40f));
+            label((fx.label + " · " + param.label).c_str(),
+                  13.0f * s, A(th->ink, dim),
+                  mn.x + 14.0f * s, mn.y + 7.0f * s);
+            char shown[64];
+            snprintf(shown, sizeof(shown), "%g%s", value,
+                     param.unit.c_str());
+            const ImVec2 vext = Measure(fn->ui, 12.0f * s, shown);
+            ImVec2 vmn(mx.x - vext.x - 30.0f * s, mn.y + 6.0f * s);
+            ImVec2 vmx(mx.x - 10.0f * s, mn.y + 26.0f * s);
+            FillRoundRect(dl, vmn, vmx, 7.0f * s, A(th->chipBg));
+            TextCentered(dl, fn->ui, 12.0f * s, vmn, vmx,
+                         A(th->ink2, dim), shown);
+            const float trackX0 = mn.x + 14.0f * s;
+            const float trackX1 = mx.x - 14.0f * s;
+            const float trackY = mn.y + 36.0f * s;
+            const float t = param.max > param.min
+                ? (float)((value - param.min) / (param.max - param.min))
+                : 0.0f;
+            FillRoundRect(dl, ImVec2(trackX0, trackY - 2.5f * s),
+                          ImVec2(trackX1, trackY + 2.5f * s),
+                          2.5f * s, A(th->track, dim));
+            FillRoundRect(dl, ImVec2(trackX0, trackY - 2.5f * s),
+                          ImVec2(trackX0 + (trackX1 - trackX0) * t,
+                                 trackY + 2.5f * s),
+                          2.5f * s, A(th->accentB, dim));
+            dl->AddCircleFilled(
+                ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY),
+                (dragging ? 9.0f : 7.5f) * s,
+                A(Rgba(255, 255, 255, 1.0f), dim));
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+                dragKey = dragId;
+                dragValue = value;
+            }
+            if (dragging)
+            {
+                auto sendFx = [&]() {
+                    char params[224];
+                    snprintf(params, sizeof(params),
+                             "{\"name\":\"%s\",\"key\":\"%s\","
+                             "\"value\":%.3f}",
+                             fx.name.c_str(), param.key.c_str(),
+                             dragValue);
+                    send("set_fx", params);
+                };
+                if (io.MouseDown[0])
+                {
+                    const float nt = Saturate(
+                        (io.MousePos.x - trackX0) / (trackX1 - trackX0));
+                    dragValue = param.min + nt * (param.max - param.min);
+                    if (c->now - lastSent > 0.15)
+                    {
+                        lastSent = c->now;
+                        sendFx();
+                    }
+                }
+                else
+                {
+                    sendFx();
+                    dragKey.clear();
+                }
+            }
+            y += rowH2;
+        }
+    }
+
     // ---- 高级模式（RVC 参数 + 流式高级，默认收起）----
     {
         ImVec2 mn(left, y), mx(right, y + 38.0f * s);
@@ -1541,11 +1681,18 @@ void UI::DrawParamsBody()
                 ImVec2(c.x - 3.0f * s, c.y - 5.0f * s),
                 ImVec2(c.x - 3.0f * s, c.y + 5.0f * s),
                 ImVec2(c.x + 4.0f * s, c.y), A(th->ink2));
-        label("高级模式", 13.5f * s, A(th->ink),
-              mn.x + 36.0f * s, mn.y + 10.0f * s);
-        label("RVC 参数与流式高级，调错可能导致无声或音质变差",
-              11.5f * s, A(th->ink2, 0.88f),
-              mn.x + 110.0f * s, mn.y + 11.0f * s);
+        {
+            const ImVec2 tExt = Measure(fn->ui, 13.5f * s, "高级模式");
+            label("高级模式", 13.5f * s, A(th->ink),
+                  mn.x + 36.0f * s,
+                  mn.y + (38.0f * s - tExt.y) * 0.5f);
+            const char* hint =
+                "RVC 参数与流式高级，调错可能导致无声或音质变差";
+            const ImVec2 hExt = Measure(fn->ui, 11.5f * s, hint);
+            label(hint, 11.5f * s, A(th->ink2, 0.88f),
+                  mn.x + 110.0f * s,
+                  mn.y + (38.0f * s - hExt.y) * 0.5f);
+        }
         if (hover && ImGui::IsMouseClicked(0))
             advancedOpen = !advancedOpen;
         y += 44.0f * s;

@@ -476,6 +476,48 @@ struct BridgeClient::Impl
                     snapshot.precisionMode = value.str;
             }
         }
+        if (const Json* defs = state->Find("fx_defs");
+            defs && defs->type == Json::Array)
+        {
+            const Json* fxValues = state->Find("fx");
+            snapshot.fx.clear();
+            for (const Json& d : defs->items)
+            {
+                BridgeFx fx;
+                fx.name = d.Str("name");
+                fx.label = d.Str("label");
+                const Json* node = fxValues ? fxValues->Find(fx.name.c_str())
+                                            : nullptr;
+                if (node)
+                    if (const Json* e = node->Find("enabled");
+                        e && e->type == Json::Bool)
+                        fx.enabled = e->boolean;
+                if (const Json* ps = d.Find("params");
+                    ps && ps->type == Json::Array)
+                    for (const Json& pd : ps->items)
+                    {
+                        BridgeFxParam param;
+                        param.key = pd.Str("key");
+                        param.label = pd.Str("label");
+                        param.unit = pd.Str("unit");
+                        auto num = [&pd](const char* k, double& out) {
+                            if (const Json* v = pd.Find(k);
+                                v && v->type == Json::Number)
+                                out = v->number;
+                        };
+                        num("min", param.min); num("max", param.max);
+                        num("default", param.def);
+                        param.value = param.def;
+                        if (node)
+                            if (const Json* v = node->Find(param.key.c_str());
+                                v && v->type == Json::Number)
+                                param.value = v->number;
+                        fx.params.push_back(std::move(param));
+                    }
+                if (!fx.name.empty())
+                    snapshot.fx.push_back(std::move(fx));
+            }
+        }
         if (const Json* stats = state->Find("stats");
             stats && stats->type == Json::Object)
         {

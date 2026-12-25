@@ -43,8 +43,8 @@ import time
 from pathlib import Path
 
 from client.config import (
-    F0_METHODS, PARAM_DEFS, PRECISION_MODES, PRESET_NAMES,
-    apply_preset, clamp_params, load_config, save_config,
+    F0_METHODS, FX_DEFS, PARAM_DEFS, PRECISION_MODES, PRESET_NAMES,
+    apply_preset, clamp_params, fx_state, load_config, save_config,
 )
 from client.service import Backend
 
@@ -210,6 +210,13 @@ class CoreBridgeHandler:
             "f0_methods": F0_METHODS,
             "precision_modes": PRECISION_MODES,
             "preset_names": PRESET_NAMES,
+            "fx": fx_state(params),
+            "fx_defs": [
+                {"name": name, "label": label,
+                 "params": [{"key": k, "label": l, "min": mn, "max": mx,
+                             "default": d, "unit": u}
+                            for k, l, mn, mx, d, u in defs]}
+                for name, label, defs in FX_DEFS],
             "models": local,
             "remote_models": remote,
             "current_model": str(s.get("current_model") or "") or None,
@@ -318,6 +325,31 @@ class CoreBridgeHandler:
             if not isinstance(values, dict):
                 raise BridgeError("bad_params", "set_params 需要 values 对象")
             return self._set_params(values)
+        if method == "set_fx":
+            name = str(params.get("name", ""))
+            key = str(params.get("key", ""))
+            fx = fx_state(s.get("params", {}))
+            if name not in fx or key not in fx[name]:
+                raise BridgeError("bad_params",
+                                  f"未知效果参数: {name}.{key}")
+            fx[name][key] = params.get("value")
+            return self._set_params({"fx": fx})
+        if method == "fx_preset":
+            preset = str(params.get("preset", ""))
+            if preset not in ("minimal", "clear", "off"):
+                raise BridgeError("bad_params",
+                                  f"未知效果预设: {preset!r}")
+            fx = fx_state(s.get("params", {}))
+            for node in fx.values():
+                node["enabled"] = False
+            if preset == "minimal":
+                fx["deesser"].update(enabled=True, amount=30)
+                fx["limiter"].update(enabled=True, ceiling_db=-0.5)
+            elif preset == "clear":
+                fx["compressor"].update(enabled=True, threshold_db=-18,
+                                        ratio=2.5, makeup_db=2)
+                fx["limiter"].update(enabled=True, ceiling_db=-0.5)
+            return self._set_params({"fx": fx})
         if method == "apply_preset":
             name = str(params.get("name", ""))
             if name not in PRESET_NAMES:
