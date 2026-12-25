@@ -75,6 +75,7 @@ struct UI
     void DrawRail();
     void DrawHead();
     void DrawBody();
+    void DrawRvcBody();
     void DrawFoot();
     void DrawRipples();
     void DrawTooltip();
@@ -709,9 +710,190 @@ void UI::Row(int si, int ri, float top)
     }
 }
 
+// ------------------------------------------------------------------ 变声页
+// 模式切换 + 模型列表，数据来自 Python 核心（bridge 快照），
+// 点击通过 bridge 命令写回核心并持久化到同一份 config.json。
+void UI::DrawRvcBody()
+{
+    const BridgeSnapshot& core = c->core;
+    const float left = pMin.x + padX;
+    const float right = pMax.x - padX;
+    const float width = right - left;
+    float y = bodyTop + 18.0f * s;
+
+    auto label = [&](const char* text, float size, ImU32 col, float x, float top) {
+        Text(dl, fn->ui, size, ImVec2(x, top), col, text);
+    };
+    auto jsonEscape = [](const std::string& in) {
+        std::string out;
+        for (char ch : in)
+        {
+            if (ch == '"' || ch == '\\') out += '\\';
+            out += ch;
+        }
+        return out;
+    };
+    auto send = [&](const char* method, const std::string& params) {
+        if (c->bridge) c->bridge->SendCommand(method, params);
+    };
+
+    // ---- 运行模式 ----
+    label("运行模式", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    {
+        const float segH = 38.0f * s;
+        const float segW = (width - 10.0f * s) * 0.5f;
+        struct ModeBtn { const char* id; const char* text; const char* desc; };
+        const ModeBtn modes[2] = {
+            { "cloud", "云端模式", "推理在云端 GPU" },
+            { "local", "本地模式", "推理在本机 RVC 包" },
+        };
+        for (int i = 0; i < 2; ++i)
+        {
+            ImVec2 mn(left + i * (segW + 10.0f * s), y);
+            ImVec2 mx(mn.x + segW, y + segH);
+            const bool selected = core.connected && core.mode == modes[i].id;
+            const bool hover = core.connected &&
+                               ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(selected ? th->accentB
+                                     : (hover ? th->rowHover : th->chipBg)));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s,
+                            A(selected ? th->accentB : th->hair), 1.0f);
+            const ImU32 ink = selected ? th->accentInk : th->ink;
+            const ImU32 sub = selected ? th->accentInk : th->ink2;
+            TextCentered(dl, fn->uiBold, 14.0f * s,
+                         ImVec2(mn.x, mn.y + 3.0f * s),
+                         ImVec2(mx.x, mn.y + segH * 0.58f), A(ink),
+                         modes[i].text);
+            TextCentered(dl, fn->ui, 11.0f * s,
+                         ImVec2(mn.x, mn.y + segH * 0.52f),
+                         ImVec2(mx.x, mx.y - 2.0f * s), A(sub),
+                         modes[i].desc);
+            if (hover && ImGui::IsMouseClicked(0) && !selected)
+                send("set_mode",
+                     std::string("{\"mode\":\"") + modes[i].id + "\"}");
+        }
+        y += segH + 20.0f * s;
+    }
+
+    // ---- 模型列表头 ----
+    label("模型", 13.0f * s, A(th->ink2), left, y);
+    {
+        const char* refresh = "刷新";
+        const ImVec2 extent = Measure(fn->ui, 12.0f * s, refresh);
+        ImVec2 mn(right - extent.x - 20.0f * s, y - 3.0f * s);
+        ImVec2 mx(right, y + extent.y + 5.0f * s);
+        const bool hover = core.connected &&
+                           ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 8.0f * s,
+                      A(hover ? th->rowHover : th->chipBg));
+        TextCentered(dl, fn->ui, 12.0f * s, mn, mx, A(th->ink2), refresh);
+        if (hover && ImGui::IsMouseClicked(0))
+            send("refresh_models", "{}");
+    }
+    y += 26.0f * s;
+
+    if (!core.connected)
+    {
+        label("核心未连接：先启动 Python 桥接（cd src 后 py -m client.ui_bridge）",
+              13.0f * s, A(th->ink2), left, y);
+        return;
+    }
+    if (core.models.empty())
+    {
+        label("本地模型目录为空，把 .pth / .index 放进下面目录后点刷新：",
+              13.0f * s, A(th->ink2), left, y);
+        y += 22.0f * s;
+        label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3), left, y);
+        return;
+    }
+
+    // ---- 模型行（可滚轮滚动） ----
+    const float rowH2 = 46.0f * s;
+    const float listTop = y;
+    const float listBot = bodyBot - 10.0f * s;
+    const float content = rowH2 * (float)core.models.size();
+    const float limit = fmaxf(0.0f, content - (listBot - listTop));
+    float& offset = st->scroll[S_RVC];
+    float& target = st->scrollTarget[S_RVC];
+    const auto& io = ImGui::GetIO();
+    if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, listTop),
+                                   ImVec2(pMax.x, listBot)) &&
+        !io.MouseDown[0])
+        target -= io.MouseWheel * rowH2 * 1.25f;
+    target = fmaxf(0.0f, fminf(target, limit));
+    offset = st->reduceMotion ? target : Approach(offset, target, 22, c->dt);
+    if (fabsf(offset - target) < 0.05f) offset = target;
+
+    dl->PushClipRect(ImVec2(pMin.x, listTop), ImVec2(pMax.x, listBot), true);
+    for (size_t i = 0; i < core.models.size(); ++i)
+    {
+        const BridgeModel& model = core.models[i];
+        const float top = listTop + rowH2 * (float)i - offset;
+        if (top + rowH2 < listTop || top > listBot) continue;
+        ImVec2 mn(left, top + 3.0f * s);
+        ImVec2 mx(right, top + rowH2 - 3.0f * s);
+        const bool selected = model.name == core.currentModel;
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(selected ? th->chipBg
+                                 : (hover ? th->rowHover : th->chipBg),
+                        selected || hover ? 1.0f : 0.45f));
+        if (selected)
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->accentB), 1.2f);
+
+        const float nameSize = 14.0f * s;
+        const ImVec2 nameExtent = Measure(fn->uiBold, nameSize,
+                                          model.name.c_str());
+        Text(dl, fn->uiBold, nameSize,
+             ImVec2(mn.x + 14.0f * s,
+                    mn.y + ((mx.y - mn.y) - nameExtent.y) * 0.5f),
+             A(th->ink), model.name.c_str());
+
+        char meta[96];
+        if (model.size >= 1024 * 1024)
+            snprintf(meta, sizeof(meta), "%s · %.1f MB",
+                     model.source.c_str(),
+                     (double)model.size / (1024.0 * 1024.0));
+        else
+            snprintf(meta, sizeof(meta), "%s · %.1f KB",
+                     model.source.c_str(), (double)model.size / 1024.0);
+        const ImVec2 metaExtent = Measure(fn->ui, 12.0f * s, meta);
+        float metaRight = mx.x - 14.0f * s;
+        if (selected)
+        {
+            const char* badge = "已选择";
+            const ImVec2 badgeExtent = Measure(fn->ui, 11.0f * s, badge);
+            ImVec2 bmn(metaRight - badgeExtent.x - 16.0f * s,
+                       mn.y + ((mx.y - mn.y) - badgeExtent.y) * 0.5f - 3.0f * s);
+            ImVec2 bmx(metaRight,
+                       mn.y + ((mx.y - mn.y) + badgeExtent.y) * 0.5f + 3.0f * s);
+            FillRoundRect(dl, bmn, bmx, 7.0f * s, A(th->accentB));
+            TextCentered(dl, fn->ui, 11.0f * s, bmn, bmx,
+                         A(th->accentInk), badge);
+            metaRight = bmn.x - 10.0f * s;
+        }
+        Text(dl, fn->ui, 12.0f * s,
+             ImVec2(metaRight - metaExtent.x,
+                    mn.y + ((mx.y - mn.y) - metaExtent.y) * 0.5f),
+             A(th->ink2), meta);
+
+        if (hover && ImGui::IsMouseClicked(0) && !selected)
+            send("select_model", "{\"name\":\"" +
+                 jsonEscape(model.name) + "\"}");
+    }
+    dl->PopClipRect();
+
+    if (!core.lastError.empty())
+        label(core.lastError.c_str(), 12.0f * s, A(Rgba(248, 113, 113, 1.0f)),
+              left, listBot - 18.0f * s);
+}
+
 void UI::DrawBody()
 {
     if (s <= 0 || bodyH <= 0) return;
+    if (st->section == S_RVC) { DrawRvcBody(); return; }
     const int rowCount = kSections[st->section].RowCount();
     const int slots = st->section == S_GENERAL ? 7 : rowCount;
     const float density = (st->rows[S_LAYOUT][0].b ? 0.80f : 1.0f) * st->rows[S_LAYOUT][3].f / 44;
@@ -776,15 +958,15 @@ void UI::DrawFoot()
 
     // 右侧：Python 核心桥接状态（功能状态，不受“底部提示语”开关影响）
     {
-        const char* label = c->coreConnected && !c->coreSummary.empty()
-                                ? c->coreSummary.c_str()
+        const char* label = c->core.connected && !c->core.summary.empty()
+                                ? c->core.summary.c_str()
                                 : "核心未连接（等待 Python）";
         const ImVec2 extent = Measure(fn->ui, size, label);
         const float dotR = 3.5f * s;
         const float right = pMax.x - padX;
         const ImVec2 pos(right - extent.x, top + (footH - extent.y) * 0.5f);
         const ImVec2 dot(pos.x - dotR - 7.0f * s, top + footH * 0.5f);
-        const ImU32 dotCol = c->coreConnected ? Rgba(74, 222, 128, 1.0f)
+        const ImU32 dotCol = c->core.connected ? Rgba(74, 222, 128, 1.0f)
                                               : Rgba(248, 113, 113, 0.9f);
         dl->AddCircleFilled(dot, dotR, A(dotCol), 24);
         Text(dl, fn->ui, size, pos, A(th->ink2), label);

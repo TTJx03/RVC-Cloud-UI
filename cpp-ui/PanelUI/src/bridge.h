@@ -3,19 +3,34 @@
 //
 //  协议见 docs/cpp-ui-bridge.md：回环 TCP + NDJSON（一行一个 JSON）。
 //  本类在后台线程维护连接（自动重连、定时 ping），UI 线程只读
-//  Snapshot()，永远不被网络阻塞。
+//  Snapshot() 并通过 SendCommand() 投递命令，永远不被网络阻塞。
 // ============================================================================
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace panel {
+
+struct BridgeModel
+{
+    std::string name;
+    std::string source;    // 本地 / 云端
+    std::string state;     // 本地可用 / 使用中 …
+    std::int64_t size = 0; // 字节
+};
 
 struct BridgeSnapshot
 {
     bool        connected = false;
-    std::string summary;   // Python 端给出的状态摘要（UTF-8），供页脚显示
+    std::string summary;       // 页脚状态摘要（UTF-8）
+    std::string mode;          // cloud / local
+    std::string currentModel;  // 已选择的模型名（空 = 未选择）
+    std::string lastError;     // 最近一次命令错误（空 = 无）
+    std::string localModelsDir;
+    std::vector<BridgeModel> models;
 };
 
 class BridgeClient
@@ -33,6 +48,11 @@ public:
     void Stop();
 
     BridgeSnapshot Snapshot() const;
+
+    // 投递一条命令（paramsJson 为 JSON 对象文本，如 {"mode":"local"}）。
+    // 未连接时直接丢弃并返回 false，避免重连后突然执行旧点击。
+    bool SendCommand(const std::string& method,
+                     const std::string& paramsJson);
 
 private:
     struct Impl;

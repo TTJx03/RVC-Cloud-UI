@@ -8,6 +8,7 @@
 #include "fonts.h"
 #include "state.h"
 #include "snow.h"
+#include "bridge.h"
 #include <array>
 #include <cfloat>
 #include <string>
@@ -95,9 +96,9 @@ struct FrameCtx
     float headerBottom = 0.0f;
     float panelVisibility = 0.0f;
 
-    // Python 核心桥接状态（页脚显示，见 bridge.h）
-    bool        coreConnected = false;
-    std::string coreSummary;
+    // Python 核心桥接状态与命令通道（见 bridge.h）
+    BridgeSnapshot core;
+    BridgeClient*  bridge = nullptr;
 };
 
 // 绘制一帧界面；返回 true 表示请求退出

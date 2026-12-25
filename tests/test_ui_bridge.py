@@ -12,8 +12,11 @@ from client.ui_bridge import (  # noqa: E402
 )
 
 
+SAVED = {}
+
+
 def fake_config():
-    return {
+    cfg = {
         "mode": "local",
         "server_host": "127.0.0.1",
         "server_port": 8765,
@@ -24,6 +27,14 @@ def fake_config():
         "params": {"pitch_semitones": 3, "f0_method": "fcpe",
                    "precision_mode": "fp16"},
     }
+    cfg.update(SAVED)
+    return cfg
+
+
+def fake_save(cfg):
+    SAVED.clear()
+    SAVED.update(cfg)
+    return Path("/tmp/fake-config.json")
 
 
 class BridgeClient:
@@ -49,7 +60,9 @@ class BridgeClient:
 
 class TestUiBridge(unittest.TestCase):
     def start_server(self, token=""):
-        handler = CoreBridgeHandler(config_loader=fake_config)
+        SAVED.clear()
+        handler = CoreBridgeHandler(config_loader=fake_config,
+                                    config_saver=fake_save)
         server = UiBridgeServer(("127.0.0.1", 0), handler=handler,
                                 token=token)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -132,6 +145,45 @@ class TestUiBridge(unittest.TestCase):
         self.addCleanup(good.close)
         state = self.hello(good, token="s3cret-token")
         self.assertEqual(state["mode"], "local")
+
+    def test_set_mode_and_select_model_persist(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp)
+            (models / "guanguanV1.pth").write_bytes(b"x" * 2048)
+            (models / "guanguanV1.index").write_bytes(b"y" * 512)
+            (models / "other.pth").write_bytes(b"z")
+            SAVED["local_models_dir"] = str(models)
+
+            client = BridgeClient(self.start_server())
+            self.addCleanup(client.close)
+            # start_server cleared SAVED; restore the models dir.
+            SAVED["local_models_dir"] = str(models)
+            state = self.hello(client)
+            names = [m["name"] for m in state["models"]]
+            self.assertEqual(names, ["guanguanV1", "other"])
+            self.assertEqual(state["models"][0]["size"], 2560)
+            self.assertIsNone(state["current_model"])
+
+            reply = client.call(2, "set_mode", {"mode": "cloud"})
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["mode"], "cloud")
+            self.assertEqual(SAVED["mode"], "cloud")
+
+            reply = client.call(3, "set_mode", {"mode": "mars"})
+            self.assertFalse(reply["ok"])
+            self.assertEqual(reply["error"]["code"], "bad_params")
+
+            reply = client.call(4, "select_model",
+                                {"name": "guanguanV1"})
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["current_model"],
+                             "guanguanV1")
+            self.assertEqual(SAVED["current_model"], "guanguanV1")
+
+            reply = client.call(5, "select_model", {"name": "nope"})
+            self.assertFalse(reply["ok"])
+            self.assertEqual(reply["error"]["code"], "model_not_found")
 
     def test_non_loopback_bind_rejected(self):
         with self.assertRaises(ValueError):

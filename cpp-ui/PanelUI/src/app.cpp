@@ -486,11 +486,8 @@ void App::RenderFrame()
     fc.blurMix   = blurMix;
     fc.noiseTex  = state_.rows[S_LOOK][3].b ? backdrop_.Noise() : 0;
     fc.hoverLight = backdrop_.HoverLight();
-    {
-        const BridgeSnapshot core = bridge_.Snapshot();
-        fc.coreConnected = core.connected;
-        fc.coreSummary   = core.summary;
-    }
+    fc.core   = bridge_.Snapshot();
+    fc.bridge = &bridge_;
     POINT cursor;
     if (GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor))
         fc.proximityCursor = ImVec2((float)cursor.x, (float)cursor.y);
@@ -602,9 +599,15 @@ void App::LoadSettings()
     GetPrivateProfileStringW(L"state", L"night", L"1", buf, 64, path.c_str());
     state_.night = (buf[0] == L'1');
 
+    // 设置格式版本：v2 起第 0 页是变声页，旧版的 section/行号
+    // 整体后移一位，加载时做一次迁移，避免旧设置串到别的分组。
+    GetPrivateProfileStringW(L"state", L"version", L"1", buf, 64, path.c_str());
+    const int settingsVersion = _wtoi(buf);
+    const int sectionShift = settingsVersion < 2 ? 1 : 0;
+
     // section（钳制范围，防止 ini 被改坏后越界访问 kSections）
     GetPrivateProfileStringW(L"state", L"section", L"0", buf, 64, path.c_str());
-    state_.section = _wtoi(buf);
+    state_.section = _wtoi(buf) + sectionShift;
     if (state_.section < 0) state_.section = 0;
     if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
 
@@ -626,12 +629,14 @@ void App::LoadSettings()
             const RowDef& d = kSections[si].rows[ri];
             if (d.kind != RowKind::Toggle && d.kind != RowKind::Slider) continue;
 
+            const int storedSi = si - sectionShift;
+            if (storedSi < 0) continue;
             wchar_t key[32];
-            swprintf_s(key, L"r%d_%d_b", si, ri);
+            swprintf_s(key, L"r%d_%d_b", storedSi, ri);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
             if (buf[0]) state_.rows[si][ri].b = (buf[0] == L'1');
 
-            swprintf_s(key, L"r%d_%d_f", si, ri);
+            swprintf_s(key, L"r%d_%d_f", storedSi, ri);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
             if (buf[0]) state_.rows[si][ri].f = (float)_wtof(buf);
             if (d.kind == RowKind::Slider)
@@ -696,6 +701,7 @@ void App::SaveSettings()
     const std::wstring path = SettingsPath();
     wchar_t buf[64];
 
+    WritePrivateProfileStringW(L"state", L"version", L"2", path.c_str());
     WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
     swprintf_s(buf, L"%d", state_.section);
     WritePrivateProfileStringW(L"state", L"section", buf, path.c_str());

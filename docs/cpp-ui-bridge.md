@@ -27,7 +27,12 @@ Python 继续拥有推理、音频、设备、云端部署等全部核心逻辑�
 - 连接后第一条命令必须是 `hello`，携带 `protocol`（当前为 1）、
   `client`，以及启动时配置了 token 时的 `token`。
 - `hello` 成功后服务端立即推送一条 `state` 事件，UI 可直接渲染。
-- 当前命令：`hello` / `ping` / `get_state`。
+- 当前命令：`hello` / `ping` / `get_state` / `refresh_models` /
+  `set_mode`（`{"mode":"cloud"|"local"}`）/
+  `select_model`（`{"name":"模型名"}`）。后两者把选择写回同一份
+  `config.json` 并返回最新 `state`；模型列表来自本地模型目录
+  （`.pth`/`.index` 按文件名分组）。注意：选模型目前只是记录
+  选择，真正上传/切换云端模型与开始变声要等 Backend 接入。
 - `get_state` 返回：`app_version`、`mode`（cloud/local）、服务器地址、
   麦克风/输出设备名、WASAPI 独占、咬字开关、本地 RVC 根目录、
   ESP32 IP、`params`（已 clamp）、`param_defs`（全部参数定义，
@@ -71,11 +76,12 @@ py -m client.ui_bridge
 
 ## 后续步骤（按架构方案推进顺序）
 
-3. 逐步迁移界面：先模式切换（cloud/local）与模型选择，再设备、
-   参数（用 `param_defs` 动态生成）、启动/停止。
-   这一步需要桥接托管真实的 Backend/AudioEngine——目前它们在
-   `src/client_qt/adapter.py` 且依赖 Qt 信号，届时应把业务层抽成
-   无 Qt 依赖的服务，Qt 与 PanelUI 共用，核心逻辑仍不改。
+3. 逐步迁移界面：模式切换（cloud/local）与模型选择已落地
+   （PanelUI 第一页“变声”）；接下来是设备、参数（用
+   `param_defs` 动态生成）、启动/停止。
+   启动/停止这一步需要桥接托管真实的 Backend/AudioEngine——目前
+   它们在 `src/client_qt/adapter.py` 且依赖 Qt 信号，届时应把
+   业务层抽成无 Qt 依赖的服务，Qt 与 PanelUI 共用，核心逻辑仍不改。
 4. 完整对接：云端部署、隧道、咬字录制、延迟统计推送
    （`state` 事件 + `broadcast` 已预留）、ESP32 桥接。
 5. 打包：单入口启动器拉起 Python 核心 + PanelUI，生成随机端口与

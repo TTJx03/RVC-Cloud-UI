@@ -18,8 +18,8 @@ inline constexpr float kDefaultBlurRadius = 54.0f;
 
 enum SectionIdx
 {
-    S_GENERAL, S_LOOK, S_MOTION, S_LAYOUT, S_TYPE, S_DATA, S_KEYS, S_ABOUT,
-    kSectionCount
+    S_RVC, S_GENERAL, S_LOOK, S_MOTION, S_LAYOUT, S_TYPE, S_DATA, S_KEYS,
+    S_ABOUT, kSectionCount
 };
 
 enum class RowKind

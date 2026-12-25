@@ -8,8 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <queue>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -96,45 +100,181 @@ std::string JsonEscape(const std::string& in)
     return out;
 }
 
-// 从一行 JSON 里提取某个字符串字段。协议由我们自己的 Python 端
-// 生成（ensure_ascii=False 的 UTF-8），这里只需正确处理转义，
-// 不需要完整的 JSON 解析器；字段缺失时返回空串。
-std::string JsonStringField(const std::string& line, const char* key)
+// ------------------------------------------------------------------
+// 极简 JSON 解析器：只解析我们自己 Python 端生成的 NDJSON。
+// 支持对象/数组/字符串（含 \uXXXX 转 UTF-8）/数字/布尔/null。
+// ------------------------------------------------------------------
+struct Json
 {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = line.find(needle);
-    if (pos == std::string::npos) return {};
-    pos = line.find(':', pos + needle.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
-    if (pos >= line.size() || line[pos] != '"') return {};
-    ++pos;
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool boolean = false;
+    double number = 0;
+    std::string str;
+    std::vector<Json> items;
+    std::map<std::string, Json> fields;
 
-    std::string out;
-    for (; pos < line.size(); ++pos)
+    const Json* Find(const char* key) const
     {
-        const char c = line[pos];
-        if (c == '"') return out;
-        if (c == '\\' && pos + 1 < line.size())
+        if (type != Object) return nullptr;
+        auto it = fields.find(key);
+        return it == fields.end() ? nullptr : &it->second;
+    }
+    std::string Str(const char* key) const
+    {
+        const Json* v = Find(key);
+        return (v && v->type == String) ? v->str : std::string();
+    }
+};
+
+struct JsonParser
+{
+    const char* p;
+    const char* end;
+    bool ok = true;
+
+    void SkipWs()
+    {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            ++p;
+    }
+    bool Eat(char c)
+    {
+        SkipWs();
+        if (p < end && *p == c) { ++p; return true; }
+        return false;
+    }
+    static void AppendUtf8(std::string& out, unsigned cp)
+    {
+        if (cp < 0x80) out += static_cast<char>(cp);
+        else if (cp < 0x800)
         {
-            const char e = line[++pos];
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+        else if (cp < 0x10000)
+        {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+        else
+        {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    unsigned ParseHex4()
+    {
+        unsigned v = 0;
+        for (int i = 0; i < 4 && p < end; ++i, ++p)
+        {
+            v <<= 4;
+            if (*p >= '0' && *p <= '9') v |= unsigned(*p - '0');
+            else if (*p >= 'a' && *p <= 'f') v |= unsigned(*p - 'a' + 10);
+            else if (*p >= 'A' && *p <= 'F') v |= unsigned(*p - 'A' + 10);
+            else { ok = false; return 0; }
+        }
+        return v;
+    }
+    std::string ParseString()
+    {
+        std::string out;
+        if (!Eat('"')) { ok = false; return out; }
+        while (p < end && *p != '"')
+        {
+            char c = *p++;
+            if (c != '\\') { out += c; continue; }
+            if (p >= end) { ok = false; break; }
+            char e = *p++;
             switch (e)
             {
             case 'n': out += '\n'; break;
             case 'r': out += '\r'; break;
             case 't': out += '\t'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
             case 'u':
-                // Python 端 ensure_ascii=False，正常不会出现 \uXXXX；
-                // 出现时跳过，避免把转义序列原样显示到界面上。
-                if (pos + 4 < line.size()) pos += 4;
+            {
+                unsigned cp = ParseHex4();
+                if (cp >= 0xD800 && cp <= 0xDBFF &&
+                    p + 1 < end && p[0] == '\\' && p[1] == 'u')
+                {
+                    p += 2;
+                    unsigned lo = ParseHex4();
+                    if (lo >= 0xDC00 && lo <= 0xDFFF)
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                AppendUtf8(out, cp);
                 break;
-            default: out += e; break;  // \" \\ \/ 等
+            }
+            default: out += e; break;  // \" \\ \/
             }
         }
-        else out += c;
+        if (p < end && *p == '"') ++p; else ok = false;
+        return out;
     }
-    return {};
+    Json ParseValue(int depth = 0)
+    {
+        Json v;
+        if (depth > 64) { ok = false; return v; }
+        SkipWs();
+        if (p >= end) { ok = false; return v; }
+        if (*p == '{')
+        {
+            v.type = Json::Object;
+            ++p;
+            if (Eat('}')) return v;
+            while (ok)
+            {
+                std::string key = ParseString();
+                if (!Eat(':')) { ok = false; break; }
+                v.fields[key] = ParseValue(depth + 1);
+                if (Eat('}')) break;
+                if (!Eat(',')) { ok = false; break; }
+            }
+            return v;
+        }
+        if (*p == '[')
+        {
+            v.type = Json::Array;
+            ++p;
+            if (Eat(']')) return v;
+            while (ok)
+            {
+                v.items.push_back(ParseValue(depth + 1));
+                if (Eat(']')) break;
+                if (!Eat(',')) { ok = false; break; }
+            }
+            return v;
+        }
+        if (*p == '"')
+        {
+            v.type = Json::String;
+            v.str = ParseString();
+            return v;
+        }
+        if (end - p >= 4 && std::strncmp(p, "true", 4) == 0)
+        { p += 4; v.type = Json::Bool; v.boolean = true; return v; }
+        if (end - p >= 5 && std::strncmp(p, "false", 5) == 0)
+        { p += 5; v.type = Json::Bool; v.boolean = false; return v; }
+        if (end - p >= 4 && std::strncmp(p, "null", 4) == 0)
+        { p += 4; return v; }
+        char* tail = nullptr;
+        v.number = std::strtod(p, &tail);
+        if (tail == p) { ok = false; return v; }
+        p = tail;
+        v.type = Json::Number;
+        return v;
+    }
+};
+
+bool ParseJson(const std::string& line, Json& out)
+{
+    JsonParser parser{line.data(), line.data() + line.size(), true};
+    out = parser.ParseValue();
+    return parser.ok;
 }
 
 bool SendAll(SocketHandle s, const std::string& data)
@@ -161,13 +301,74 @@ struct BridgeClient::Impl
 
     mutable std::mutex mutex;
     BridgeSnapshot     snapshot;
+    std::atomic<bool>  connectedFlag{false};
 
-    void SetSnapshot(bool connected, std::string summary)
+    std::mutex queueMutex;
+    std::queue<std::pair<std::string, std::string>> commands;
+
+    void SetDisconnected()
     {
+        connectedFlag = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            std::queue<std::pair<std::string, std::string>> empty;
+            commands.swap(empty);
+        }
         std::lock_guard<std::mutex> lock(mutex);
-        snapshot.connected = connected;
-        if (!summary.empty()) snapshot.summary = std::move(summary);
-        if (!connected) snapshot.summary.clear();
+        snapshot.connected = false;
+        snapshot.summary.clear();
+    }
+
+    // 把一行响应/事件合并进快照。state 对象出现在 result（命令
+    // 响应）或 data（state 事件）里；ping 只有 summary。
+    void ApplyLine(const std::string& line)
+    {
+        Json root;
+        if (!ParseJson(line, root)) return;
+
+        if (const Json* err = root.Find("error"))
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            snapshot.lastError = err->Str("message");
+            return;
+        }
+        const Json* state = root.Find("result");
+        if (!state || state->type != Json::Object) state = root.Find("data");
+        if (!state || state->type != Json::Object) return;
+
+        std::lock_guard<std::mutex> lock(mutex);
+        snapshot.connected = true;
+        connectedFlag = true;
+        snapshot.lastError.clear();
+        if (const Json* v = state->Find("summary");
+            v && v->type == Json::String)
+            snapshot.summary = v->str;
+        if (const Json* v = state->Find("mode");
+            v && v->type == Json::String)
+            snapshot.mode = v->str;
+        if (const Json* v = state->Find("local_models_dir");
+            v && v->type == Json::String)
+            snapshot.localModelsDir = v->str;
+        if (const Json* v = state->Find("current_model"))
+            snapshot.currentModel =
+                v->type == Json::String ? v->str : std::string();
+        if (const Json* v = state->Find("models");
+            v && v->type == Json::Array)
+        {
+            snapshot.models.clear();
+            for (const Json& m : v->items)
+            {
+                BridgeModel model;
+                model.name = m.Str("name");
+                model.source = m.Str("source");
+                model.state = m.Str("state");
+                if (const Json* size = m.Find("size");
+                    size && size->type == Json::Number)
+                    model.size = static_cast<std::int64_t>(size->number);
+                if (!model.name.empty())
+                    snapshot.models.push_back(std::move(model));
+            }
+        }
     }
 
     void SleepInterruptible(int ms)
@@ -196,12 +397,12 @@ struct BridgeClient::Impl
         socket = s;
 
 #ifdef _WIN32
-        DWORD timeoutMs = 1000;
+        DWORD timeoutMs = 200;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
                    reinterpret_cast<const char*>(&timeoutMs),
                    sizeof(timeoutMs));
 #else
-        timeval tv{1, 0};
+        timeval tv{0, 200000};
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 
@@ -228,7 +429,6 @@ struct BridgeClient::Impl
 
         std::string buffer;
         auto lastPing = std::chrono::steady_clock::now();
-        bool sawSummary = false;
 
         while (!stop)
         {
@@ -251,22 +451,22 @@ struct BridgeClient::Impl
                 {
                     const std::string line = buffer.substr(0, nl);
                     buffer.erase(0, nl + 1);
-                    const std::string summary =
-                        JsonStringField(line, "summary");
-                    if (!summary.empty())
-                    {
-                        sawSummary = true;
-                        SetSnapshot(true, summary);
-                    }
-                    else if (line.find("\"unauthorized\"") !=
-                             std::string::npos)
-                    {
-                        // token 不对时重连也没有意义，但保持退避重试，
-                        // 方便用户修正环境变量后自动恢复。
-                        SetSnapshot(false, {});
-                    }
+                    ApplyLine(line);
                 }
                 if (buffer.size() > 1024 * 1024) break;  // 协议异常
+            }
+
+            // 投递 UI 线程排队的命令（模式切换/模型选择等）
+            for (;;)
+            {
+                std::pair<std::string, std::string> cmd;
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex);
+                    if (commands.empty()) break;
+                    cmd = std::move(commands.front());
+                    commands.pop();
+                }
+                if (!request(cmd.first.c_str(), cmd.second)) goto done;
             }
 
             const auto now = std::chrono::steady_clock::now();
@@ -276,8 +476,8 @@ struct BridgeClient::Impl
                 if (!request("ping", "{}")) break;
             }
         }
-
-        if (sawSummary) SetSnapshot(false, {});
+    done:
+        SetDisconnected();
         socket = kInvalidSocket;
         CloseSocket(s);
     }
@@ -325,6 +525,15 @@ BridgeSnapshot BridgeClient::Snapshot() const
 {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->snapshot;
+}
+
+bool BridgeClient::SendCommand(const std::string& method,
+                               const std::string& paramsJson)
+{
+    if (!impl_->connectedFlag) return false;
+    std::lock_guard<std::mutex> lock(impl_->queueMutex);
+    impl_->commands.emplace(method, paramsJson);
+    return true;
 }
 
 } // namespace panel

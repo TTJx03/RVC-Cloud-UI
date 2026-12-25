@@ -11,6 +11,7 @@ namespace panel {
 
 enum class IconId
 {
+    Mic,       // 麦克风（变声页）
     General,   // 房子
     Look,      // 半明半暗的圆
     Motion,    // 闪电

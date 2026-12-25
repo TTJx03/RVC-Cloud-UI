@@ -39,8 +39,11 @@ import os
 import socket
 import socketserver
 import threading
+from pathlib import Path
 
-from client.config import PARAM_DEFS, clamp_params, load_config
+from client.config import (
+    PARAM_DEFS, app_base_dir, clamp_params, load_config, save_config,
+)
 
 PROTOCOL_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
@@ -72,16 +75,53 @@ def _summary(state: dict) -> str:
 class CoreBridgeHandler:
     """Command surface exposed to PanelUI.
 
-    Step 2 of the architecture plan is the minimal loop
-    (hello/ping/get_state).  ``get_state`` already returns everything
-    the next step needs to render mode/model/device/parameter
-    controls from real core data instead of hard-coded UI values.
+    Step 2 was the minimal loop (hello/ping/get_state); step 3 adds
+    mode switching and model selection.  Choices are persisted into
+    the same config file the Qt/Tkinter clients use, so every UI
+    sees the same mode/model.  Actually *using* a model on the
+    server (upload / SET_MODEL) and starting audio still need the
+    Backend/AudioEngine extraction; until then ``connected`` /
+    ``streaming`` honestly report idle and a selected model is a
+    recorded choice, not a claim that inference switched.
+
     Secrets are never included: the config loader strips them and
     this handler only copies an explicit allow-list of fields.
     """
 
-    def __init__(self, config_loader=load_config):
+    def __init__(self, config_loader=load_config,
+                 config_saver=save_config):
         self._config_loader = config_loader
+        self._config_saver = config_saver
+        self._lock = threading.Lock()
+
+    # -- models --------------------------------------------------------
+    @staticmethod
+    def _models_dir(cfg: dict) -> Path:
+        raw = str(cfg.get("local_models_dir") or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+        # Same default as client_qt.adapter.Backend.
+        return app_base_dir().parent / "RVCCloudModels"
+
+    def local_models(self, cfg: dict) -> list:
+        """Group .pth/.index files by stem, like Backend.local_models."""
+        directory = self._models_dir(cfg)
+        entries: dict = {}
+        try:
+            paths = sorted(directory.iterdir())
+        except OSError:
+            return []
+        for path in paths:
+            if path.is_file() and path.suffix.lower() in (".pth", ".index"):
+                entry = entries.setdefault(path.stem, {
+                    "name": path.stem, "source": "本地", "size": 0,
+                    "state": "本地可用", "files": []})
+                try:
+                    entry["size"] += path.stat().st_size
+                except OSError:
+                    pass
+                entry["files"].append(str(path))
+        return list(entries.values())
 
     # -- state ---------------------------------------------------------
     def state(self) -> dict:
@@ -89,6 +129,7 @@ class CoreBridgeHandler:
         params = clamp_params(cfg.get("params", {}))
         mode = cfg.get("mode") if cfg.get("mode") in ("cloud", "local") \
             else "cloud"
+        current = cfg.get("current_model")
         state = {
             "app_version": APP_VERSION,
             "protocol": PROTOCOL_VERSION,
@@ -101,18 +142,28 @@ class CoreBridgeHandler:
             "articulation_enabled": bool(
                 cfg.get("articulation_enabled", False)),
             "local_rvc_root": str(cfg.get("local_rvc_root", "")),
+            "local_models_dir": str(self._models_dir(cfg)),
             "esp32_ip": str(cfg.get("esp32_ip", "")),
             "params": params,
             "param_defs": PARAM_DEFS,
+            "models": self.local_models(cfg),
+            "current_model": str(current) if current else None,
             # Live-session fields.  They become real once the bridge
             # hosts the Backend/AudioEngine; until then they report
             # the honest idle state instead of pretending to stream.
             "connected": False,
             "streaming": False,
-            "current_model": None,
         }
         state["summary"] = _summary(state)
         return state
+
+    # -- persistence ---------------------------------------------------
+    def _update_config(self, **changes) -> dict:
+        with self._lock:
+            cfg = dict(self._config_loader())
+            cfg.update(changes)
+            self._config_saver(cfg)
+        return self.state()
 
     # -- commands --------------------------------------------------------
     def handle(self, method: str, params: dict) -> dict:
@@ -121,9 +172,32 @@ class CoreBridgeHandler:
         if method == "ping":
             state = self.state()
             return {"pong": True, "summary": state["summary"]}
-        if method == "get_state":
+        if method in ("get_state", "refresh_models"):
             return self.state()
+        if method == "set_mode":
+            return self._set_mode(params)
+        if method == "select_model":
+            return self._select_model(params)
         raise BridgeError("unknown_method", f"未知命令: {method}")
+
+    def _set_mode(self, params: dict) -> dict:
+        mode = str(params.get("mode", ""))
+        if mode not in ("cloud", "local"):
+            raise BridgeError("bad_params",
+                              f"mode 必须是 cloud 或 local, 收到: {mode!r}")
+        return self._update_config(mode=mode)
+
+    def _select_model(self, params: dict) -> dict:
+        name = str(params.get("name", "")).strip()
+        if not name:
+            raise BridgeError("bad_params", "select_model 需要 name")
+        cfg = self._config_loader()
+        known = {m["name"] for m in self.local_models(cfg)}
+        if name not in known:
+            raise BridgeError(
+                "model_not_found",
+                f"本地模型目录里没有 {name!r}, 请先刷新模型列表")
+        return self._update_config(current_model=name)
 
     @staticmethod
     def _hello(params: dict) -> dict:

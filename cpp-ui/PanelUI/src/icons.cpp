@@ -61,6 +61,18 @@ void DrawIcon(ImDrawList* dl, IconId id, ImVec2 center, float size, ImU32 col)
 
     switch (id)
     {
+    case IconId::Mic:
+    {
+        // 麦克风：圆角胶囊 + U 形支架 + 底座
+        dl->AddRect(sp.P(9.2f, 3.2f), sp.P(14.8f, 13.2f), col,
+                    2.8f * sp.s, 0, sp.thick);
+        Arc(dl, sp, 12.0f, 12.6f, 6.2f, 0.0f, kPi, col);
+        const float stem[] = { 12, 18.8f, 12, 21.2f };
+        Poly(dl, sp, stem, 2, col, false);
+        const float base[] = { 8.4f, 21.2f, 15.6f, 21.2f };
+        Poly(dl, sp, base, 2, col, false);
+        break;
+    }
     case IconId::General:
     {
         // M4 10.6 L12 4 L20 10.6 V19 a1.4 -> 18.6 20.4 h-3.4 v-5.2 H8.8 v5.2 H5.4 a1.4 -> 4 19 z
