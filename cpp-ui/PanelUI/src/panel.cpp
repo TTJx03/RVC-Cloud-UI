@@ -466,7 +466,7 @@ void UI::DrawRail()
 
         // 画一个 X
         float r = 5.5f * k;
-        ImU32 col = hovered ? A(Rgba(230, 90, 90)) : A(th->railIcon);
+        ImU32 col = hovered ? A(Rgba(230, 90, 90, 1.0f)) : A(th->railIcon);
         dl->AddLine(ImVec2(c0.x - r, c0.y - r), ImVec2(c0.x + r, c0.y + r), col, 1.5f * k);
         dl->AddLine(ImVec2(c0.x + r, c0.y - r), ImVec2(c0.x - r, c0.y + r), col, 1.5f * k);
 
