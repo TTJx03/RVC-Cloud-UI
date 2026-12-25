@@ -307,6 +307,9 @@ class CoreBridgeHandler:
         if method == "set_wasapi":
             s["wasapi_exclusive"] = bool(params.get("value"))
             return self._persist()
+        if method == "set_articulation":
+            s["articulation_enabled"] = bool(params.get("value"))
+            return self._persist()
         if method == "set_param":
             return self._set_params({str(params.get("key", "")):
                                      params.get("value")})

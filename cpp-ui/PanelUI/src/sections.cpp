@@ -20,7 +20,18 @@ const SectionDef kSections[] = {
               .meta = "—" },
         },
     },
-    // ------------------------------------------------------------ 02 通用
+    // ------------------------------------------------------------ 02 参数
+    // 内容由 panel.cpp 的 DrawParamsBody 自定义绘制（参数定义来自
+    // Python 核心 PARAM_DEFS），这里的 rows 只是占位。
+    {
+        .id = "params", .label = "参数", .title = "参数", .sub = "预设与推理参数",
+        .icon = IconId::Sliders,
+        .rows = {
+            { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
+              .meta = "—" },
+        },
+    },
+    // ------------------------------------------------------------ 03 通用
     {
         .id = "general", .label = "通用", .title = "通用", .sub = "面板基础行为",
         .icon = IconId::General,

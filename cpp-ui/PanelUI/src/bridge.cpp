@@ -435,6 +435,47 @@ struct BridgeClient::Impl
         readBool("audio_active", snapshot.audioActive);
         readList("input_devices", snapshot.inputDevices);
         readList("output_devices", snapshot.outputDevices);
+        readList("preset_names", snapshot.presetNames);
+        readBool("wasapi_exclusive", snapshot.wasapiExclusive);
+        readBool("articulation_enabled", snapshot.articulation);
+        if (const Json* defs = state->Find("param_defs");
+            defs && defs->type == Json::Array)
+        {
+            snapshot.paramDefs.clear();
+            for (const Json& d : defs->items)
+            {
+                BridgeParamDef def;
+                def.key = d.Str("key");
+                def.label = d.Str("label");
+                def.page = d.Str("page");
+                def.unit = d.Str("unit");
+                def.desc = d.Str("desc");
+                auto num = [&d](const char* k, double& out) {
+                    if (const Json* v = d.Find(k);
+                        v && v->type == Json::Number)
+                        out = v->number;
+                };
+                num("min", def.min); num("max", def.max);
+                num("step", def.step); num("default", def.def);
+                if (!def.key.empty())
+                    snapshot.paramDefs.push_back(std::move(def));
+            }
+        }
+        if (const Json* params = state->Find("params");
+            params && params->type == Json::Object)
+        {
+            for (const auto& [key, value] : params->fields)
+            {
+                if (value.type == Json::Number)
+                    snapshot.params[key] = value.number;
+                else if (key == "f0_method" &&
+                         value.type == Json::String)
+                    snapshot.f0Method = value.str;
+                else if (key == "precision_mode" &&
+                         value.type == Json::String)
+                    snapshot.precisionMode = value.str;
+            }
+        }
         if (const Json* stats = state->Find("stats");
             stats && stats->type == Json::Object)
         {

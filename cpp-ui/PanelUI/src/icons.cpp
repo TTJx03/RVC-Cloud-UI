@@ -73,6 +73,22 @@ void DrawIcon(ImDrawList* dl, IconId id, ImVec2 center, float size, ImU32 col)
         Poly(dl, sp, base, 2, col, false);
         break;
     }
+    case IconId::Sliders:
+    {
+        // 参数滑杆：三条横轨 + 错落的圆形旋钮
+        const float tracks[] = { 4, 7, 20, 7, 4, 12, 20, 12,
+                                 4, 17, 20, 17 };
+        for (int i = 0; i < 3; ++i)
+        {
+            const float line[] = { tracks[i * 4], tracks[i * 4 + 1],
+                                   tracks[i * 4 + 2], tracks[i * 4 + 3] };
+            Poly(dl, sp, line, 2, col, false);
+        }
+        dl->AddCircleFilled(sp.P(15.0f, 7.0f), 2.3f * sp.s, col);
+        dl->AddCircleFilled(sp.P(9.0f, 12.0f), 2.3f * sp.s, col);
+        dl->AddCircleFilled(sp.P(13.0f, 17.0f), 2.3f * sp.s, col);
+        break;
+    }
     case IconId::General:
     {
         // M4 10.6 L12 4 L20 10.6 V19 a1.4 -> 18.6 20.4 h-3.4 v-5.2 H8.8 v5.2 H5.4 a1.4 -> 4 19 z

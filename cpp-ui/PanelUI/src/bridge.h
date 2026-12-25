@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <map>
 #include <vector>
 
 namespace panel {
@@ -20,6 +21,12 @@ struct BridgeModel
     std::string source;    // 本地 / 云端
     std::string state;     // 本地可用 / 使用中 …
     std::int64_t size = 0; // 字节
+};
+
+struct BridgeParamDef
+{
+    std::string key, label, page, unit, desc;
+    double min = 0, max = 1, step = 0.01, def = 0;
 };
 
 struct BridgeSnapshot
@@ -47,6 +54,14 @@ struct BridgeSnapshot
     double      bufferMs = 0;
     long long   dropped = 0;
     long long   underruns = 0;
+    // 参数页
+    std::vector<BridgeParamDef> paramDefs;
+    std::map<std::string, double> params;
+    std::string f0Method;
+    std::string precisionMode;
+    std::vector<std::string> presetNames;
+    bool        wasapiExclusive = false;
+    bool        articulation = false;
 };
 
 class BridgeClient
