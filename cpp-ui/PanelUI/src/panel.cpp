@@ -5,6 +5,7 @@
 #include "sections.h"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <ctime>
 
@@ -77,6 +78,7 @@ struct UI
     void DrawBody();
     void DrawRvcBody();
     void DrawParamsBody();
+    void DrawCloudBody();
     void DrawFoot();
     void DrawRipples();
     void DrawTooltip();
@@ -1714,11 +1716,370 @@ void UI::DrawParamsBody()
     dl->PopClipRect();
 }
 
+// 云端页：服务商预设 / SSH 信息 / 登录指令识别 / 显卡 / 隧道 /
+// 日志。输入框按 PanelUI 风格新设计（玻璃底、聚焦描边、密码掩码），
+// 密码与令牌只进 Python 会话内存，状态里只有 has_password 标记。
+void UI::DrawCloudBody()
+{
+    const BridgeSnapshot& core = c->core;
+    const float left = pMin.x + padX;
+    const float right = pMax.x - padX;
+    const float width = right - left;
+    static float scroll = 0.0f, scrollTarget = 0.0f;
+    static std::string focused;
+    static std::map<std::string, std::string> edits;
+
+    auto label = [&](const char* text, float size, ImU32 col,
+                     float x, float top) {
+        Text(dl, fn->ui, size, ImVec2(x, top), col, text);
+    };
+    auto send = [&](const char* method, const std::string& params) {
+        if (c->bridge) c->bridge->SendCommand(method, params);
+    };
+    auto jsonEscape = [](const std::string& in) {
+        std::string out;
+        for (char ch : in)
+        {
+            if (ch == '"' || ch == '\\') out += '\\';
+            if (ch == '\n') { out += "\\n"; continue; }
+            out += ch;
+        }
+        return out;
+    };
+
+    if (!core.connected && core.cloudPresets.empty())
+    {
+        label("等待 Python 核心连接…", 14.0f * s, A(th->ink2),
+              left, bodyTop + 24.0f * s);
+        return;
+    }
+
+    const auto& io = ImGui::GetIO();
+    const float rowH2 = 46.0f * s;
+    float contentH = 18.0f * s;
+    contentH += 24.0f * s + 38.0f * s + 14.0f * s;   // 预设
+    contentH += rowH2 * 5 + 14.0f * s;                // SSH 字段
+    contentH += 24.0f * s + 38.0f * s + 14.0f * s;   // 显卡
+    contentH += 44.0f * s + 14.0f * s;                // 按钮
+    contentH += 24.0f * s + 150.0f * s + 16.0f * s;  // 日志
+    const float limit = fmaxf(0.0f, contentH - bodyH);
+    if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, bodyTop),
+                                   ImVec2(pMax.x, bodyBot)) &&
+        focused.empty())
+        scrollTarget -= io.MouseWheel * 56.0f * s;
+    scrollTarget = fmaxf(0.0f, fminf(scrollTarget, limit));
+    scroll = st->reduceMotion ? scrollTarget
+                              : Approach(scroll, scrollTarget, 22.0f, c->dt);
+    if (fabsf(scroll - scrollTarget) < 0.05f) scroll = scrollTarget;
+
+    dl->PushClipRect(ImVec2(pMin.x, bodyTop), ImVec2(pMax.x, bodyBot),
+                     true);
+    float y = bodyTop + 18.0f * s - scroll;
+
+    // 文本输入框：点击聚焦打字，Enter/失焦提交，Esc 取消，Ctrl+V 粘贴
+    auto textField = [&](const char* key, const char* title,
+                         const std::string& snapshotValue,
+                         const char* placeholder, bool password,
+                         float x, float w, float top) {
+        ImVec2 mn(x, top), mx(x + w, top + rowH2 - 6.0f * s);
+        const bool isFocused = focused == key;
+        if (!isFocused) edits[key] = snapshotValue;
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(hover || isFocused ? th->rowHover : th->chipBg,
+                        0.55f));
+        if (isFocused)
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->accentB),
+                            1.2f);
+        label(title, 11.0f * s, A(th->ink2, 0.88f),
+              mn.x + 12.0f * s, mn.y + 5.0f * s);
+        std::string shown = edits[key];
+        if (password && !shown.empty())
+            shown = std::string(shown.size(), '*');
+        const bool empty = shown.empty();
+        dl->PushClipRect(ImVec2(mn.x + 10.0f * s, mn.y),
+                         ImVec2(mx.x - 8.0f * s, mx.y), true);
+        label(empty ? placeholder : shown.c_str(), 13.0f * s,
+              A(empty ? th->ink3 : th->ink),
+              mn.x + 12.0f * s, mn.y + 20.0f * s);
+        if (isFocused &&
+            fmod(c->now, 1.0) < 0.55)
+        {
+            const ImVec2 ext = Measure(fn->ui, 13.0f * s,
+                                       shown.c_str());
+            const float cx = mn.x + 13.0f * s + ext.x;
+            dl->AddLine(ImVec2(cx, mn.y + 21.0f * s),
+                        ImVec2(cx, mn.y + 36.0f * s),
+                        A(th->ink), 1.2f);
+        }
+        dl->PopClipRect();
+        if (hover && ImGui::IsMouseClicked(0))
+            focused = key;
+        if (isFocused)
+        {
+            for (ImWchar ch : io.InputQueueCharacters)
+            {
+                if (ch < 0x20) continue;
+                char buf[8]; int n = 0;
+                if (ch < 0x80) buf[n++] = (char)ch;
+                else if (ch < 0x800)
+                {
+                    buf[n++] = (char)(0xC0 | (ch >> 6));
+                    buf[n++] = (char)(0x80 | (ch & 0x3F));
+                }
+                else
+                {
+                    buf[n++] = (char)(0xE0 | (ch >> 12));
+                    buf[n++] = (char)(0x80 | ((ch >> 6) & 0x3F));
+                    buf[n++] = (char)(0x80 | (ch & 0x3F));
+                }
+                edits[key].append(buf, (size_t)n);
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Backspace) &&
+                !edits[key].empty())
+            {
+                size_t pos = edits[key].size() - 1;
+                while (pos > 0 &&
+                       (static_cast<unsigned char>(edits[key][pos]) &
+                        0xC0) == 0x80)
+                    --pos;
+                edits[key].resize(pos);
+            }
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V))
+            {
+                if (const char* clip = ImGui::GetClipboardText())
+                    edits[key] += clip;
+            }
+            auto commit = [&]() {
+                send("set_cloud_field",
+                     std::string("{\"key\":\"") + key +
+                         "\",\"value\":\"" +
+                         jsonEscape(edits[key]) + "\"}");
+                focused.clear();
+            };
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+                ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
+                commit();
+            else if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+                focused.clear();
+            else if (ImGui::IsMouseClicked(0) && !hover)
+                commit();
+        }
+    };
+    auto button = [&](const char* text, float x, float w, float top,
+                      bool primary, const char* method) {
+        ImVec2 mn(x, top), mx(x + w, top + 38.0f * s);
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(primary ? th->accentB
+                                : (hover ? th->rowHover : th->chipBg)));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        TextCentered(dl, fn->uiBold, 13.0f * s, mn, mx,
+                     A(primary ? (th->night
+                                      ? Rgba(24, 28, 34, 1.0f)
+                                      : Rgba(240, 244, 248, 1.0f))
+                               : th->ink),
+                     text);
+        if (hover && ImGui::IsMouseClicked(0))
+            send(method, "{}");
+    };
+
+    // ---- 服务商预设 ----
+    label("云服务器 (SSH)", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    {
+        const float segW = (width - 10.0f * s *
+                            (float)(core.cloudPresets.size() - 1)) /
+                           fmaxf(1.0f, (float)core.cloudPresets.size());
+        for (size_t i = 0; i < core.cloudPresets.size(); ++i)
+        {
+            ImVec2 mn(left + (float)i * (segW + 10.0f * s), y);
+            ImVec2 mx(mn.x + segW, y + 38.0f * s);
+            const bool active = core.cloudPresets[i] == core.cloudPreset;
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(active ? th->accentB
+                                   : (hover ? th->rowHover : th->chipBg)));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+            TextCentered(dl, fn->uiBold, 13.5f * s, mn, mx,
+                         A(active ? (th->night
+                                         ? Rgba(24, 28, 34, 1.0f)
+                                         : Rgba(240, 244, 248, 1.0f))
+                                  : th->ink),
+                         core.cloudPresets[i].c_str());
+            if (hover && ImGui::IsMouseClicked(0) && !active)
+                send("apply_cloud_preset",
+                     "{\"preset\":\"" + core.cloudPresets[i] + "\"}");
+        }
+        y += 38.0f * s + 14.0f * s;
+    }
+
+    // ---- SSH 字段 ----
+    const float gap = 10.0f * s;
+    textField("cloud_host", "SSH 地址", core.cloudHost,
+              "如 connect.xxx.seetacloud.com", false,
+              left, width * 0.52f, y);
+    textField("cloud_port", "端口", core.cloudPort, "22", false,
+              left + width * 0.52f + gap, width * 0.18f, y);
+    textField("cloud_user", "用户名", core.cloudUser, "root", false,
+              left + width * 0.70f + gap * 2,
+              width * 0.30f - gap * 2, y);
+    y += rowH2;
+    textField("cloud_password", "密码（仅本次会话）", "",
+              core.hasPassword ? "已填写（重新输入可覆盖）"
+                               : "SSH 密码", true,
+              left, width * 0.48f, y);
+    textField("cloud_key_path", "私钥路径", core.cloudKeyPath,
+              "如 C:\\Users\\you\\.ssh\\id_ed25519", false,
+              left + width * 0.48f + gap, width * 0.52f - gap, y);
+    y += rowH2;
+    textField("ssh_command", "登录指令", core.sshCommand,
+              "粘贴 ssh -p 端口 root@主机 后点识别", false,
+              left, width - 96.0f * s, y);
+    button("识别", right - 86.0f * s, 86.0f * s, y + 1.0f * s,
+           false, "recognize_ssh");
+    y += rowH2;
+    textField("cloud_install_dir", "远程工作目录",
+              core.cloudInstallDir, "/root/rvc-cloud", false,
+              left, width - 96.0f * s, y);
+    button("探测目录", right - 86.0f * s, 86.0f * s, y + 1.0f * s,
+           false, "cloud_probe_dir");
+    y += rowH2;
+    textField("server_token", "服务器令牌（仅本次会话）", "",
+              core.hasToken ? "已读取（重新输入可覆盖）"
+                            : "留空则建隧道时自动读取", true,
+              left, width, y);
+    y += rowH2 + 14.0f * s;
+
+    // ---- 显卡 ----
+    label("显卡", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    {
+        const float segW = (width - 96.0f * s - gap * 2) * 0.5f;
+        for (size_t i = 0; i < core.gpuTypes.size(); ++i)
+        {
+            ImVec2 mn(left + (float)i * (segW + gap), y);
+            ImVec2 mx(mn.x + segW, y + 38.0f * s);
+            const bool active = core.gpuTypes[i] == core.gpuType;
+            const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(active ? th->accentB
+                                   : (hover ? th->rowHover : th->chipBg)));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+            TextCentered(dl, fn->uiBold, 13.5f * s, mn, mx,
+                         A(active ? (th->night
+                                         ? Rgba(24, 28, 34, 1.0f)
+                                         : Rgba(240, 244, 248, 1.0f))
+                                  : th->ink),
+                         core.gpuTypes[i].c_str());
+            if (hover && ImGui::IsMouseClicked(0) && !active)
+                send("set_gpu_type",
+                     "{\"gpu_type\":\"" + core.gpuTypes[i] + "\"}");
+        }
+        button("检测显卡", right - 86.0f * s, 86.0f * s, y,
+               false, "cloud_detect_gpu");
+        y += 38.0f * s + 14.0f * s;
+    }
+
+    // ---- 隧道与测试 ----
+    {
+        const float btnW = (width - gap) * 0.5f;
+        button(core.tunnelActive ? "断开隧道" : "一键建立隧道",
+               left, btnW, y, !core.tunnelActive, "toggle_tunnel");
+        button("测试连接", left + btnW + gap, btnW, y,
+               false, "cloud_test");
+        y += 44.0f * s + 14.0f * s;
+    }
+
+    // ---- 日志 ----
+    label("云端日志", 13.0f * s, A(th->ink2), left, y);
+    y += 24.0f * s;
+    {
+        ImVec2 mn(left, y), mx(right, y + 150.0f * s);
+        FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        dl->PushClipRect(mn, mx, true);
+        const float lineH = 17.0f * s;
+        const int maxLines = (int)((150.0f * s - 16.0f * s) / lineH);
+        const int total = (int)core.cloudLog.size();
+        const int from = total > maxLines ? total - maxLines : 0;
+        float ly = mn.y + 8.0f * s;
+        if (total == 0)
+            label("暂无日志。预设只预填默认值且不清空已填 SSH；"
+                  "密码仅存会话内存。", 12.0f * s,
+                  A(th->ink2, 0.88f), mn.x + 12.0f * s, ly);
+        for (int i = from; i < total; ++i)
+        {
+            label(core.cloudLog[i].c_str(), 12.0f * s,
+                  A(th->ink2), mn.x + 12.0f * s, ly);
+            ly += lineH;
+        }
+        dl->PopClipRect();
+    }
+    dl->PopClipRect();
+
+    // ---- 主机密钥确认弹窗 ----
+    if (!core.hostKeyHostname.empty())
+    {
+        ImVec2 mn(pMin.x + 60.0f * s, bodyTop + 60.0f * s);
+        ImVec2 mx(pMax.x - 60.0f * s, bodyTop + 230.0f * s);
+        FillRoundRect(dl, ImVec2(pMin.x, bodyTop),
+                      ImVec2(pMax.x, bodyBot), 0,
+                      A(Rgba(0, 0, 0, 0.45f)));
+        FillRoundRectVGradient(dl, mn, mx, 14.0f * s,
+                               A(th->glassTop), A(th->glassBot));
+        FillRoundRect(dl, mn, mx, 14.0f * s,
+                      A(th->night ? Rgba(10, 12, 16, 0.55f)
+                                  : Rgba(255, 255, 255, 0.45f)));
+        StrokeRoundRect(dl, mn, mx, 14.0f * s, A(th->glassLine),
+                        1.0f);
+        label("确认主机密钥", 15.0f * s, A(th->ink),
+              mn.x + 18.0f * s, mn.y + 16.0f * s);
+        label(("主机: " + core.hostKeyHostname).c_str(),
+              12.5f * s, A(th->ink2), mn.x + 18.0f * s,
+              mn.y + 46.0f * s);
+        label(("密钥类型: " + core.hostKeyName).c_str(),
+              12.5f * s, A(th->ink2), mn.x + 18.0f * s,
+              mn.y + 68.0f * s);
+        label(("指纹: " + core.hostKeyFingerprint).c_str(),
+              12.5f * s, A(th->ink2), mn.x + 18.0f * s,
+              mn.y + 90.0f * s);
+        label("首次连接该主机，请核对指纹后确认信任。",
+              12.5f * s, A(th->ink2, 0.88f), mn.x + 18.0f * s,
+              mn.y + 112.0f * s);
+        const float btnW = (mx.x - mn.x - 46.0f * s) * 0.5f;
+        auto modalButton = [&](const char* text, float x,
+                               bool primary, bool accept) {
+            ImVec2 bmn(x, mx.y - 54.0f * s);
+            ImVec2 bmx(x + btnW, mx.y - 16.0f * s);
+            const bool hover = ImGui::IsMouseHoveringRect(bmn, bmx);
+            FillRoundRect(dl, bmn, bmx, 10.0f * s,
+                          A(primary ? th->accentB
+                                    : (hover ? th->rowHover
+                                             : th->chipBg)));
+            TextCentered(dl, fn->uiBold, 13.0f * s, bmn, bmx,
+                         A(primary ? (th->night
+                                          ? Rgba(24, 28, 34, 1.0f)
+                                          : Rgba(240, 244, 248, 1.0f))
+                                   : th->ink),
+                         text);
+            if (hover && ImGui::IsMouseClicked(0))
+                send("confirm_host_key",
+                     accept ? "{\"accept\":true}"
+                            : "{\"accept\":false}");
+        };
+        modalButton("拒绝", mn.x + 18.0f * s, false, false);
+        modalButton("信任并连接", mn.x + 28.0f * s + btnW,
+                    true, true);
+    }
+}
+
 void UI::DrawBody()
 {
     if (s <= 0 || bodyH <= 0) return;
     if (st->section == S_RVC) { DrawRvcBody(); return; }
     if (st->section == S_PARAMS) { DrawParamsBody(); return; }
+    if (st->section == S_CLOUD) { DrawCloudBody(); return; }
     const int rowCount = kSections[st->section].RowCount();
     const int slots = st->section == S_GENERAL ? 7 : rowCount;
     const float density = (st->rows[S_LAYOUT][0].b ? 0.80f : 1.0f) * st->rows[S_LAYOUT][3].f / 44;

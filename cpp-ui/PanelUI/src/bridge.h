@@ -75,6 +75,12 @@ struct BridgeSnapshot
     bool        wasapiExclusive = false;
     bool        articulation = false;
     std::vector<BridgeFx> fx;
+    // 云端页
+    std::string cloudPreset, cloudPresetHint, cloudHost, cloudPort,
+        cloudUser, cloudKeyPath, sshCommand, cloudInstallDir, gpuType;
+    std::vector<std::string> cloudPresets, gpuTypes, cloudLog;
+    bool hasPassword = false, hasToken = false, tunnelActive = false;
+    std::string hostKeyHostname, hostKeyName, hostKeyFingerprint;
 };
 
 class BridgeClient

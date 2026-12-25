@@ -611,24 +611,27 @@ void App::LoadSettings()
     GetPrivateProfileStringW(L"state", L"night", L"1", buf, 64, path.c_str());
     state_.night = (buf[0] == L'1');
 
-    // 设置格式版本：v2 起第 0 页是变声页，v3 起第 1 页是参数页，
+    // 设置格式版本：v2 变声页、v3 参数页、v4 云端页依次插入，
     // 旧版 section/行号按插入位置后移，加载时迁移避免串页。
     GetPrivateProfileStringW(L"state", L"version", L"1", buf, 64, path.c_str());
     const int settingsVersion = _wtoi(buf);
     auto storedSectionFor = [settingsVersion](int si) {
-        if (settingsVersion >= 3) return si;
+        if (settingsVersion >= 4) return si;
+        if (settingsVersion == 3) return si <= 1 ? -1 : si - 1;
         if (settingsVersion == 2) return si == 0 ? -1 : si - 1;
-        return si - 2;
+        return si - 3;
     };
 
     // section（钳制范围，防止 ini 被改坏后越界访问 kSections）
     GetPrivateProfileStringW(L"state", L"section", L"0", buf, 64, path.c_str());
     {
         const int stored = _wtoi(buf);
-        state_.section = settingsVersion >= 3 ? stored
+        state_.section = settingsVersion >= 4 ? stored
+                         : settingsVersion == 3
+                             ? (stored <= 1 ? stored : stored + 1)
                          : settingsVersion == 2
-                             ? (stored == 0 ? 0 : stored + 1)
-                             : stored + 2;
+                             ? (stored == 0 ? 0 : stored + 2)
+                             : stored + 3;
     }
     if (state_.section < 0) state_.section = 0;
     if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
@@ -723,7 +726,7 @@ void App::SaveSettings()
     const std::wstring path = SettingsPath();
     wchar_t buf[64];
 
-    WritePrivateProfileStringW(L"state", L"version", L"3", path.c_str());
+    WritePrivateProfileStringW(L"state", L"version", L"4", path.c_str());
     WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
     swprintf_s(buf, L"%d", state_.section);
     WritePrivateProfileStringW(L"state", L"section", buf, path.c_str());

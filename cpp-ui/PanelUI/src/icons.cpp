@@ -89,6 +89,16 @@ void DrawIcon(ImDrawList* dl, IconId id, ImVec2 center, float size, ImU32 col)
         dl->AddCircleFilled(sp.P(13.0f, 17.0f), 2.3f * sp.s, col);
         break;
     }
+    case IconId::Cloud:
+    {
+        // 云朵：两段圆弧 + 底边
+        Arc(dl, sp, 9.0f, 15.5f, 4.2f, kPi * 0.5f, kPi * 1.55f, col);
+        Arc(dl, sp, 14.5f, 12.0f, 5.0f, kPi * 1.05f, kPi * 2.05f, col);
+        const float base[] = { 7.2f, 19.7f, 18.6f, 19.7f };
+        Poly(dl, sp, base, 2, col, false);
+        Arc(dl, sp, 18.6f, 16.2f, 3.5f, -kPi * 0.45f, kPi * 0.5f, col);
+        break;
+    }
     case IconId::General:
     {
         // M4 10.6 L12 4 L20 10.6 V19 a1.4 -> 18.6 20.4 h-3.4 v-5.2 H8.8 v5.2 H5.4 a1.4 -> 4 19 z

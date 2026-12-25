@@ -518,6 +518,54 @@ struct BridgeClient::Impl
                     snapshot.fx.push_back(std::move(fx));
             }
         }
+        if (const Json* cloud = state->Find("cloud");
+            cloud && cloud->type == Json::Object)
+        {
+            auto cstr = [&cloud](const char* k, std::string& out) {
+                if (const Json* v = cloud->Find(k);
+                    v && v->type == Json::String)
+                    out = v->str;
+            };
+            auto cbool = [&cloud](const char* k, bool& out) {
+                if (const Json* v = cloud->Find(k);
+                    v && v->type == Json::Bool)
+                    out = v->boolean;
+            };
+            auto clist = [&cloud](const char* k,
+                                  std::vector<std::string>& out) {
+                if (const Json* v = cloud->Find(k);
+                    v && v->type == Json::Array)
+                {
+                    out.clear();
+                    for (const Json& item : v->items)
+                        if (item.type == Json::String)
+                            out.push_back(item.str);
+                }
+            };
+            cstr("preset", snapshot.cloudPreset);
+            cstr("preset_hint", snapshot.cloudPresetHint);
+            cstr("host", snapshot.cloudHost);
+            cstr("port", snapshot.cloudPort);
+            cstr("user", snapshot.cloudUser);
+            cstr("key_path", snapshot.cloudKeyPath);
+            cstr("ssh_command", snapshot.sshCommand);
+            cstr("install_dir", snapshot.cloudInstallDir);
+            cstr("gpu_type", snapshot.gpuType);
+            clist("presets", snapshot.cloudPresets);
+            clist("gpu_types", snapshot.gpuTypes);
+            clist("log", snapshot.cloudLog);
+            cbool("has_password", snapshot.hasPassword);
+            cbool("has_token", snapshot.hasToken);
+            cbool("tunnel_active", snapshot.tunnelActive);
+        }
+        snapshot.hostKeyHostname.clear();
+        if (const Json* prompt = state->Find("host_key_prompt");
+            prompt && prompt->type == Json::Object)
+        {
+            snapshot.hostKeyHostname = prompt->Str("hostname");
+            snapshot.hostKeyName = prompt->Str("key_name");
+            snapshot.hostKeyFingerprint = prompt->Str("fingerprint");
+        }
         if (const Json* stats = state->Find("stats");
             stats && stats->type == Json::Object)
         {

@@ -46,7 +46,9 @@ from client.config import (
     F0_METHODS, FX_DEFS, PARAM_DEFS, PRECISION_MODES, PRESET_NAMES,
     apply_preset, clamp_params, fx_state, load_config, save_config,
 )
+from client import cloud as cloud_mod
 from client.service import Backend
+from client.ssh_parse import parse_ssh_command
 
 PROTOCOL_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
@@ -96,15 +98,17 @@ class CoreBridgeHandler:
         self._broadcast = None  # set by UiBridgeServer
         self._last_broadcast = 0.0
         b = self.backend
+        self.cloud_log: list = []
+        self._host_key_prompt = None
+        self._host_key_event = threading.Event()
+        self._host_key_answer = False
         b.status.connect(self._on_status)
-        b.log.connect(self._on_status)
+        b.log.connect(self._on_log)
         b.models_changed.connect(self._on_models)
         b.stats.connect(self._on_stats)
         b.disconnected.connect(self._on_disconnected)
-        # No interactive host-key dialog in PanelUI yet: refuse
-        # unknown host keys instead of hanging the worker thread.
-        b.confirm_host_key_handler = (
-            lambda host, key, fp: False)
+        # 主机密钥确认：推给 PanelUI 弹窗，用户确认后唤醒工作线程。
+        b.confirm_host_key_handler = self._confirm_host_key
 
     # -- backend event sinks -------------------------------------------
     def _on_status(self, text):
@@ -116,6 +120,25 @@ class CoreBridgeHandler:
                         f"({parts[2]}/{parts[3]} MB)")
         self.status_text = text
         self._emit_state()
+
+    def _on_log(self, text):
+        import time as _time
+        line = f"{_time.strftime('%H:%M:%S')} {text}"
+        self.cloud_log.append(line)
+        del self.cloud_log[:-60]
+        self._on_status(text)
+
+    def _confirm_host_key(self, hostname, key_name, fingerprint):
+        self._host_key_prompt = {
+            "hostname": str(hostname), "key_name": str(key_name),
+            "fingerprint": str(fingerprint)}
+        self._host_key_answer = False
+        self._host_key_event.clear()
+        self._emit_state()
+        answered = self._host_key_event.wait(timeout=180)
+        self._host_key_prompt = None
+        self._emit_state()
+        return bool(answered and self._host_key_answer)
 
     def _on_models(self, models):
         self.backend.remote_models = list(models or [])
@@ -223,6 +246,24 @@ class CoreBridgeHandler:
             "connected": bool(client is not None and client.connected),
             "streaming": bool(b.streaming),
             "audio_active": bool(b.audio.active),
+            "cloud": {
+                "preset": str(s.get("cloud_preset", "")),
+                "presets": list(cloud_mod.CLOUD_PRESETS),
+                "preset_hint": getattr(b, "cloud_preset_hint", ""),
+                "host": str(s.get("cloud_host", "")),
+                "port": str(s.get("cloud_port", "22")),
+                "user": str(s.get("cloud_user", "root")),
+                "has_password": bool(s.get("cloud_password")),
+                "key_path": str(s.get("cloud_key_path", "")),
+                "ssh_command": str(s.get("ssh_command", "")),
+                "install_dir": str(s.get("cloud_install_dir", "")),
+                "gpu_type": str(s.get("gpu_type", "")),
+                "gpu_types": list(cloud_mod.GPU_TYPES),
+                "tunnel_active": b.tunnel_active(),
+                "has_token": bool(s.get("server_token")),
+                "log": list(self.cloud_log),
+            },
+            "host_key_prompt": self._host_key_prompt,
             "busy": self.busy,
             "status_text": self.status_text,
             "stats": {
@@ -357,6 +398,51 @@ class CoreBridgeHandler:
             rtt = b.client.last_rtt_ms if b.client else None
             merged = apply_preset(b.current_params(), name, rtt_ms=rtt)
             return self._set_params(merged)
+        if method == "set_cloud_field":
+            key = str(params.get("key", ""))
+            allowed = {"cloud_host", "cloud_port", "cloud_user",
+                       "cloud_password", "cloud_key_path",
+                       "ssh_command", "cloud_install_dir",
+                       "server_token"}
+            if key not in allowed:
+                raise BridgeError("bad_params",
+                                  f"未知云端字段: {key!r}")
+            s[key] = str(params.get("value", ""))
+            return self._persist()
+        if method == "recognize_ssh":
+            try:
+                parsed = parse_ssh_command(s.get("ssh_command", ""))
+            except ValueError as exc:
+                raise BridgeError("bad_params",
+                                  f"识别登录指令失败: {exc}")
+            b.apply_parsed_ssh(parsed)
+            self._on_log(f"识别登录指令: {s['cloud_user']}"
+                         f"@{parsed['host']}:{s['cloud_port']}")
+            return self._persist()
+        if method == "apply_cloud_preset":
+            preset = str(params.get("preset", ""))
+            if preset not in cloud_mod.CLOUD_PRESETS:
+                raise BridgeError("bad_params",
+                                  f"未知服务商预设: {preset!r}")
+            merged = b.apply_cloud_preset(preset)
+            self._on_log(f"已切换云端预设: {merged['preset']}"
+                         " (已填 SSH 信息保留)")
+            return self._persist()
+        if method == "set_gpu_type":
+            gpu = str(params.get("gpu_type", ""))
+            if gpu not in cloud_mod.GPU_TYPES:
+                raise BridgeError("bad_params",
+                                  f"未知显卡类型: {gpu!r}")
+            s["gpu_type"] = gpu
+            b.on_gpu_type_changed()
+            return self._persist()
+        if method == "confirm_host_key":
+            self._host_key_answer = bool(params.get("accept"))
+            self._host_key_event.set()
+            return self.state()
+        if method in ("cloud_test", "cloud_probe_dir",
+                      "cloud_detect_gpu", "toggle_tunnel"):
+            return self._cloud_action(method)
         if method == "connect":
             def work():
                 client = b.ensure_client()
@@ -373,6 +459,86 @@ class CoreBridgeHandler:
             self.status_text = b.stop_streaming()
             return self.state()
         raise BridgeError("unknown_method", f"未知命令: {method}")
+
+    def _cloud_action(self, method):
+        b = self.backend
+        s = b.state
+        if method == "toggle_tunnel" and b.tunnel_active():
+            b.tunnel.stop()
+            b.tunnel = None
+            self.status_text = "隧道已断开"
+            self._on_log("隧道已断开")
+            return self.state()
+        try:
+            kwargs = b.cloud_kwargs()
+        except cloud_mod.CloudError as exc:
+            raise BridgeError("bad_params", f"SSH 信息有误: {exc}")
+        missing = b.ssh_missing(kwargs)
+        if missing:
+            raise BridgeError(
+                "bad_params",
+                f"还缺少 SSH 信息: {missing}（密码只保存在本次会话内存中）")
+        if method == "cloud_test":
+            return self._run_async(
+                "SSH 测试连接",
+                lambda: self._log_result(
+                    cloud_mod.test_ssh(**kwargs)))
+        if method == "cloud_probe_dir":
+            def probe():
+                result = cloud_mod.probe_remote_work_dir(**kwargs)
+                s["cloud_install_dir"] = result["install_dir"]
+                self._persist()
+                return self._log_result(
+                    result["message"] + " (可手动修改)")
+            return self._run_async("测试连接并探测目录", probe)
+        if method == "cloud_detect_gpu":
+            def detect():
+                result = cloud_mod.detect_gpu_remote(**kwargs)
+                name = result.get("gpu_name") or "(未检测到)"
+                recommended = result.get("recommended_gpu_type", "")
+                if recommended:
+                    s["gpu_type"] = recommended
+                    b.on_gpu_type_changed()
+                    self._persist()
+                return self._log_result(
+                    f"显卡检测: {name}, 推荐包类型: {recommended}"
+                    " (已自动选中, 可手动改选)")
+            return self._run_async("检测显卡", detect)
+        # toggle_tunnel: 建立隧道 + 自动读取令牌（与 Qt 版一致）
+        try:
+            local_port = int(s.get("server_port") or 8765)
+        except (TypeError, ValueError):
+            local_port = 8765
+        install_dir = s.get("cloud_install_dir", "")
+        fetch = not str(s.get("server_token", "")).strip()
+        tunnel = cloud_mod.SSHTunnel(
+            local_port=local_port, remote_port=8765, **kwargs)
+
+        def establish():
+            message = tunnel.start()
+            b.tunnel = tunnel
+            s["server_host"] = "127.0.0.1"
+            s["server_port"] = str(local_port)
+            warning = ""
+            if fetch:
+                try:
+                    token = cloud_mod.fetch_token(install_dir,
+                                                  **kwargs)
+                    if token:
+                        s["server_token"] = token
+                        self._on_log(
+                            "已自动读取云端令牌 (仅本次会话)")
+                except Exception as exc:
+                    warning = (f"自动读取云端令牌失败: {exc} "
+                               "(可手动填写令牌, 或重新一键部署)")
+            self._persist()
+            return self._log_result(warning or message)
+        return self._run_async("建立 SSH 隧道", establish)
+
+    def _log_result(self, message):
+        if message:
+            self._on_log(message)
+        return message
 
     def _upload_progress(self, sent, total, name=""):
         pct = sent * 100 // max(total, 1)

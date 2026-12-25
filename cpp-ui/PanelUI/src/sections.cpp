@@ -31,7 +31,17 @@ const SectionDef kSections[] = {
               .meta = "—" },
         },
     },
-    // ------------------------------------------------------------ 03 通用
+    // ------------------------------------------------------------ 03 云端
+    // 内容由 panel.cpp 的 DrawCloudBody 自定义绘制。
+    {
+        .id = "cloud", .label = "云端", .title = "云端", .sub = "SSH 与隧道",
+        .icon = IconId::Cloud,
+        .rows = {
+            { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
+              .meta = "—" },
+        },
+    },
+    // ------------------------------------------------------------ 04 通用
     {
         .id = "general", .label = "通用", .title = "通用", .sub = "面板基础行为",
         .icon = IconId::General,
