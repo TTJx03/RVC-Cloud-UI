@@ -554,6 +554,15 @@ int App::Run()
 
         // 每秒检查一次系统主题
         PollSystemTheme();
+
+        // 定期保存设置（防止被任务管理器结束时丢失）
+        static double lastSave = 0;
+        double now = ImGui::GetTime();
+        if (now - lastSave > 2.0)
+        {
+            SaveSettings();
+            lastSave = now;
+        }
     }
     if (FAILED(renderError_))
     {
