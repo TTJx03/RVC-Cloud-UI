@@ -66,6 +66,16 @@ struct BridgeSnapshot
     double      bufferMs = 0;
     long long   dropped = 0;
     long long   underruns = 0;
+    long long   recentDropped = 0, recentUnderruns = 0;
+    double      e2eMs = -1;
+    std::string loadedModel;
+    bool        accelDetected = false, cudaGraph = false,
+                prewarm = false, precisionOk = true,
+                accelModelLoaded = false;
+    std::string precision, accelPrecisionMode;
+    std::string articulationStatus = "云端干声: 未检测";
+    bool        recordingActive = false;
+    double      recordingElapsed = 0, recordingPeakDb = -120;
     // 参数页
     std::vector<BridgeParamDef> paramDefs;
     std::map<std::string, double> params;
@@ -86,6 +96,7 @@ struct BridgeSnapshot
     std::string deployStep, deployMessage = "尚未部署";
     std::string autodlEndpoint, autodlBalance = "余额: 未查询";
     bool hasAutodlToken = false;
+    std::string cloudNotes;
 };
 
 class BridgeClient

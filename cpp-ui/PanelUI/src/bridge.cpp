@@ -377,6 +377,37 @@ struct BridgeClient::Impl
         if (const Json* v = state->Find("summary");
             v && v->type == Json::String)
             snapshot.summary = v->str;
+        if (const Json* accel = state->Find("accel");
+            accel && accel->type == Json::Object)
+        {
+            auto abool = [&accel](const char* k, bool& out) {
+                if (const Json* v = accel->Find(k);
+                    v && v->type == Json::Bool)
+                    out = v->boolean;
+            };
+            abool("detected", snapshot.accelDetected);
+            abool("cuda_graph", snapshot.cudaGraph);
+            abool("prewarm", snapshot.prewarm);
+            abool("precision_ok", snapshot.precisionOk);
+            abool("model_loaded", snapshot.accelModelLoaded);
+            snapshot.precision = accel->Str("precision");
+            snapshot.accelPrecisionMode = accel->Str("precision_mode");
+        }
+        snapshot.articulationStatus =
+            state->Str("articulation_status");
+        if (const Json* rec = state->Find("recording");
+            rec && rec->type == Json::Object)
+        {
+            if (const Json* v = rec->Find("active");
+                v && v->type == Json::Bool)
+                snapshot.recordingActive = v->boolean;
+            if (const Json* v = rec->Find("elapsed");
+                v && v->type == Json::Number)
+                snapshot.recordingElapsed = v->number;
+            if (const Json* v = rec->Find("peak_db");
+                v && v->type == Json::Number)
+                snapshot.recordingPeakDb = v->number;
+        }
         if (const Json* v = state->Find("mode");
             v && v->type == Json::String)
             snapshot.mode = v->str;
@@ -556,6 +587,7 @@ struct BridgeClient::Impl
             clist("log", snapshot.cloudLog);
             cstr("autodl_endpoint", snapshot.autodlEndpoint);
             cstr("autodl_balance", snapshot.autodlBalance);
+            cstr("notes", snapshot.cloudNotes);
             cbool("has_autodl_token", snapshot.hasAutodlToken);
             if (const Json* deploy = cloud->Find("deploy");
                 deploy && deploy->type == Json::Object)
@@ -601,6 +633,16 @@ struct BridgeClient::Impl
             num("underruns", underruns);
             snapshot.dropped = static_cast<long long>(dropped);
             snapshot.underruns = static_cast<long long>(underruns);
+            double recentD = 0, recentU = 0;
+            num("recent_dropped", recentD);
+            num("recent_underruns", recentU);
+            snapshot.recentDropped =
+                static_cast<long long>(recentD);
+            snapshot.recentUnderruns =
+                static_cast<long long>(recentU);
+            snapshot.e2eMs = -1;
+            num("e2e_ms", snapshot.e2eMs);
+            snapshot.loadedModel = stats->Str("loaded_model");
         }
     }
 

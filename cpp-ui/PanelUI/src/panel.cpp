@@ -747,6 +747,56 @@ void UI::DrawRvcBody()
         if (c->bridge) c->bridge->SendCommand(method, params);
     };
 
+    // ---- 主控台（模型 / 隧道 / 延迟统计，与 Qt 版一致）----
+    {
+        ImVec2 mn(left, y), mx(right, y + 52.0f * s);
+        FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        const std::string modelName =
+            !core.loadedModel.empty() ? core.loadedModel
+            : !core.currentModel.empty() ? core.currentModel
+                                         : "未选择模型";
+        Text(dl, fn->uiBold, 14.0f * s,
+             ImVec2(mn.x + 14.0f * s, mn.y + 7.0f * s),
+             A(th->ink), modelName.c_str());
+        const ImVec2 nameExt = Measure(fn->uiBold, 14.0f * s,
+                                       modelName.c_str());
+        const std::string tunnelText =
+            core.mode == "local"
+                ? "本地模式"
+                : (core.tunnelActive ? "SSH 隧道: 已建立"
+                                     : "SSH 隧道: 未建立");
+        label(tunnelText.c_str(), 12.0f * s,
+              A(core.tunnelActive || core.mode == "local"
+                    ? Rgba(61, 220, 132, 1.0f) : th->ink2),
+              mn.x + 24.0f * s + nameExt.x, mn.y + 9.0f * s);
+        char stats[256];
+        auto ms = [](double v, const char* fmt, char* buf,
+                     size_t n) {
+            if (v < 0) snprintf(buf, n, "—");
+            else snprintf(buf, n, fmt, v);
+        };
+        char e2e[32], rtt[32], inf[32], bufMs[32];
+        ms(core.e2eMs, "≈%.0f ms", e2e, sizeof(e2e));
+        ms(core.rttMs, "%.0f ms", rtt, sizeof(rtt));
+        ms(core.inferenceMs, "%.1f ms", inf, sizeof(inf));
+        if (core.audioActive)
+            snprintf(bufMs, sizeof(bufMs), "%.0f ms", core.bufferMs);
+        else
+            snprintf(bufMs, sizeof(bufMs), "—");
+        snprintf(stats, sizeof(stats),
+                 "端到端 %s   网络往返 %s   云端推理 %s   "
+                 "播放缓冲 %s   丢块 / 欠载 %lld/%lld"
+                 "（近1分钟 %lld/%lld）",
+                 e2e, rtt, inf, bufMs, core.dropped, core.underruns,
+                 core.recentDropped, core.recentUnderruns);
+        dl->PushClipRect(mn, mx, true);
+        label(stats, 12.0f * s, A(th->ink2),
+              mn.x + 14.0f * s, mn.y + 30.0f * s);
+        dl->PopClipRect();
+        y += 52.0f * s + 16.0f * s;
+    }
+
     // ---- 运行模式 ----
     label("运行模式", 13.0f * s, A(th->ink2), left, y);
     y += 24.0f * s;
@@ -892,7 +942,7 @@ void UI::DrawRvcBody()
     // ---- 模型行（可滚轮滚动） ----
     const float rowH2 = 46.0f * s;
     const float listTop = y;
-    const float listBot = bodyBot - 104.0f * s;
+    const float listBot = bodyBot - 150.0f * s;
     const float content = rowH2 * (float)allModels.size();
     const float limit = fmaxf(0.0f, content - (listBot - listTop));
     float& offset = st->scroll[S_RVC];
@@ -968,6 +1018,53 @@ void UI::DrawRvcBody()
                  jsonEscape(model.name) + "\"}");
     }
     dl->PopClipRect();
+
+    // ---- 模型操作：上传到云端 / 使用 ----
+    {
+        const float btnY = bodyBot - 142.0f * s;
+        const float btnW = (width - 10.0f * s) * 0.5f;
+        const bool hasModel = !core.currentModel.empty();
+        const bool isLocal = [&]() {
+            for (const BridgeModel& m : core.models)
+                if (m.name == core.currentModel) return true;
+            return false;
+        }();
+        struct ModelBtn { const char* text; const char* method;
+                          bool enabled; bool primary; };
+        const ModelBtn btns[2] = {
+            { "上传到云端", "upload_model",
+              hasModel && isLocal && core.mode != "local" &&
+                  core.busy.empty(), false },
+            { "使用", "use_model",
+              hasModel && core.busy.empty(), true },
+        };
+        for (int i = 0; i < 2; ++i)
+        {
+            ImVec2 mn(left + i * (btnW + 10.0f * s), btnY);
+            ImVec2 mx(mn.x + btnW, btnY + 38.0f * s);
+            const bool hover = btns[i].enabled &&
+                               ImGui::IsMouseHoveringRect(mn, mx);
+            FillRoundRect(dl, mn, mx, 10.0f * s,
+                          A(btns[i].primary && btns[i].enabled
+                                ? th->accentB
+                                : (hover ? th->rowHover : th->chipBg),
+                            btns[i].enabled ? 1.0f : 0.45f));
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair),
+                            1.0f);
+            TextCentered(dl, fn->uiBold, 13.0f * s, mn, mx,
+                         A(btns[i].primary && btns[i].enabled
+                               ? (th->night
+                                      ? Rgba(24, 28, 34, 1.0f)
+                                      : Rgba(240, 244, 248, 1.0f))
+                               : th->ink,
+                           btns[i].enabled ? 1.0f : 0.5f),
+                         btns[i].text);
+            if (hover && ImGui::IsMouseClicked(0))
+                send(btns[i].method,
+                     "{\"name\":\"" +
+                         jsonEscape(core.currentModel) + "\"}");
+        }
+    }
 
     // ---- 开始/停止 + 状态 ----
     {
@@ -1390,7 +1487,7 @@ void UI::DrawParamsBody()
     segmented("F0 提取方法", { "pm", "rmvpe", "fcpe" },
               core.f0Method, "f0_method");
     segmented("推理精度", { "auto", "fp16", "fp32" },
-              core.precisionMode, "precision_mode");
+              core.accelPrecisionMode, "precision_mode");
 
     auto toggleRow = [&](const char* title, const char* desc,
                          bool on, const char* method) {
@@ -1517,10 +1614,60 @@ void UI::DrawParamsBody()
         }
     };
 
-    // 咬字算法：推理精度下面、基础参数上面
-    toggleRow("启用咬字算法", "改善咬字清晰度（云端/本地引擎执行）",
-              core.articulation, "set_articulation");
-    y += 10.0f * s;
+    // 咬字算法：推理精度下面、基础参数上面；带录制干声与干声状态
+    {
+        ImVec2 mn(left, y), mx(right, y + rowH2 - 6.0f * s);
+        FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
+        label("启用咬字算法", 13.5f * s, A(th->ink),
+              mn.x + 14.0f * s, mn.y + 7.0f * s);
+        const std::string desc = core.recordingActive
+            ? ("录制中… 已录制 " +
+               std::to_string((int)core.recordingElapsed) +
+               " 秒，请连续说话")
+            : (core.articulationStatus.empty()
+                   ? "云端干声: 未检测" : core.articulationStatus);
+        const bool padOk =
+            desc.find("✓") != std::string::npos ||
+            desc.find("已上传") != std::string::npos;
+        label(desc.c_str(), 11.5f * s,
+              A(padOk ? Rgba(61, 220, 132, 1.0f) : th->ink2, 0.95f),
+              mn.x + 14.0f * s, mn.y + 26.0f * s);
+        // 录制干声按钮
+        ImVec2 bmn(mx.x - 196.0f * s, mn.y + 8.0f * s);
+        ImVec2 bmx(mx.x - 76.0f * s, mn.y + 38.0f * s);
+        const bool bHover = ImGui::IsMouseHoveringRect(bmn, bmx);
+        FillRoundRect(dl, bmn, bmx, 9.0f * s,
+                      A(core.recordingActive
+                            ? Rgba(220, 38, 38, 1.0f)
+                            : th->accentB));
+        TextCentered(dl, fn->uiBold, 12.5f * s, bmn, bmx,
+                     A(core.recordingActive
+                           ? Rgba(255, 255, 255, 1.0f)
+                           : (th->night
+                                  ? Rgba(24, 28, 34, 1.0f)
+                                  : Rgba(240, 244, 248, 1.0f))),
+                     core.recordingActive ? "取消录制" : "录制干声");
+        if (bHover && ImGui::IsMouseClicked(0))
+            send(core.recordingActive ? "cancel_recording"
+                                      : "record_articulation",
+                 "{}");
+        // 开关
+        ImVec2 tmn(mx.x - 58.0f * s, mn.y + 11.0f * s);
+        ImVec2 tmx(mx.x - 14.0f * s, mn.y + 35.0f * s);
+        FillRoundRect(dl, tmn, tmx, 12.0f * s,
+                      A(core.articulation ? th->accentB : th->track));
+        dl->AddCircleFilled(
+            ImVec2(core.articulation ? tmx.x - 12.0f * s
+                                     : tmn.x + 12.0f * s,
+                   (tmn.y + tmx.y) * 0.5f),
+            9.0f * s, A(Rgba(255, 255, 255, 1.0f)));
+        if (ImGui::IsMouseHoveringRect(tmn, tmx) &&
+            ImGui::IsMouseClicked(0))
+            send("set_articulation",
+                 core.articulation ? "{\"value\":false}"
+                                   : "{\"value\":true}");
+        y += rowH2 + 10.0f * s;
+    }
     drawPage("basic", "基础参数");
     // WASAPI 独占：基础参数下面、高级模式上面
     toggleRow("WASAPI 独占模式",
@@ -1728,6 +1875,7 @@ void UI::DrawCloudBody()
     static float scroll = 0.0f, scrollTarget = 0.0f;
     static std::string focused;
     static std::map<std::string, std::string> edits;
+    static bool notesOpenState = false;
 
     auto label = [&](const char* text, float size, ImU32 col,
                      float x, float top) {
@@ -1764,7 +1912,9 @@ void UI::DrawCloudBody()
     contentH += 24.0f * s + 92.0f * s + 14.0f * s;   // 部署进度
     contentH += 44.0f * s * 2 + 14.0f * s;            // 部署按钮组
     contentH += 24.0f * s + rowH2 + 14.0f * s;        // AutoDL
-    contentH += 24.0f * s + 150.0f * s + 16.0f * s;  // 日志
+    contentH += 24.0f * s + 150.0f * s + 14.0f * s;  // 日志
+    contentH += 38.0f * s + 16.0f * s;                // 注意事项头
+    if (notesOpenState) contentH += 560.0f * s;
     const float limit = fmaxf(0.0f, contentH - bodyH);
     if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, bodyTop),
                                    ImVec2(pMax.x, bodyBot)) &&
@@ -2195,6 +2345,76 @@ void UI::DrawCloudBody()
             ly += lineH;
         }
         dl->PopClipRect();
+        y += 150.0f * s + 14.0f * s;
+    }
+
+    // ---- 注意事项（红色，展开/收起，日志下面）----
+    {
+        ImVec2 mn(left, y), mx(right, y + 38.0f * s);
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(hover ? th->rowHover : th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s,
+                        A(Rgba(235, 120, 120, 0.5f)), 1.0f);
+        // 小三角（矢量绘制）
+        const float cx = mn.x + 20.0f * s;
+        const float cy = (mn.y + mx.y) * 0.5f;
+        if (notesOpenState)
+            dl->AddTriangleFilled(
+                ImVec2(cx - 6.0f * s, cy - 4.0f * s),
+                ImVec2(cx + 6.0f * s, cy - 4.0f * s),
+                ImVec2(cx, cy + 5.0f * s),
+                A(Rgba(255, 82, 82, 1.0f)));
+        else
+            dl->AddTriangleFilled(
+                ImVec2(cx - 4.0f * s, cy - 6.0f * s),
+                ImVec2(cx - 4.0f * s, cy + 6.0f * s),
+                ImVec2(cx + 5.0f * s, cy),
+                A(Rgba(255, 82, 82, 1.0f)));
+        label("注意事项", 13.5f * s, A(Rgba(255, 82, 82, 1.0f)),
+              mn.x + 38.0f * s, mn.y + 10.0f * s);
+        if (hover && ImGui::IsMouseClicked(0))
+            notesOpenState = !notesOpenState;
+        y += 38.0f * s + 10.0f * s;
+        if (notesOpenState && !core.cloudNotes.empty())
+        {
+            // 按宽度折行绘制（红色小字）
+            const float maxW = width - 8.0f * s;
+            std::string line;
+            auto flush = [&]() {
+                if (line.empty()) return;
+                label(line.c_str(), 12.0f * s,
+                      A(Rgba(255, 120, 120, 1.0f), 0.92f),
+                      left + 4.0f * s, y);
+                y += 17.0f * s;
+                line.clear();
+            };
+            const std::string& text = core.cloudNotes;
+            for (size_t i = 0; i < text.size();)
+            {
+                if (text[i] == '\n') { flush(); ++i; continue; }
+                size_t len = 1;
+                const unsigned char ch =
+                    static_cast<unsigned char>(text[i]);
+                if (ch >= 0xF0) len = 4;
+                else if (ch >= 0xE0) len = 3;
+                else if (ch >= 0xC0) len = 2;
+                if (i + len > text.size()) len = text.size() - i;
+                const std::string next =
+                    line + text.substr(i, len);
+                if (!line.empty() &&
+                    Measure(fn->ui, 12.0f * s, next.c_str()).x >
+                        maxW)
+                {
+                    flush();
+                    line = text.substr(i, len);
+                }
+                else line = next;
+                i += len;
+            }
+            flush();
+            y += 6.0f * s;
+        }
     }
     dl->PopClipRect();
 
@@ -2257,9 +2477,37 @@ void UI::DrawCloudBody()
 void UI::DrawBody()
 {
     if (s <= 0 || bodyH <= 0) return;
-    if (st->section == S_RVC) { DrawRvcBody(); return; }
-    if (st->section == S_PARAMS) { DrawParamsBody(); return; }
-    if (st->section == S_CLOUD) { DrawCloudBody(); return; }
+    if (st->section == S_RVC || st->section == S_PARAMS ||
+        st->section == S_CLOUD)
+    {
+        // 自研页切换动画：与原有页一致的淡入 + 上浮入场
+        static int lastSection = -1;
+        static double sectionSince = 0.0;
+        if (st->section != lastSection)
+        {
+            lastSection = st->section;
+            sectionSince = c->now;
+        }
+        const bool animate = st->rows[S_MOTION][0].b &&
+                             !st->reduceMotion;
+        const float t = animate
+            ? Saturate((float)((c->now - sectionSince) / 0.28))
+            : 1.0f;
+        const float ease = 1.0f - (1.0f - t) * (1.0f - t);
+        const float savedTop = bodyTop;
+        bodyTop += (1.0f - ease) * 16.0f * s;
+        if (st->section == S_RVC) DrawRvcBody();
+        else if (st->section == S_PARAMS) DrawParamsBody();
+        else DrawCloudBody();
+        bodyTop = savedTop;
+        if (t < 1.0f)
+            FillRoundRect(dl, ImVec2(pMin.x, bodyTop),
+                          ImVec2(pMax.x, bodyBot), 0,
+                          A(th->night ? Rgba(8, 10, 14, 1.0f)
+                                      : Rgba(245, 247, 250, 1.0f),
+                            (1.0f - ease) * 0.55f));
+        return;
+    }
     const int rowCount = kSections[st->section].RowCount();
     const int slots = st->section == S_GENERAL ? 7 : rowCount;
     const float density = (st->rows[S_LAYOUT][0].b ? 0.80f : 1.0f) * st->rows[S_LAYOUT][3].f / 44;
@@ -2336,6 +2584,53 @@ void UI::DrawFoot()
                                               : Rgba(248, 113, 113, 0.9f);
         dl->AddCircleFilled(dot, dotR, A(dotCol), 24);
         Text(dl, fn->ui, size, pos, A(th->ink2), label);
+        // CUDA Graph / 图预热 / 精度规则：未检测红、已启用绿，
+        // 与核心状态放在一起（右下角）
+        if (c->core.connected)
+        {
+            const BridgeSnapshot& core = c->core;
+            struct AccelItem { std::string text; bool ok; };
+            std::string precisionText = "精度规则 未检测";
+            bool precisionOk = false;
+            if (core.accelDetected)
+            {
+                const char* name =
+                    core.precision == "fp16" ? "FP16"
+                    : core.precision == "fp32" ? "FP32"
+                    : core.precision == "cpu" ? "CPU" : "未检测";
+                precisionText = std::string("精度规则 ") + name +
+                                " (" + core.accelPrecisionMode + ")";
+                precisionOk = (core.precision == "fp16" ||
+                               core.precision == "fp32") &&
+                              core.precisionOk;
+            }
+            const AccelItem items[3] = {
+                { core.accelDetected
+                      ? (core.cudaGraph ? "CUDA Graph 已启用"
+                                        : "CUDA Graph 未启用")
+                      : "CUDA Graph 未检测",
+                  core.accelDetected && core.cudaGraph },
+                { core.accelDetected
+                      ? (core.prewarm ? "图预热 已完成"
+                         : core.accelModelLoaded ? "图预热 未完成"
+                                                 : "图预热 等待选模型")
+                      : "图预热 未检测",
+                  core.accelDetected && core.prewarm },
+                { precisionText, precisionOk },
+            };
+            float x = dot.x - 14.0f * s;
+            for (int i = 2; i >= 0; --i)
+            {
+                const ImVec2 ext = Measure(fn->ui, size,
+                                           items[i].text.c_str());
+                x -= ext.x;
+                Text(dl, fn->ui, size, ImVec2(x, pos.y),
+                     A(items[i].ok ? Rgba(61, 220, 132, 1.0f)
+                                   : Rgba(255, 82, 82, 1.0f)),
+                     items[i].text.c_str());
+                x -= 12.0f * s;
+            }
+        }
     }
 }
 

@@ -44,7 +44,8 @@ from pathlib import Path
 
 from client.config import (
     F0_METHODS, FX_DEFS, PARAM_DEFS, PRECISION_MODES, PRESET_NAMES,
-    apply_preset, clamp_params, fx_state, load_config, save_config,
+    NOTES_TEXT, apply_preset, clamp_params, fx_state,
+    load_config, save_config,
 )
 from client import cloud as cloud_mod
 from client.service import Backend
@@ -103,6 +104,10 @@ class CoreBridgeHandler:
                        "started_at": 0.0, "done": False,
                        "ok": False, "message": "尚未部署"}
         self.autodl_balance = "余额: 未查询"
+        self.articulation_status = "云端干声: 未检测"
+        self.recording = {"active": False, "elapsed": 0.0,
+                          "peak_db": -120.0}
+        self._record_cancel = threading.Event()
         self._host_key_prompt = None
         self._host_key_event = threading.Event()
         self._host_key_answer = False
@@ -151,6 +156,16 @@ class CoreBridgeHandler:
     def _on_stats(self, meta):
         if isinstance(meta, dict):
             self._last_stats = meta
+            status = meta.get("engine_status")
+            if isinstance(status, dict) and \
+                    "articulation_pad_cloud" in status:
+                where = ("本地服务干声"
+                         if self.backend.state.get("mode") == "local"
+                         else "云端干声")
+                self.articulation_status = (
+                    f"{where}: ✓ 有效"
+                    if status["articulation_pad_cloud"]
+                    else f"{where}: 无 (请录制)")
         self._emit_state(throttle=1.0)
 
     def _on_disconnected(self, reason):
@@ -281,22 +296,65 @@ class CoreBridgeHandler:
                     s.get("autodl_endpoint", "")),
                 "has_autodl_token": bool(s.get("autodl_token")),
                 "autodl_balance": self.autodl_balance,
+                "notes": NOTES_TEXT,
             },
             "host_key_prompt": self._host_key_prompt,
             "busy": self.busy,
             "status_text": self.status_text,
-            "stats": {
-                "rtt_ms": client.last_rtt_ms if client else None,
-                "inference_ms": b.last_inference_ms,
-                "buffer_ms": round(b.audio.buffer_ms, 1),
-                "dropped": b.audio.dropped_blocks,
-                "underruns": b.audio.underruns,
-            },
+            "stats": self._stats(),
+            "accel": self._accel(),
+            "articulation_status": self.articulation_status,
+            "recording": dict(self.recording),
         }
         state["summary"] = _summary(state)
         if state["streaming"]:
             state["summary"] += " · 变声中"
         return state
+
+    def _stats(self) -> dict:
+        b = self.backend
+        client = b.client
+        now = time.monotonic()
+        rtt = client.last_rtt_ms if client else None
+        inference = b.last_inference_ms
+        sample_ms = float(
+            b.state.get("params", {}).get("sample_length", 0.3)) * 1000
+        buffer_ms = round(b.audio.buffer_ms, 1)
+        return {
+            "rtt_ms": rtt,
+            "inference_ms": inference,
+            "buffer_ms": buffer_ms,
+            "dropped": b.audio.dropped_blocks,
+            "underruns": b.audio.underruns,
+            "recent_dropped": b.audio.recent_drops.count(now),
+            "recent_underruns": b.audio.recent_underruns.count(now),
+            "e2e_ms": (round(sample_ms + rtt + inference + buffer_ms)
+                       if rtt is not None and inference is not None
+                       else None),
+            "loaded_model": str(
+                (client.loaded_model if client else "") or ""),
+        }
+
+    def _accel(self) -> dict:
+        status = (self._last_stats or {}).get("engine_status")
+        if not isinstance(status, dict):
+            client = self.backend.client
+            ready = (client.ready_info or {}) if client else {}
+            status = ready.get("engine_status")
+        if not isinstance(status, dict):
+            return {"detected": False}
+        return {
+            "detected": True,
+            "cuda_graph": bool(status.get("cuda_graph")),
+            "prewarm": bool(status.get("cuda_graph_prewarm")),
+            "precision": str(status.get("precision") or ""),
+            "precision_mode": str(
+                status.get("precision_mode") or "auto"),
+            "precision_ok": status.get("precision_ok", True)
+                            is not False,
+            "model_loaded": bool(status.get("model_loaded")),
+            "pad": status.get("articulation_pad_cloud"),
+        }
 
     # -- persistence -----------------------------------------------------
     def _persist(self) -> dict:
@@ -361,6 +419,19 @@ class CoreBridgeHandler:
             return self._run_async(
                 f"切换模型 {name}",
                 lambda: b.use_model(name, progress=self._upload_progress))
+        if method == "upload_model":
+            name = str(params.get("name", "")).strip()
+            if not name:
+                raise BridgeError("bad_params", "upload_model 需要 name")
+            return self._run_async(
+                f"上传模型 {name}",
+                lambda: self._upload_model(name))
+        if method == "record_articulation":
+            return self._run_async("录制干声",
+                                   self._record_articulation)
+        if method == "cancel_recording":
+            self._record_cancel.set()
+            return self.state()
         if method == "set_device":
             kind = str(params.get("kind", ""))
             label = str(params.get("label", ""))
@@ -482,6 +553,155 @@ class CoreBridgeHandler:
             self.status_text = b.stop_streaming()
             return self.state()
         raise BridgeError("unknown_method", f"未知命令: {method}")
+
+    def _upload_model(self, name):
+        b = self.backend
+        entry = next((m for m in b.local_models()
+                      if m.get("name") == name), None)
+        if entry is None:
+            raise ValueError(
+                f"本地模型目录里没有 {name}（已在云端的模型无需上传）")
+        files = [Path(p) for p in entry.get("files", [])]
+        files.sort(key=lambda p: 0 if p.suffix.lower() == ".pth"
+                   else 1)
+        client = b.ensure_client()
+        for path in files:
+            client.upload_model(
+                path,
+                progress=lambda sent, total, n=path.name:
+                    self._upload_progress(sent, total, n))
+        b.remote_models = client.request_models()
+        return f"模型 {name} 已上传到云端"
+
+    def _record_articulation(self):
+        """录制约 5 秒干声并上传云端（与 Qt 版流程一致）。"""
+        from client import app as legacy
+        from client.service import sd
+        b = self.backend
+        s = b.state
+        if b.streaming or b.audio.active:
+            raise ValueError("变声进行中不能录制干声, 请先停止变声。")
+        if sd is None:
+            raise ValueError("未安装 sounddevice, 无法录制本地麦克风。")
+        kwargs = {}
+        if s.get("mode") != "local":
+            kwargs = b.cloud_kwargs()
+            missing = b.ssh_missing(kwargs)
+            if missing:
+                raise ValueError(f"还缺少 SSH 信息: {missing}")
+        b.refresh_devices()
+        mic = b.selected_device(b.input_devices, s.get("mic_device"))
+        if mic is None:
+            raise ValueError("未发现麦克风输入设备, 请检查后刷新设备。")
+        try:
+            default_index = sd.default.device[0]
+        except Exception:
+            default_index = None
+        candidates = legacy.record_stream_candidates(
+            mic, b.input_devices,
+            float(s["params"]["sample_length"]),
+            default_index=default_index)
+        rate = candidates[0]["samplerate"]
+        total_frames = int(rate * legacy.ARTICULATION_RECORD_SECONDS)
+        used, chunks, recorded = {}, [], [0]
+        self._record_cancel.clear()
+        done_evt = threading.Event()
+
+        def callback(data, frames, _time, _status):
+            if self._record_cancel.is_set():
+                return
+            chunks.append(bytes(data))
+            recorded[0] += frames
+            if recorded[0] >= used.get("total_frames", total_frames):
+                done_evt.set()
+
+        self.recording = {"active": True, "elapsed": 0.0,
+                          "peak_db": -120.0}
+        self.articulation_status = "录制中… 请连续说话约 5 秒"
+        self._emit_state()
+        stream = None
+        try:
+            stream, cand, _errors = legacy.open_record_stream(
+                sd, candidates, callback,
+                wasapi_exclusive=bool(s.get("wasapi_exclusive")))
+            used.update(cand)
+            used["total_frames"] = int(
+                cand["samplerate"]
+                * legacy.ARTICULATION_RECORD_SECONDS)
+            deadline = (time.monotonic()
+                        + legacy.ARTICULATION_RECORD_SECONDS + 2)
+            while (not done_evt.is_set()
+                   and not self._record_cancel.is_set()
+                   and time.monotonic() < deadline):
+                done_evt.wait(timeout=0.1)
+                cur_rate = used.get("samplerate", rate)
+                self.recording = {
+                    "active": True,
+                    "elapsed": round(min(
+                        recorded[0] / cur_rate,
+                        legacy.ARTICULATION_RECORD_SECONDS), 1),
+                    "peak_db": round(
+                        legacy.pcm16_peak_dbfs(chunks[-1])
+                        if chunks else -120.0),
+                }
+                self._emit_state(throttle=0.2)
+        finally:
+            self.recording = {"active": False, "elapsed": 0.0,
+                              "peak_db": -120.0}
+            if stream is not None:
+                try:
+                    stream.stop(); stream.close()
+                except Exception:
+                    pass
+        if self._record_cancel.is_set():
+            self.articulation_status = "录制已取消"
+            return "干声录制已取消"
+        cur_rate = used.get("samplerate", rate)
+        cur_total = used.get("total_frames", total_frames)
+        pcm = b"".join(chunks)[:cur_total * 2]
+        peak_db = legacy.pcm16_peak_dbfs(pcm)
+        seconds = len(pcm) / 2 / max(cur_rate, 1)
+        if seconds < legacy.ARTICULATION_RECORD_SECONDS - 1.0:
+            self.articulation_status = (
+                f"录制不完整 (仅 {seconds:.1f} 秒), 未上传, 请重录")
+            raise ValueError(self.articulation_status)
+        if peak_db < -50.0:
+            self.articulation_status = (
+                f"没录到声音 ({seconds:.1f} 秒, "
+                f"峰值 {peak_db:.0f} dBFS), 未上传")
+            raise ValueError(
+                "几乎没有声音, 未上传。请确认选对麦克风、没有静音, "
+                "靠近麦克风连续说话重录。")
+        if s.get("mode") == "local":
+            root = Path(str(s.get("local_rvc_root", "")))
+            folder = root / "rvc_articulation"
+            if not folder.is_dir():
+                raise ValueError(
+                    "未检测到咬字算法文件夹 rvc_articulation, "
+                    "请确认 RVC 根目录装有咬字算法。")
+            local_path = folder / "articulation_pad.wav"
+        else:
+            from client.config import default_config_path
+            local_path = (default_config_path().parent
+                          / "articulation_pad.wav")
+        legacy.write_wav_pcm16(local_path, pcm, cur_rate)
+        if s.get("mode") == "local":
+            self.articulation_status = (
+                f"本地服务干声: ✓ 有效 ({seconds:.1f} 秒, "
+                f"峰值 {peak_db:.0f} dBFS)")
+            return "干声已保存到本地服务"
+        self.articulation_status = (
+            f"录制完成 ({seconds:.1f} 秒, 峰值 {peak_db:.0f} dBFS), "
+            "正在上传云端…")
+        self._emit_state()
+        remote = cloud_mod.upload_articulation_pad(
+            local_path, str(s.get("cloud_install_dir", "")).strip(),
+            **kwargs)
+        self.articulation_status = (
+            f"干声已上传云端 ✓ ({seconds:.1f} 秒, "
+            f"峰值 {peak_db:.0f} dBFS)")
+        return (f"干声已上传到云端: {remote}。"
+                "勾选「启用咬字算法」后开始变声即可生效。")
 
     def _cloud_action(self, method, params=None):
         params = params or {}
