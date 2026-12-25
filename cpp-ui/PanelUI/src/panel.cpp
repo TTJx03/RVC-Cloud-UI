@@ -720,6 +720,8 @@ void UI::DrawRvcBody()
     static int deviceMenu = -1;          // -1 关，0 麦克风，1 输出
     static std::string deviceFilter;     // 搜索关键字
     static float deviceMenuScroll = 0.0f;
+    static float deviceMenuScrollTarget = 0.0f;
+    static int deviceMenuToggleFrame = -1;
     static ImVec2 deviceMenuRect[2];
     const float left = pMin.x + padX;
     const float right = pMax.x - padX;
@@ -830,22 +832,15 @@ void UI::DrawRvcBody()
             label(shown.c_str(), 12.5f * s, A(th->ink),
                   mn.x + 12.0f * s, mn.y + 19.0f * s);
             dl->PopClipRect();
-            // 下拉箭头（矢量绘制，字体里没有这个字形）
-            {
-                const ImVec2 c(mx.x - 16.0f * s,
-                               mn.y + devH * 0.5f);
-                dl->AddTriangleFilled(
-                    ImVec2(c.x - 5.0f * s, c.y - 3.0f * s),
-                    ImVec2(c.x + 5.0f * s, c.y - 3.0f * s),
-                    ImVec2(c.x, c.y + 4.0f * s), A(th->ink2));
-            }
+            // 整框任意位置点击展开/收起（无三角图标，界面更干净）
             if (hover && ImGui::IsMouseClicked(0))
             {
                 deviceMenu = (deviceMenu == i) ? -1 : i;
                 deviceFilter.clear();
-                deviceMenuScroll = 0.0f;
+                deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
                 deviceMenuRect[0] = mn;
                 deviceMenuRect[1] = mx;
+                deviceMenuToggleFrame = ImGui::GetFrameCount();
             }
         }
         y += devH + 18.0f * s;
@@ -980,11 +975,14 @@ void UI::DrawRvcBody()
         const bool busy = !core.busy.empty();
         const bool hover = core.connected && !busy &&
                            ImGui::IsMouseHoveringRect(mn, mx);
-        FillRoundRect(dl, mn, mx, 12.0f * s,
-                      A(core.streaming ? Rgba(220, 38, 38, 1.0f)
-                                       : th->accentB,
-                        busy ? 0.55f : 1.0f));
-        const char* btnText = busy ? core.busy.c_str()
+        // 忙碌/变声状态平滑过渡，不硬切
+        static float busyAnim = 0.0f;
+        busyAnim = Approach(busyAnim, busy ? 1.0f : 0.0f, 14.0f, c->dt);
+        const ImU32 btnCol = LerpColor(
+            core.streaming ? Rgba(220, 38, 38, 1.0f) : th->accentB,
+            th->chipBg, busyAnim * 0.45f);
+        FillRoundRect(dl, mn, mx, 12.0f * s, A(btnCol));
+        const char* btnText = busy ? "处理中"
                               : (core.streaming ? "停止变声"
                                                 : "开始变声");
         const ImU32 btnInk = core.streaming
@@ -994,11 +992,21 @@ void UI::DrawRvcBody()
         // 播放/停止图标：PanelUI 字体里没有对应字形，按其风格
         // 矢量绘制（圆角三角 / 圆角方块），与文字一起居中。
         const ImVec2 textExt = Measure(fn->uiBold, 15.0f * s, btnText);
-        const float iconW = busy ? 0.0f : 22.0f * s;
+        const float iconW = 22.0f * s;
         const float totalW = iconW + textExt.x;
         const float startX = (mn.x + mx.x - totalW) * 0.5f;
         const float centerY = (mn.y + mx.y) * 0.5f;
-        if (!busy)
+        if (busy)
+        {
+            // 旋转弧线加载动画（矢量绘制，与 PanelUI 风格一致）
+            const float cx = startX + 6.0f * s;
+            const float r = 7.0f * s;
+            const float a0 = (float)c->now * 5.0f;
+            dl->PathArcTo(ImVec2(cx, centerY), r, a0,
+                          a0 + 4.2f, 24);
+            dl->PathStroke(A(btnInk), ImDrawFlags_None, 2.2f * s);
+        }
+        else
         {
             if (core.streaming)
             {
@@ -1117,7 +1125,7 @@ void UI::DrawRvcBody()
                 buf[n++] = (char)(0x80 | (ch & 0x3F));
             }
             deviceFilter.append(buf, (size_t)n);
-            deviceMenuScroll = 0.0f;
+            deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace) &&
             !deviceFilter.empty())
@@ -1128,7 +1136,7 @@ void UI::DrawRvcBody()
                     0xC0) == 0x80)
                 --pos;
             deviceFilter.resize(pos);
-            deviceMenuScroll = 0.0f;
+            deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape))
             deviceMenu = -1;
@@ -1150,19 +1158,38 @@ void UI::DrawRvcBody()
         const float menuW = fminf(width, 560.0f * s);
         const float rowH3 = 32.0f * s;
         const float headH2 = 64.0f * s;
-        const float maxListH = 320.0f * s;
-        const float listH = fminf(maxListH,
-                                  rowH3 * (float)filtered.size());
-        ImVec2 mn(deviceMenuRect[0].x, deviceMenuRect[1].y + 6.0f * s);
+        // 菜单限高且完全收在面板内：优先在框下方展开，
+        // 下方不够且上方更宽敞时向上展开，高度按可用空间收缩。
+        const float spaceBelow = bodyBot - deviceMenuRect[1].y - 12.0f * s;
+        const float spaceAbove = deviceMenuRect[0].y - bodyTop - 12.0f * s;
+        const bool openUp = spaceBelow < 220.0f * s &&
+                            spaceAbove > spaceBelow;
+        const float avail = openUp ? spaceAbove : spaceBelow;
+        const float listH = fmaxf(
+            rowH3 * 3.0f,
+            fminf(320.0f * s,
+                  fminf(rowH3 * (float)filtered.size(),
+                        avail - headH2)));
+        ImVec2 mn(deviceMenuRect[0].x,
+                  openUp ? deviceMenuRect[0].y - headH2 - listH - 6.0f * s
+                         : deviceMenuRect[1].y + 6.0f * s);
         if (mn.x + menuW > right) mn.x = right - menuW;
-        if (mn.y + headH2 + listH > bodyBot)
-            mn.y = deviceMenuRect[0].y - headH2 - listH - 6.0f * s;
+        if (mn.x < left) mn.x = left;
+        mn.y = fmaxf(bodyTop + 6.0f * s,
+                     fminf(mn.y, bodyBot - headH2 - listH - 6.0f * s));
         ImVec2 mx(mn.x + menuW, mn.y + headH2 + listH);
 
-        FillRoundRect(dl, mn, mx, 12.0f * s,
-                      A(th->night ? Rgba(28, 32, 40, 0.98f)
-                                  : Rgba(250, 251, 253, 0.98f)));
-        StrokeRoundRect(dl, mn, mx, 12.0f * s, A(th->hair), 1.0f);
+        // 与面板一致的玻璃风格：渐变 + 描边 + 柔和阴影
+        FillRoundRect(dl, ImVec2(mn.x, mn.y + 6.0f * s),
+                      ImVec2(mx.x, mx.y + 6.0f * s), 14.0f * s,
+                      A(Rgba(0, 0, 0, th->night ? 0.35f : 0.16f)));
+        FillRoundRectVGradient(dl, mn, mx, 14.0f * s,
+                               A(th->glassTop), A(th->glassBot));
+        // 玻璃渐变偏透，叠一层实底保证列表可读
+        FillRoundRect(dl, mn, mx, 14.0f * s,
+                      A(th->night ? Rgba(24, 28, 36, 0.88f)
+                                  : Rgba(248, 250, 252, 0.90f)));
+        StrokeRoundRect(dl, mn, mx, 14.0f * s, A(th->glassLine), 1.0f);
 
         // 搜索框 + 常用筛选
         {
@@ -1202,7 +1229,7 @@ void UI::DrawRvcBody()
                 {
                     deviceFilter =
                         std::string(chip) == "全部" ? "" : chip;
-                    deviceMenuScroll = 0.0f;
+                    deviceMenuScroll = deviceMenuScrollTarget = 0.0f;
                 }
                 cx = cmx.x + 6.0f * s;
             }
@@ -1214,42 +1241,21 @@ void UI::DrawRvcBody()
                   mx.x - ext.x - 12.0f * s, mn.y + 42.0f * s);
         }
 
-        // 列表滚动：不用滚轮（防误操作切错设备），用右侧滚动条
-        // 拖动或点轨道翻页。
+        // 列表滚动：仅菜单展开且鼠标在菜单内时滚轮滚动，
+        // 不显示滚动条；选择仍需点击，不会误切设备。
         const float listTop2 = mn.y + headH2;
         const float limit2 =
             fmaxf(0.0f, rowH3 * (float)filtered.size() - listH);
-        deviceMenuScroll =
-            fmaxf(0.0f, fminf(deviceMenuScroll, limit2));
-        static bool deviceBarDragging = false;
-        if (limit2 > 0.0f)
-        {
-            const float barW = 10.0f * s;
-            ImVec2 bmn(mx.x - barW - 4.0f * s, listTop2 + 4.0f * s);
-            ImVec2 bmx(mx.x - 4.0f * s, mx.y - 4.0f * s);
-            const float trackH = bmx.y - bmn.y;
-            const float thumbH = fmaxf(
-                28.0f * s,
-                trackH * listH /
-                    (rowH3 * (float)filtered.size()));
-            const float thumbY = bmn.y +
-                (trackH - thumbH) * (deviceMenuScroll / limit2);
-            FillRoundRect(dl, bmn, bmx, barW * 0.5f, A(th->chipBg));
-            FillRoundRect(dl, ImVec2(bmn.x, thumbY),
-                          ImVec2(bmx.x, thumbY + thumbH),
-                          barW * 0.5f, A(th->ink3));
-            if (ImGui::IsMouseClicked(0) &&
-                ImGui::IsMouseHoveringRect(bmn, bmx))
-                deviceBarDragging = true;
-            if (!io2.MouseDown[0]) deviceBarDragging = false;
-            if (deviceBarDragging)
-            {
-                const float t = (io2.MousePos.y - bmn.y - thumbH * 0.5f) /
-                                fmaxf(1.0f, trackH - thumbH);
-                deviceMenuScroll =
-                    fmaxf(0.0f, fminf(t, 1.0f)) * limit2;
-            }
-        }
+        if (ImGui::IsMouseHoveringRect(mn, mx))
+            deviceMenuScrollTarget -= io2.MouseWheel * rowH3 * 2.0f;
+        deviceMenuScrollTarget =
+            fmaxf(0.0f, fminf(deviceMenuScrollTarget, limit2));
+        deviceMenuScroll = st->reduceMotion
+            ? deviceMenuScrollTarget
+            : Approach(deviceMenuScroll, deviceMenuScrollTarget,
+                       26.0f, c->dt);
+        if (fabsf(deviceMenuScroll - deviceMenuScrollTarget) < 0.05f)
+            deviceMenuScroll = deviceMenuScrollTarget;
         dl->PushClipRect(ImVec2(mn.x, listTop2), mx, true);
         for (size_t i = 0; i < filtered.size(); ++i)
         {
@@ -1257,7 +1263,7 @@ void UI::DrawRvcBody()
                               deviceMenuScroll;
             if (top + rowH3 < listTop2 || top > mx.y) continue;
             ImVec2 rmn(mn.x + 6.0f * s, top + 2.0f * s);
-            ImVec2 rmx(mx.x - 20.0f * s, top + rowH3 - 2.0f * s);
+            ImVec2 rmx(mx.x - 6.0f * s, top + rowH3 - 2.0f * s);
             const bool selected = *filtered[i] == current;
             const bool hover = ImGui::IsMouseHoveringRect(rmn, rmx);
             if (selected || hover)
@@ -1280,8 +1286,9 @@ void UI::DrawRvcBody()
         }
         dl->PopClipRect();
 
-        // 点击菜单外关闭
+        // 点击菜单外关闭（展开的那次点击不算）
         if (ImGui::IsMouseClicked(0) &&
+            ImGui::GetFrameCount() > deviceMenuToggleFrame &&
             !ImGui::IsMouseHoveringRect(mn, mx) &&
             !ImGui::IsMouseHoveringRect(deviceMenuRect[0],
                                         deviceMenuRect[1]))

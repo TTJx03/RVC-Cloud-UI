@@ -217,7 +217,19 @@ LRESULT App::HitTest(POINT p) const
     }
     const RoundedBounds& panel = shape_.panel;
     if (p.x < panel.left || p.x >= panel.right || p.y < panel.top || p.y >= panel.bottom)
-        return HTCLIENT;
+    {
+        // 面板外的透明边距不属于窗口判定区：点击穿透到下层，
+        // 只有图标栏与提示气泡保留判定。
+        auto inside = [&p](const RoundedBounds& b) {
+            return b.left < b.right && b.top < b.bottom &&
+                   p.x >= b.left && p.x < b.right &&
+                   p.y >= b.top && p.y < b.bottom;
+        };
+        if (inside(shape_.rail)) return HTCLIENT;
+        for (const RoundedBounds& hint : shape_.hints)
+            if (inside(hint)) return HTCLIENT;
+        return HTTRANSPARENT;
+    }
     const int border = (int)std::ceil(7.0f * dpi_);
     const int corner = (int)std::ceil(panel.diameter * 0.5f) + border;
     const int left = p.x - panel.left, right = panel.right - 1 - p.x;
