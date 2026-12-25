@@ -1187,14 +1187,42 @@ void UI::DrawRvcBody()
                   mx.x - ext.x - 12.0f * s, mn.y + 42.0f * s);
         }
 
-        // 列表（滚轮滚动）
+        // 列表滚动：不用滚轮（防误操作切错设备），用右侧滚动条
+        // 拖动或点轨道翻页。
         const float listTop2 = mn.y + headH2;
         const float limit2 =
             fmaxf(0.0f, rowH3 * (float)filtered.size() - listH);
-        if (ImGui::IsMouseHoveringRect(mn, mx))
-            deviceMenuScroll -= io2.MouseWheel * rowH3 * 2.0f;
         deviceMenuScroll =
             fmaxf(0.0f, fminf(deviceMenuScroll, limit2));
+        static bool deviceBarDragging = false;
+        if (limit2 > 0.0f)
+        {
+            const float barW = 10.0f * s;
+            ImVec2 bmn(mx.x - barW - 4.0f * s, listTop2 + 4.0f * s);
+            ImVec2 bmx(mx.x - 4.0f * s, mx.y - 4.0f * s);
+            const float trackH = bmx.y - bmn.y;
+            const float thumbH = fmaxf(
+                28.0f * s,
+                trackH * listH /
+                    (rowH3 * (float)filtered.size()));
+            const float thumbY = bmn.y +
+                (trackH - thumbH) * (deviceMenuScroll / limit2);
+            FillRoundRect(dl, bmn, bmx, barW * 0.5f, A(th->chipBg));
+            FillRoundRect(dl, ImVec2(bmn.x, thumbY),
+                          ImVec2(bmx.x, thumbY + thumbH),
+                          barW * 0.5f, A(th->ink3));
+            if (ImGui::IsMouseClicked(0) &&
+                ImGui::IsMouseHoveringRect(bmn, bmx))
+                deviceBarDragging = true;
+            if (!io2.MouseDown[0]) deviceBarDragging = false;
+            if (deviceBarDragging)
+            {
+                const float t = (io2.MousePos.y - bmn.y - thumbH * 0.5f) /
+                                fmaxf(1.0f, trackH - thumbH);
+                deviceMenuScroll =
+                    fmaxf(0.0f, fminf(t, 1.0f)) * limit2;
+            }
+        }
         dl->PushClipRect(ImVec2(mn.x, listTop2), mx, true);
         for (size_t i = 0; i < filtered.size(); ++i)
         {
@@ -1202,7 +1230,7 @@ void UI::DrawRvcBody()
                               deviceMenuScroll;
             if (top + rowH3 < listTop2 || top > mx.y) continue;
             ImVec2 rmn(mn.x + 6.0f * s, top + 2.0f * s);
-            ImVec2 rmx(mx.x - 6.0f * s, top + rowH3 - 2.0f * s);
+            ImVec2 rmx(mx.x - 20.0f * s, top + rowH3 - 2.0f * s);
             const bool selected = *filtered[i] == current;
             const bool hover = ImGui::IsMouseHoveringRect(rmn, rmx);
             if (selected || hover)
