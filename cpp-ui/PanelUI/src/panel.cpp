@@ -446,6 +446,36 @@ void UI::DrawRail()
             if (!isTheme) SelectSection(i);
         }
     }
+
+    // 底部关闭按钮（跟其他图标栏按钮同风格）
+    {
+        const float btnS = metrics.button * k;
+        const float along = metrics.Length() - metrics.endPadding - metrics.button * 0.5f;
+        const ImVec2 c0 = onRail(along * k, 0);
+        const ImVec2 mn(c0.x - btnS * 0.5f, c0.y - btnS * 0.5f);
+        const ImVec2 mx(c0.x + btnS * 0.5f, c0.y + btnS * 0.5f);
+
+        ImGui::SetCursorScreenPos(mn);
+        ImGui::InvisibleButton("##rail_close", ImVec2(btnS, btnS));
+        bool hovered = ImGui::IsItemHovered();
+        bool clicked = ImGui::IsItemClicked();
+        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+        if (hovered)
+            FillRoundRect(dl, mn, mx, 10.0f * k, A(th->railHover, 0.8f));
+
+        // 画一个 X
+        float r = 5.5f * k;
+        ImU32 col = hovered ? A(Rgba(230, 90, 90)) : A(th->railIcon);
+        dl->AddLine(ImVec2(c0.x - r, c0.y - r), ImVec2(c0.x + r, c0.y + r), col, 1.5f * k);
+        dl->AddLine(ImVec2(c0.x + r, c0.y - r), ImVec2(c0.x - r, c0.y + r), col, 1.5f * k);
+
+        if (clicked)
+        {
+            st->SpawnRipple(io.MousePos, mn, mx);
+            requestQuit = true;
+        }
+    }
 }
 
 void UI::SelectSection(int idx)
@@ -548,26 +578,6 @@ void UI::DrawHead()
         StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
         TextCentered(dl, fn->mono, fs, mn, mx, A(th->ink2), "v0.3");
         right -= w + 9.0f * s;
-    }
-
-    // 关闭按钮（最右上角）
-    {
-        float btn = 28.0f * s;
-        ImVec2 mn(pMax.x - padX - btn, pMin.y + 14.0f * s);
-        ImVec2 mx(mn.x + btn, mn.y + btn);
-        ImGui::SetCursorScreenPos(mn);
-        ImGui::InvisibleButton("##close", ImVec2(btn, btn));
-        bool hovered = ImGui::IsItemHovered();
-        bool clicked = ImGui::IsItemClicked();
-        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        float k = hovered ? 1.0f : 0.55f;
-        ImU32 col = A(hovered ? Rgba(220, 80, 80, 0.9f) : th->ink3, k);
-        float cx = (mn.x + mx.x) * 0.5f;
-        float cy = (mn.y + mx.y) * 0.5f;
-        float r = 5.0f * s;
-        dl->AddLine(ImVec2(cx - r, cy - r), ImVec2(cx + r, cy + r), col, 1.6f * s);
-        dl->AddLine(ImVec2(cx + r, cy - r), ImVec2(cx - r, cy + r), col, 1.6f * s);
-        if (clicked) requestQuit = true;
     }
 
     // 分隔线
