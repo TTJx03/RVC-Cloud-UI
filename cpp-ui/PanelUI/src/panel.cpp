@@ -749,7 +749,7 @@ void UI::DrawRvcBody()
 
     // ---- 主控台（模型 / 隧道 / 延迟统计，与 Qt 版一致）----
     {
-        ImVec2 mn(left, y), mx(right, y + 52.0f * s);
+        ImVec2 mn(left, y), mx(right, y + 46.0f * s);
         FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
         StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
         const std::string modelName =
@@ -792,9 +792,9 @@ void UI::DrawRvcBody()
                  core.recentDropped, core.recentUnderruns);
         dl->PushClipRect(mn, mx, true);
         label(stats, 12.0f * s, A(th->ink2),
-              mn.x + 14.0f * s, mn.y + 30.0f * s);
+              mn.x + 14.0f * s, mn.y + 26.0f * s);
         dl->PopClipRect();
-        y += 52.0f * s + 16.0f * s;
+        y += 46.0f * s + 12.0f * s;
     }
 
     // ---- 运行模式 ----
@@ -837,7 +837,7 @@ void UI::DrawRvcBody()
                 send("set_mode",
                      std::string("{\"mode\":\"") + modes[i].id + "\"}");
         }
-        y += segH + 20.0f * s;
+        y += segH + 14.0f * s;
     }
 
     // ---- 设备（下拉列表选择） ----
@@ -896,7 +896,7 @@ void UI::DrawRvcBody()
                 deviceMenuToggleFrame = ImGui::GetFrameCount();
             }
         }
-        y += devH + 18.0f * s;
+        y += devH + 12.0f * s;
     }
 
     // ---- 模型列表头 ----
@@ -933,10 +933,13 @@ void UI::DrawRvcBody()
     }
     if (allModels.empty())
     {
+        dl->PushClipRect(ImVec2(left, y),
+                         ImVec2(right, bodyBot - 150.0f * s), true);
         label("本地模型目录为空，把 .pth 放进下面目录后点刷新：",
-              13.0f * s, A(th->ink2), left, y);
+              13.0f * s, A(th->ink2), left, y + 4.0f * s);
         label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3),
-              left, y + 22.0f * s);
+              left, y + 26.0f * s);
+        dl->PopClipRect();
     }
 
     // ---- 模型行（可滚轮滚动） ----
@@ -1023,20 +1026,27 @@ void UI::DrawRvcBody()
     {
         const float btnY = bodyBot - 142.0f * s;
         const float btnW = (width - 10.0f * s) * 0.5f;
-        const bool hasModel = !core.currentModel.empty();
         const bool isLocal = [&]() {
             for (const BridgeModel& m : core.models)
                 if (m.name == core.currentModel) return true;
             return false;
         }();
+        const bool inList = [&]() {
+            for (const BridgeModel& m : allModels)
+                if (m.name == core.currentModel) return true;
+            return false;
+        }();
+        const bool hasModel = inList;
+        const bool canUse = hasModel && core.busy.empty() &&
+            (core.mode == "local" || core.tunnelActive ||
+             core.serverConnected);
         struct ModelBtn { const char* text; const char* method;
                           bool enabled; bool primary; };
         const ModelBtn btns[2] = {
             { "上传到云端", "upload_model",
               hasModel && isLocal && core.mode != "local" &&
                   core.busy.empty(), false },
-            { "使用", "use_model",
-              hasModel && core.busy.empty(), true },
+            { "使用", "use_model", canUse, true },
         };
         for (int i = 0; i < 2; ++i)
         {
@@ -1487,7 +1497,7 @@ void UI::DrawParamsBody()
     segmented("F0 提取方法", { "pm", "rmvpe", "fcpe" },
               core.f0Method, "f0_method");
     segmented("推理精度", { "auto", "fp16", "fp32" },
-              core.accelPrecisionMode, "precision_mode");
+              core.precisionMode, "precision_mode");
 
     auto toggleRow = [&](const char* title, const char* desc,
                          bool on, const char* method) {
