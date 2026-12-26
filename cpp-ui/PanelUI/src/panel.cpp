@@ -589,8 +589,11 @@ void UI::Row(int si, int ri, float top)
     float ra = 1.0f;
     if (trans)
     {
-        float t = (float)((c->now - st->sectionT) - (0.02 + 0.04 * ri)) / 0.5f;
-        ra = EaseRise(t);
+        const float dur = fmaxf(0.08f,
+                                st->rows[S_MOTION][4].f * 0.001f);
+        float t = (float)((c->now - st->sectionT) -
+                          (0.02 + 0.04 * ri) * (dur / 0.26f)) / dur;
+        ra = st->rows[S_MOTION][1].b ? EaseSpring(t) : EaseRise(t);
     }
     float dy = (1.0f - ra) * 8.0f * s;
 
@@ -2529,22 +2532,21 @@ void UI::DrawBody()
     if (st->section == S_RVC || st->section == S_PARAMS ||
         st->section == S_CLOUD)
     {
-        // 自研页切换动画：与原有页一致的淡入 + 上浮入场
-        static int lastSection = -1;
-        static double sectionSince = 0.0;
-        if (st->section != lastSection)
-        {
-            lastSection = st->section;
-            sectionSince = c->now;
-        }
+        // 自研页切换动画：与原有页同一套（动效页开关/时长/弹性曲线，
+        // 以 sectionT 为基准，EaseRise/EaseSpring + 8px 上浮淡入）
         const bool animate = st->rows[S_MOTION][0].b &&
                              !st->reduceMotion;
+        const float dur = fmaxf(0.08f,
+                                st->rows[S_MOTION][4].f * 0.001f);
         const float t = animate
-            ? Saturate((float)((c->now - sectionSince) / 0.28))
+            ? (float)((c->now - st->sectionT) - 0.02) / dur
             : 1.0f;
-        const float ease = 1.0f - (1.0f - t) * (1.0f - t);
+        const float ease = animate
+            ? (st->rows[S_MOTION][1].b ? EaseSpring(t)
+                                       : EaseRise(t))
+            : 1.0f;
         const float savedTop = bodyTop;
-        bodyTop += (1.0f - ease) * 16.0f * s;
+        bodyTop += (1.0f - ease) * 8.0f * s;
         if (st->section == S_RVC) DrawRvcBody();
         else if (st->section == S_PARAMS) DrawParamsBody();
         else DrawCloudBody();
@@ -2554,7 +2556,7 @@ void UI::DrawBody()
                           ImVec2(pMax.x, bodyBot), 0,
                           A(th->night ? Rgba(8, 10, 14, 1.0f)
                                       : Rgba(245, 247, 250, 1.0f),
-                            (1.0f - ease) * 0.55f));
+                            fmaxf(0.0f, 1.0f - ease) * 0.55f));
         return;
     }
     const int rowCount = kSections[st->section].RowCount();
