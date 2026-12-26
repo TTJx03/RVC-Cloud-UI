@@ -82,6 +82,7 @@ struct BridgeSnapshot
     std::string f0Method;
     std::string precisionMode;
     std::vector<std::string> presetNames;
+    std::string lastPreset;
     bool        wasapiExclusive = false;
     bool        articulation = false;
     std::vector<BridgeFx> fx;

@@ -1448,10 +1448,17 @@ void UI::DrawParamsBody()
                                 mx = ImVec2(cx + ext.x + 24.0f * s,
                                             y + 30.0f * s); }
             const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+            const bool active = name == core.lastPreset;
             FillRoundRect(dl, mn, mx, 9.0f * s,
-                          A(hover ? th->rowHover : th->chipBg));
+                          A(active ? th->accentB
+                                   : (hover ? th->rowHover
+                                            : th->chipBg)));
             StrokeRoundRect(dl, mn, mx, 9.0f * s, A(th->hair), 1.0f);
-            TextCentered(dl, fn->ui, 12.5f * s, mn, mx, A(th->ink),
+            TextCentered(dl, fn->ui, 12.5f * s, mn, mx,
+                         A(active ? (th->night
+                                         ? Rgba(24, 28, 34, 1.0f)
+                                         : Rgba(240, 244, 248, 1.0f))
+                                  : th->ink),
                          name.c_str());
             if (hover && ImGui::IsMouseClicked(0))
                 send("apply_preset",

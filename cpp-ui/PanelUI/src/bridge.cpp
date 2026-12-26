@@ -395,6 +395,7 @@ struct BridgeClient::Impl
         }
         snapshot.articulationStatus =
             state->Str("articulation_status");
+        snapshot.lastPreset = state->Str("last_preset");
         if (const Json* rec = state->Find("recording");
             rec && rec->type == Json::Object)
         {

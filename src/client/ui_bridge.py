@@ -105,6 +105,7 @@ class CoreBridgeHandler:
                        "ok": False, "message": "尚未部署"}
         self.autodl_balance = "余额: 未查询"
         self.articulation_status = "云端干声: 未检测"
+        self.last_preset = ""
         self.recording = {"active": False, "elapsed": 0.0,
                           "peak_db": -120.0}
         self._record_cancel = threading.Event()
@@ -252,6 +253,7 @@ class CoreBridgeHandler:
             "f0_methods": F0_METHODS,
             "precision_modes": PRECISION_MODES,
             "preset_names": PRESET_NAMES,
+            "last_preset": self.last_preset,
             "fx": fx_state(params),
             "fx_defs": [
                 {"name": name, "label": label,
@@ -487,6 +489,7 @@ class CoreBridgeHandler:
                 raise BridgeError("bad_params", f"未知预设: {name!r}")
             rtt = b.client.last_rtt_ms if b.client else None
             merged = apply_preset(b.current_params(), name, rtt_ms=rtt)
+            self.last_preset = name
             return self._set_params(merged)
         if method == "set_cloud_field":
             key = str(params.get("key", ""))
