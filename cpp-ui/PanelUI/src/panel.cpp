@@ -937,8 +937,23 @@ void UI::DrawRvcBody()
                          ImVec2(right, bodyBot - 150.0f * s), true);
         label("本地模型目录为空，把 .pth 放进下面目录后点刷新：",
               13.0f * s, A(th->ink2), left, y + 4.0f * s);
-        label(core.localModelsDir.c_str(), 12.0f * s, A(th->ink3),
-              left, y + 26.0f * s);
+        {
+            std::string rest = core.localModelsDir;
+            float py = y + 26.0f * s;
+            while (!rest.empty() && py < bodyBot - 158.0f * s)
+            {
+                size_t cut = rest.size();
+                while (cut > 1 &&
+                       Measure(fn->ui, 12.0f * s,
+                               rest.substr(0, cut).c_str()).x >
+                           width)
+                    --cut;
+                label(rest.substr(0, cut).c_str(), 12.0f * s,
+                      A(th->ink3), left, py);
+                rest = rest.substr(cut);
+                py += 17.0f * s;
+            }
+        }
         dl->PopClipRect();
     }
 
@@ -1931,7 +1946,39 @@ void UI::DrawCloudBody()
     contentH += 24.0f * s + rowH2 + 14.0f * s;        // AutoDL
     contentH += 24.0f * s + 150.0f * s + 14.0f * s;  // 日志
     contentH += 38.0f * s + 16.0f * s;                // 注意事项头
-    if (notesOpenState) contentH += 560.0f * s;
+    if (notesOpenState && !core.cloudNotes.empty())
+    {
+        const float maxW = width - 8.0f * s;
+        int lines = 0;
+        std::string line;
+        const std::string& text = core.cloudNotes;
+        for (size_t i = 0; i < text.size();)
+        {
+            if (text[i] == '\n')
+            {
+                if (!line.empty()) ++lines;
+                line.clear(); ++i; continue;
+            }
+            size_t len = 1;
+            const unsigned char ch =
+                static_cast<unsigned char>(text[i]);
+            if (ch >= 0xF0) len = 4;
+            else if (ch >= 0xE0) len = 3;
+            else if (ch >= 0xC0) len = 2;
+            if (i + len > text.size()) len = text.size() - i;
+            const std::string next = line + text.substr(i, len);
+            if (!line.empty() &&
+                Measure(fn->ui, 12.0f * s, next.c_str()).x > maxW)
+            {
+                ++lines;
+                line = text.substr(i, len);
+            }
+            else line = next;
+            i += len;
+        }
+        if (!line.empty()) ++lines;
+        contentH += lines * 17.0f * s + 16.0f * s;
+    }
     const float limit = fmaxf(0.0f, contentH - bodyH);
     if (ImGui::IsMouseHoveringRect(ImVec2(pMin.x, bodyTop),
                                    ImVec2(pMax.x, bodyBot)) &&
@@ -2373,23 +2420,8 @@ void UI::DrawCloudBody()
                       A(hover ? th->rowHover : th->chipBg, 0.55f));
         StrokeRoundRect(dl, mn, mx, 10.0f * s,
                         A(Rgba(235, 120, 120, 0.5f)), 1.0f);
-        // 小三角（矢量绘制）
-        const float cx = mn.x + 20.0f * s;
-        const float cy = (mn.y + mx.y) * 0.5f;
-        if (notesOpenState)
-            dl->AddTriangleFilled(
-                ImVec2(cx - 6.0f * s, cy - 4.0f * s),
-                ImVec2(cx + 6.0f * s, cy - 4.0f * s),
-                ImVec2(cx, cy + 5.0f * s),
-                A(Rgba(255, 82, 82, 1.0f)));
-        else
-            dl->AddTriangleFilled(
-                ImVec2(cx - 4.0f * s, cy - 6.0f * s),
-                ImVec2(cx - 4.0f * s, cy + 6.0f * s),
-                ImVec2(cx + 5.0f * s, cy),
-                A(Rgba(255, 82, 82, 1.0f)));
-        label("注意事项", 13.5f * s, A(Rgba(255, 82, 82, 1.0f)),
-              mn.x + 38.0f * s, mn.y + 10.0f * s);
+        TextCentered(dl, fn->uiBold, 13.5f * s, mn, mx,
+                     A(Rgba(255, 82, 82, 1.0f)), "注意事项");
         if (hover && ImGui::IsMouseClicked(0))
             notesOpenState = !notesOpenState;
         y += 38.0f * s + 10.0f * s;
