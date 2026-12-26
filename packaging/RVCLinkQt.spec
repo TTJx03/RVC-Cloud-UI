@@ -64,6 +64,7 @@ a = Analysis(
         "client.ssh_parse",
         "common.protocol",
         "sounddevice",
+        "soundcard",
         "paramiko",
         "soxr",
         "numpy",
