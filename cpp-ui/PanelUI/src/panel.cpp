@@ -2857,6 +2857,7 @@ void UI::DrawLocalBody(bool bridge)
     static bool menuOpen = false;
     static float menuScroll = 0.0f;
     static int menuFrame = -1;
+    static float menuTop = 0.0f;
     std::vector<std::string> wasapi;
     for (const auto& d : core.outputDevices)
         if (d.find("WASAPI") != std::string::npos) wasapi.push_back(d);
@@ -2881,6 +2882,7 @@ void UI::DrawLocalBody(bool bridge)
         {
             menuOpen = !menuOpen;
             menuFrame = ImGui::GetFrameCount();
+            menuTop = mx.y + 6.0f * s;
             if (menuOpen) send("refresh_devices", "{}");
         }
         y += 50.0f * s;
@@ -3008,8 +3010,8 @@ void UI::DrawLocalBody(bool bridge)
         const float itemH = 34.0f * s;
         const float menuH = fminf(
             (float)wasapi.size() * itemH + 8.0f * s,
-            fmaxf(80.0f * s, bodyBot - y - 8.0f * s));
-        ImVec2 mmn(left + 104.0f * s, y), mmx(right, y + menuH);
+            fmaxf(80.0f * s, bodyBot - menuTop - 8.0f * s));
+        ImVec2 mmn(left + 104.0f * s, menuTop), mmx(right, menuTop + menuH);
         FillRoundRect(dl, mmn, mmx, 12.0f * s, A(th->chipBg));
         StrokeRoundRect(dl, mmn, mmx, 12.0f * s, A(th->hair), 1.0f);
         if (ImGui::IsMouseHoveringRect(mmn, mmx))
