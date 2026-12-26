@@ -135,14 +135,18 @@ bool App::Init(HINSTANCE instance)
     wc.hIconSm       = wc.hIcon;
     if (!RegisterClassExW(&wc)) return false;
 
-    // 初始尺寸按 CSS 设计稿 1010x700，再乘 DPI
+    // 首次打开默认窗口比设计稿大一号，主页等内容不挤
     HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     dpi_ = ImGui_ImplWin32_GetDpiScaleForMonitor(primary);
-    int w = (int)(kDesignWidth * dpi_);
-    int h = (int)(kDesignHeight * dpi_);
+    int w = (int)(1180.0f * dpi_);
+    int h = (int)(820.0f * dpi_);
 
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int maxW = (int)((wa.right - wa.left) * 0.94f);
+    const int maxH = (int)((wa.bottom - wa.top) * 0.94f);
+    if (w > maxW) w = maxW;
+    if (h > maxH) h = maxH;
     int x = wa.left + ((wa.right - wa.left) - w) / 2;
     int y = wa.top + ((wa.bottom - wa.top) - h) / 2;
 

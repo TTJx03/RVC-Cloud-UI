@@ -2605,13 +2605,15 @@ void UI::DrawHomeBody()
 {
     const float left = pMin.x + padX;
     const float right = pMax.x - padX;
-    float y = bodyTop + 26.0f * s;
+    dl->PushClipRect(ImVec2(pMin.x, bodyTop),
+                     ImVec2(pMax.x, bodyBot), true);
+    float y = bodyTop + 22.0f * s;
     auto label = [&](const char* text, float size, ImU32 col,
                      float x, float top, bool bold = false) {
         Text(dl, bold ? fn->uiBold : fn->ui, size, ImVec2(x, top),
              col, text);
     };
-    // 作者头像（右上角，圆角）
+    // 作者头像（右上角，圆角）+ 下方社交图标（点击跳转）
     if (c->avatarTex)
     {
         const float av = 104.0f * s;
@@ -2623,47 +2625,110 @@ void UI::DrawHomeBody()
                             20.0f * s);
         StrokeRoundRect(dl, mn, mx, 20.0f * s, A(th->glassLine),
                         1.0f);
+        // 抖音 / B站 图标按钮
+        struct Social { const char* name; const char* url; int kind; };
+        const Social socials[2] = {
+            { "抖音", "https://v.douyin.com/xEVgxzOHbdQ/", 0 },
+            { "B站", "https://space.bilibili.com/310791776", 1 },
+        };
+        const float chipW = (av - 8.0f * s) * 0.5f;
+        const float chipY = y + av + 10.0f * s;
+        for (int i = 0; i < 2; ++i)
+        {
+            ImVec2 cmn(right - av + i * (chipW + 8.0f * s), chipY);
+            ImVec2 cmx(cmn.x + chipW, chipY + 34.0f * s);
+            const bool hover =
+                ImGui::IsMouseHoveringRect(cmn, cmx);
+            if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            FillRoundRect(dl, cmn, cmx, 10.0f * s,
+                          A(hover ? th->rowHover : th->chipBg));
+            StrokeRoundRect(dl, cmn, cmx, 10.0f * s,
+                            A(th->hair), 1.0f);
+            const ImVec2 ic(cmn.x + 16.0f * s,
+                            (cmn.y + cmx.y) * 0.5f);
+            const ImU32 col = A(th->ink);
+            if (socials[i].kind == 0)
+            {
+                // 抖音音符（简化矢量）
+                dl->AddCircle(ImVec2(ic.x + -2.0f * s, ic.y + 4.0f * s),
+                              4.2f * s, col, 20, 1.6f * s);
+                dl->AddLine(ImVec2(ic.x + 2.2f * s, ic.y + 4.0f * s),
+                            ImVec2(ic.x + 2.2f * s, ic.y + -7.0f * s),
+                            col, 1.6f * s);
+                dl->AddBezierQuadratic(
+                    ImVec2(ic.x + 2.2f * s, ic.y + -7.0f * s),
+                    ImVec2(ic.x + 7.5f * s, ic.y + -6.0f * s),
+                    ImVec2(ic.x + 7.0f * s, ic.y + -1.5f * s),
+                    col, 1.6f * s, 12);
+            }
+            else
+            {
+                // B站小电视（简化矢量）
+                const ImVec2 a = ImVec2(ic.x + -7.0f * s, ic.y + -3.0f * s);
+                const ImVec2 b = ImVec2(ic.x + 7.0f * s, ic.y + 7.0f * s);
+                dl->AddRect(a, b, col, 2.5f * s, 0, 1.6f * s);
+                dl->AddLine(ImVec2(ic.x + -4.5f * s, ic.y + -7.5f * s),
+                            ImVec2(ic.x + -1.0f * s, ic.y + -3.0f * s),
+                            col, 1.6f * s);
+                dl->AddLine(ImVec2(ic.x + 4.5f * s, ic.y + -7.5f * s),
+                            ImVec2(ic.x + 1.0f * s, ic.y + -3.0f * s),
+                            col, 1.6f * s);
+                dl->AddCircleFilled(ImVec2(ic.x + -3.0f * s, ic.y + 1.5f * s),
+                                    1.2f * s, col);
+                dl->AddCircleFilled(ImVec2(ic.x + 3.0f * s, ic.y + 1.5f * s),
+                                    1.2f * s, col);
+            }
+            label(socials[i].name, 12.5f * s, A(th->ink),
+                  cmn.x + 28.0f * s,
+                  (cmn.y + cmx.y) * 0.5f - 8.0f * s, true);
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+#ifdef _WIN32
+                ShellExecuteA(nullptr, "open", socials[i].url,
+                              nullptr, nullptr, SW_SHOWNORMAL);
+#endif
+            }
+        }
     }
     label("RVC Cloud", 34.0f * s, A(th->ink), left, y, true);
-    y += 52.0f * s;
+    y += 50.0f * s;
     label("云端显卡变声 · 本地手机变声", 15.0f * s,
           A(th->ink), left, y);
-    y += 44.0f * s;
+    y += 40.0f * s;
     const char* lines[] = {
-        "云端模式：一键部署，把 RVC 推理放到「租用的云端显卡",
-        "实例」上推理运行，本地只负责采集与播放；",
+        "云端模式：一键部署，把 RVC 推理放到「租用的云端显卡实例」上",
+        "推理运行，本地只负责采集与播放；",
         "",
         "本地模式：两种使用模式",
-        "『桥接（需要坐在电脑旁边）使用 ESP32 S3 或 ESP32 C5",
-        "刷好我提供好的固件，局域网连接好，本地变声设置好",
-        "就可以使用了』",
-        "『直连 使用 ESP32 S3 或 ESP32 C5 刷好我提供好的固件",
-        "+ 模块麦克风，局域网连接到电脑，在一定范围内就可以",
-        "正常使用了』",
+        "『桥接（需要坐在电脑旁边）使用 ESP32 S3 或 ESP32 C5 刷好我",
+        "提供好的固件，局域网连接好，本地变声设置好就可以使用了』",
+        "『直连 使用 ESP32 S3 或 ESP32 C5 刷好我提供好的固件 + 模块",
+        "麦克风，局域网连接到电脑，在一定范围内就可以正常使用了』",
     };
     for (const char* line : lines)
     {
         label(line, 13.5f * s, A(th->ink), left, y);
-        y += 24.0f * s;
+        y += 23.0f * s;
     }
-    y += 18.0f * s;
+    y += 14.0f * s;
     dl->AddLine(ImVec2(left, y), ImVec2(right, y), A(th->hair), 1.0f);
-    y += 24.0f * s;
-    label("作者", 13.0f * s, A(th->ink2), left, y);
-    label("TTJx03", 15.0f * s, A(th->ink), left + 64.0f * s,
-          y - 2.0f * s, true);
-    y += 30.0f * s;
-    label("UI 原型", 13.0f * s, A(th->ink2), left, y);
-    label("PanelUI · 万宸舟（优化 LNate）", 13.5f * s, A(th->ink),
-          left + 64.0f * s, y);
-    y += 30.0f * s;
-    label("渲染", 13.0f * s, A(th->ink2), left, y);
-    label("Direct3D 11", 13.5f * s, A(th->ink),
-          left + 64.0f * s, y);
-    y += 30.0f * s;
-    label("版权", 13.0f * s, A(th->ink2), left, y);
-    label("© RVC Cloud · 保留所有权利", 13.5f * s, A(th->ink),
-          left + 64.0f * s, y);
+    y += 20.0f * s;
+    struct Row { const char* k; const char* v; bool bold; };
+    const Row rows[] = {
+        { "作者", "TTJx03", true },
+        { "UI 原型", "PanelUI · 万宸舟（优化 LNate）", false },
+        { "渲染", "Direct3D 11", false },
+        { "版权", "© RVC Cloud · 保留所有权利", false },
+    };
+    for (const Row& row : rows)
+    {
+        label(row.k, 13.0f * s, A(th->ink2), left, y);
+        label(row.v, row.bold ? 15.0f * s : 13.5f * s, A(th->ink),
+              left + 64.0f * s, y - (row.bold ? 2.0f * s : 0.0f),
+              row.bold);
+        y += 27.0f * s;
+    }
+    dl->PopClipRect();
 }
 
 // 本地手机变声占位页（桥接/直连下一步做）
