@@ -635,6 +635,17 @@ void App::LoadSettings()
     }
     if (state_.section < 0) state_.section = 0;
     if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
+    // 按恢复的页面推导图标栏形态
+    if (state_.section == S_RVC || state_.section == S_PARAMS ||
+        state_.section == S_CLOUD)
+        state_.railMode = RailMode::Cloud;
+    else if (state_.section == S_BRIDGE ||
+             state_.section == S_DIRECT)
+        state_.railMode = RailMode::Local;
+    else if (state_.section == S_HOME)
+        state_.railMode = RailMode::Main;
+    else
+        state_.railMode = RailMode::Ui;
 
     // 图标栏停靠边
     auto loadEdge = [&](const wchar_t* key, RailEdge fallback) {

@@ -196,6 +196,71 @@ void DrawIcon(ImDrawList* dl, IconId id, ImVec2 center, float size, ImU32 col)
         d2d::StrokePolyline(dl, last, 3, col, sp.thick, false);
         break;
     }
+    case IconId::Phone:
+    {
+        dl->AddRect(sp.P(7.5f, 3.0f), sp.P(16.5f, 21.0f), col,
+                    2.2f * sp.s, 0, sp.thick);
+        const float speaker[] = { 10.6f, 6.0f, 13.4f, 6.0f };
+        Poly(dl, sp, speaker, 2, col, false);
+        dl->AddCircleFilled(sp.P(12.0f, 18.2f), 1.05f * sp.s, col);
+        break;
+    }
+    case IconId::Back:
+    {
+        const float shaft[] = { 20, 12, 5, 12 };
+        Poly(dl, sp, shaft, 2, col, false);
+        const float head[] = { 11, 5.5f, 4.5f, 12, 11, 18.5f };
+        Poly(dl, sp, head, 3, col, false);
+        break;
+    }
+    case IconId::Palette:
+    {
+        Arc(dl, sp, 12.0f, 12.0f, 8.2f, kPi * 0.15f, kPi * 1.85f, col);
+        Arc(dl, sp, 15.8f, 15.8f, 3.4f, -kPi * 0.35f, kPi * 0.85f, col);
+        dl->AddCircleFilled(sp.P(8.2f, 9.0f), 1.25f * sp.s, col);
+        dl->AddCircleFilled(sp.P(12.6f, 7.2f), 1.25f * sp.s, col);
+        dl->AddCircleFilled(sp.P(16.4f, 10.2f), 1.25f * sp.s, col);
+        dl->AddCircleFilled(sp.P(8.0f, 14.6f), 1.25f * sp.s, col);
+        break;
+    }
+    case IconId::Gear:
+    {
+        d2d::StrokeCircle(dl, sp.P(12, 12), 3.4f * sp.s, col, sp.thick);
+        for (int i = 0; i < 8; ++i)
+        {
+            const float a = i * kPi * 0.25f;
+            const float x = cosf(a), y = sinf(a);
+            dl->AddLine(sp.P(12 + 6.4f * x, 12 + 6.4f * y),
+                        sp.P(12 + 9.2f * x, 12 + 9.2f * y),
+                        col, sp.thick * 1.35f);
+        }
+        break;
+    }
+    case IconId::Bridge:
+    {
+        dl->AddRect(sp.P(3.0f, 8.0f), sp.P(8.6f, 16.0f), col,
+                    1.8f * sp.s, 0, sp.thick);
+        dl->AddRect(sp.P(15.4f, 8.0f), sp.P(21.0f, 16.0f), col,
+                    1.8f * sp.s, 0, sp.thick);
+        const float top[] = { 8.6f, 10.2f, 15.4f, 10.2f };
+        Poly(dl, sp, top, 2, col, false);
+        const float bot[] = { 15.4f, 13.8f, 8.6f, 13.8f };
+        Poly(dl, sp, bot, 2, col, false);
+        const float ah1[] = { 13.2f, 8.2f, 15.4f, 10.2f, 13.2f, 12.2f };
+        Poly(dl, sp, ah1, 3, col, false);
+        const float ah2[] = { 10.8f, 11.8f, 8.6f, 13.8f, 10.8f, 15.8f };
+        Poly(dl, sp, ah2, 3, col, false);
+        break;
+    }
+    case IconId::Direct:
+    {
+        dl->AddRect(sp.P(7.5f, 3.0f), sp.P(16.5f, 21.0f), col,
+                    2.2f * sp.s, 0, sp.thick);
+        const float bolt[] = { 13.2f, 7.0f, 10.2f, 12.6f, 12.2f, 12.6f,
+                               11.2f, 17.4f, 14.4f, 11.4f, 12.4f, 11.4f };
+        Poly(dl, sp, bolt, 6, col, true);
+        break;
+    }
     case IconId::Sun:
     {
         d2d::StrokeCircle(dl, center, 4.3f * sp.s, col, sp.thick);

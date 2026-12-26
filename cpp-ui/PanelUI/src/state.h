@@ -9,10 +9,10 @@
 namespace panel {
 
 enum class RailEdge { Left, Right, Top, Bottom };
-inline constexpr int kThemeButton = kSectionCount;
-inline constexpr int kRailSideButton = kThemeButton + 1;
-inline constexpr int kRailCloseButton = kRailSideButton + 1;
-inline constexpr int kRailButtonCount = kRailCloseButton + 1;
+// 图标栏条目数随形态变化（主层/云端/本地/UI），最多 13 个。
+inline constexpr int kRailButtonCount = 16;
+// 图标栏形态：0 主层，1 云端，2 本地，3 UI 个性化
+enum class RailMode { Main, Cloud, Local, Ui };
 
 // 点击波纹
 struct Ripple
@@ -67,7 +67,10 @@ struct UiState
 
     // ---- 界面状态 ----
     bool   night      = true;
-    int    section    = 0;
+    int    section    = S_HOME;
+    RailMode railMode = RailMode::Main;
+    double railModeT  = 0.0;   // 图标栏形态切换动画基准
+    float  railLength = 0.0f;  // 图标栏当前长度（动画伸缩，0=未初始化）
     double now        = 0.0;
     double appStart   = 0.0;
     double sectionT   = 0.0;   // 当前分组开始时间（行入场动画基准）

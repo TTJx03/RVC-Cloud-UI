@@ -25,7 +25,13 @@ enum class IconId
     Sun,       // 切换到浅色
     Moon,      // 切换到深色
     ArrowsHorizontal,
-    ArrowsVertical
+    ArrowsVertical,
+    Phone,     // 手机（本地手机变声，PanelUI 风格新设计）
+    Back,      // 返回箭头（子图标栏）
+    Palette,   // UI 个性化（调色盘，PanelUI 风格新设计）
+    Gear,      // 通用设置（齿轮，PanelUI 风格新设计）
+    Bridge,    // 桥接模式（双向箭头连接）
+    Direct     // 直连模式（闪电连接）
 };
 
 // center 为图标中心，size 为 24x24 视口缩放后的边长

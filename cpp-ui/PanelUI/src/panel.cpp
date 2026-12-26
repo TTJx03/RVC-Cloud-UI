@@ -19,9 +19,10 @@ struct RailMetrics
 {
     float thickness, button, gap, endPadding, groupGap, panelGap;
 
-    float Length() const
+    float Length(int items, int separators) const
     {
-        return 2 * endPadding + kRailButtonCount * button + (kRailButtonCount - 1) * gap + groupGap;
+        return 2 * endPadding + items * button +
+               (items - 1) * gap + separators * groupGap;
     }
 };
 constexpr RailMetrics kVerticalRail{40, 30, 4, 7, 8, 18};
@@ -60,6 +61,8 @@ struct UI
 
     ImVec2 railBtnMin[kRailButtonCount];
     ImVec2 railBtnMax[kRailButtonCount];
+    const char* railLabels[kRailButtonCount] = {};
+    int    railItemCount = 0;
     int    hoverRail    = -1;
 
     bool requestQuit = false;
@@ -79,6 +82,8 @@ struct UI
     void DrawRvcBody();
     void DrawParamsBody();
     void DrawCloudBody();
+    void DrawHomeBody();
+    void DrawLocalBody(bool bridge);
     void DrawFoot();
     void DrawRipples();
     void DrawTooltip();
@@ -86,6 +91,73 @@ struct UI
     void SelectSection(int idx);
     void Row(int si, int ri, float top);
 };
+
+// ------------------------------------------------------------------ 图标栏条目
+// 图标栏分四种形态：主层 / 云端 / 本地 / UI 个性化。常驻区
+// （UI 个性化、主题、移动、关闭）在所有形态底部显示。
+struct RailItem
+{
+    IconId      icon;
+    const char* label;
+    int         section;    // >=0 点击进该页
+    int         action;     // 0 页面 1 进云端 2 进本地 3 进UI 4 返回
+                            // 5 主题 6 移动 7 关闭
+    bool        separatorBefore;
+};
+
+int BuildRailItems(RailMode mode, RailItem* out)
+{
+    int n = 0;
+    auto add = [&](IconId icon, const char* label, int section,
+                   int action, bool sep) {
+        out[n++] = { icon, label, section, action, sep };
+    };
+    if (mode == RailMode::Main)
+    {
+        add(IconId::General, "主页", S_HOME, 0, false);
+        add(IconId::Mic, "云端变声", S_RVC, 1, true);
+        add(IconId::Phone, "本地手机变声", S_BRIDGE, 2, false);
+    }
+    else
+    {
+        add(IconId::Back, "返回", -1, 4, false);
+        if (mode == RailMode::Cloud)
+        {
+            add(IconId::Mic, "主控台", S_RVC, 0, true);
+            add(IconId::Sliders, "变声参数", S_PARAMS, 0, false);
+            add(IconId::Cloud, "云端部署", S_CLOUD, 0, false);
+        }
+        else if (mode == RailMode::Local)
+        {
+            add(IconId::Bridge, "桥接模式", S_BRIDGE, 0, true);
+            add(IconId::Direct, "直连模式", S_DIRECT, 0, false);
+        }
+        else
+        {
+            const int uiSections[] = { S_GENERAL, S_LOOK, S_MOTION,
+                S_LAYOUT, S_TYPE, S_DATA, S_KEYS, S_ABOUT };
+            for (int i = 0; i < 8; ++i)
+                add(kSections[uiSections[i]].icon,
+                    kSections[uiSections[i]].label,
+                    uiSections[i], 0, i == 0);
+        }
+    }
+    // 常驻区
+    add(IconId::Palette, "UI 个性化设置", S_GENERAL, 3, true);
+    add(IconId::Sun, "切换主题", -1, 5, false);
+    add(IconId::ArrowsHorizontal, "移动图标栏", -1, 6, false);
+    add(IconId::About, "关闭", -1, 7, false);
+    return n;
+}
+
+float RailTargetLength(RailMode mode, const RailMetrics& metrics)
+{
+    RailItem items[kRailButtonCount];
+    const int n = BuildRailItems(mode, items);
+    int seps = 0;
+    for (int i = 0; i < n; ++i) if (items[i].separatorBefore) ++seps;
+    return metrics.Length(n, seps);
+}
 
 // ------------------------------------------------------------------ 布局
 void UI::Layout()
@@ -114,7 +186,14 @@ void UI::Layout()
     const RailMetrics& metrics = railHoriz ? kHorizontalRail : kVerticalRail;
     const float rail = metrics.thickness * s;
     const float gap = metrics.panelGap * s;
-    const float length = metrics.Length() * s;
+    const float targetLength = RailTargetLength(st->railMode, metrics);
+    if (st->railLength <= 0.0f) st->railLength = targetLength;
+    st->railLength = animate
+        ? Approach(st->railLength, targetLength, 18.0f, c->dt)
+        : targetLength;
+    if (fabsf(st->railLength - targetLength) < 0.05f)
+        st->railLength = targetLength;
+    const float length = st->railLength * s;
     const float panelW = (scr.x - (kDesignWidth - 830.0f) * fit) * zoom;
     const float panelH = (scr.y - (kDesignHeight - 560.0f) * fit) * zoom;
     const float centerY = (scr.y + (dock == RailEdge::Top ? rail + gap :
@@ -343,9 +422,12 @@ void UI::DrawRail()
         return railHoriz ? ImVec2(rMin.x + along, (rMin.y+rMax.y)*0.5f + across)
                          : ImVec2((rMin.x+rMax.x)*0.5f + across, rMin.y + along);
     };
-    const float separator = (metrics.endPadding + static_cast<float>(kSectionCount)*(metrics.button + metrics.gap)
-                             + (metrics.groupGap - metrics.gap)*0.5f) * k;
-    dl->AddLine(onRail(separator, -7*k), onRail(separator, 7*k), A(th->hair), k);
+
+    RailItem items[kRailButtonCount];
+    const int count = BuildRailItems(st->railMode, items);
+    railItemCount = count;
+    for (int i = 0; i < kRailButtonCount; ++i)
+        railLabels[i] = i < count ? items[i].label : "";
 
     ImGuiIO& io = ImGui::GetIO();
     float dt = io.DeltaTime;
@@ -353,15 +435,30 @@ void UI::DrawRail()
     const ImVec2 cursor = c->proximityCursor;
     const bool trackProximity = !railHoriz && ImGui::IsMousePosValid(&cursor);
 
-    for (int i = 0; i < kRailButtonCount; ++i)
+    // 形态切换动画：条目逐个淡入上浮（与切页同一套动效设置）
+    const float dur = fmaxf(0.08f, st->rows[S_MOTION][4].f * 0.001f);
+
+    float along = metrics.endPadding + metrics.button * 0.5f;
+    for (int i = 0; i < count; ++i)
     {
-        const bool isTheme = i == kThemeButton;
-        const bool isSide = i == kRailSideButton;
-        const bool isClose = i == kRailCloseButton;
-        const bool active = i == st->section;
-        const float along = metrics.endPadding + metrics.button*0.5f + i*(metrics.button+metrics.gap)
-                            + (i >= kSectionCount ? metrics.groupGap : 0);
-        const ImVec2 c0 = onRail(along*k, 0);
+        const RailItem& item = items[i];
+        if (item.separatorBefore)
+        {
+            const float sepAt = (along - metrics.button * 0.5f -
+                                 metrics.gap * 0.5f -
+                                 metrics.groupGap * 0.5f) * k;
+            dl->AddLine(onRail(sepAt, -7*k), onRail(sepAt, 7*k),
+                        A(th->hair), k);
+            along += metrics.groupGap;
+        }
+        const bool isTheme = item.action == 5;
+        const bool isSide = item.action == 6;
+        const bool isClose = item.action == 7;
+        const bool active =
+            (item.action == 0 && item.section == st->section) ||
+            (item.action == 3 && st->railMode == RailMode::Ui);
+        const ImVec2 c0 = onRail(along * k, 0);
+        along += metrics.button + metrics.gap;
         const ImVec2 mn(c0.x-btnS*0.5f, c0.y-btnS*0.5f);
         const ImVec2 mx(c0.x+btnS*0.5f, c0.y+btnS*0.5f);
         railBtnMin[i] = mn;
@@ -392,82 +489,122 @@ void UI::DrawRail()
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
 
+        // 入场：逐个错开淡入（形态切换时）
+        float enter = 1.0f;
+        if (animateHover)
+        {
+            const float t = (float)((c->now - st->railModeT) -
+                                    0.02f * i) / dur;
+            enter = st->rows[S_MOTION][1].b ? EaseSpring(t)
+                                            : EaseRise(t);
+        }
+        const float enterA = Saturate(enter);
+        const float slide = (1.0f - enter) * 6.0f * k;
+        const ImVec2 ec = railHoriz ? ImVec2(c0.x + slide, c0.y)
+                                    : ImVec2(c0.x, c0.y + slide);
+
         // activePop 动画
         float scale = 1.0f;
-        if (i < kSectionCount && st->railPop[i] > 0.0f)
+        if (item.section >= 0 && st->railPop[item.section] > 0.0f)
         {
-            float p = 1.0f - st->railPop[i];
-            if (p < 0.6f) scale = 0.86f + 0.20f * EaseSpring(p / 0.6f);
-            else          scale = 1.06f - 0.06f * ((p - 0.6f) / 0.4f);
-            st->railPop[i] -= dt / 0.45f;
-            if (st->railPop[i] < 0.0f) st->railPop[i] = 0.0f;
+            float pp = 1.0f - st->railPop[item.section];
+            if (pp < 0.6f) scale = 0.86f + 0.20f * EaseSpring(pp / 0.6f);
+            else           scale = 1.06f - 0.06f * ((pp - 0.6f) / 0.4f);
+            st->railPop[item.section] -= dt / 0.45f;
+            if (st->railPop[item.section] < 0.0f)
+                st->railPop[item.section] = 0.0f;
         }
 
         float bw = btnS * scale;
         float bh = btnS * scale;
-        ImVec2 bmn(c0.x - bw * 0.5f, c0.y - bh * 0.5f);
-        ImVec2 bmx(c0.x + bw * 0.5f, c0.y + bh * 0.5f);
+        ImVec2 bmn(ec.x - bw * 0.5f, ec.y - bh * 0.5f);
+        ImVec2 bmx(ec.x + bw * 0.5f, ec.y + bh * 0.5f);
 
         if (active)
-        {
-            FillRoundRect(dl, bmn, bmx, 10.0f * k, A(th->railActive));
-        }
+            FillRoundRect(dl, bmn, bmx, 10.0f * k,
+                          A(th->railActive, enterA));
         if (hv > 0.01f && (!active || !railHoriz))
-        {
-            FillRoundRect(dl, bmn, bmx, 10.0f * k, A(th->railHover, hv * (active ? 0.55f : 1.0f)));
-        }
+            FillRoundRect(dl, bmn, bmx, 10.0f * k,
+                          A(th->railHover,
+                            hv * (active ? 0.55f : 1.0f) * enterA));
 
-        // 左侧指示条
         if (active && !railHoriz)
         {
             const float bx = dock == RailEdge::Right ? rMax.x - 5.0f*k : rMin.x + 2.0f*k;
-            ImVec2 b0(bx, c0.y - 8.0f * k);
-            ImVec2 b1(bx + 3.0f * k, c0.y + 8.0f * k);
-            SoftBlob(dl, c0, 14.0f * k, A(Rgba(190, 205, 225, 0.30f)), 8);
-            FillRoundRectVGradient(dl, b0, b1, 2.0f * k, A(th->accentA), A(th->accentB));
+            ImVec2 b0(bx, ec.y - 8.0f * k);
+            ImVec2 b1(bx + 3.0f * k, ec.y + 8.0f * k);
+            SoftBlob(dl, ec, 14.0f * k,
+                     A(Rgba(190, 205, 225, 0.30f), enterA), 8);
+            FillRoundRectVGradient(dl, b0, b1, 2.0f * k,
+                                   A(th->accentA, enterA),
+                                   A(th->accentB, enterA));
         }
         else if (active && railHoriz)
         {
             const float y = dock == RailEdge::Bottom ? bmn.y + k : bmx.y - 3*k;
-            FillRoundRect(dl, ImVec2(c0.x - 5*k, y), ImVec2(c0.x + 5*k, y + 2*k), k, A(th->accentA));
+            FillRoundRect(dl, ImVec2(ec.x - 5*k, y),
+                          ImVec2(ec.x + 5*k, y + 2*k), k,
+                          A(th->accentA, enterA));
         }
 
         if (isClose)
         {
-            // 关闭按钮是图标栏的最后一个正式按钮（见 kRailCloseButton），
-            // 因此 Length() 会为它预留独立位置，不再与方向切换按钮重叠。
             if (hovered)
-                FillRoundRect(dl, bmn, bmx, 10.0f * k, A(Rgba(230, 90, 90, 0.18f)));
+                FillRoundRect(dl, bmn, bmx, 10.0f * k,
+                              A(Rgba(230, 90, 90, 0.18f), enterA));
             const float r = 5.5f * k;
-            const ImU32 col = hovered ? A(Rgba(230, 90, 90, 1.0f)) : A(th->railIcon);
-            dl->AddLine(ImVec2(c0.x - r, c0.y - r), ImVec2(c0.x + r, c0.y + r), col, 1.5f * k);
-            dl->AddLine(ImVec2(c0.x + r, c0.y - r), ImVec2(c0.x - r, c0.y + r), col, 1.5f * k);
+            const ImU32 col = hovered
+                ? A(Rgba(230, 90, 90, 1.0f), enterA)
+                : A(th->railIcon, enterA);
+            dl->AddLine(ImVec2(ec.x - r, ec.y - r),
+                        ImVec2(ec.x + r, ec.y + r), col, 1.5f * k);
+            dl->AddLine(ImVec2(ec.x + r, ec.y - r),
+                        ImVec2(ec.x - r, ec.y + r), col, 1.5f * k);
         }
         else
         {
-            const IconId themeIcon = th->night ? IconId::Sun : IconId::Moon;
-            const IconId sideIcon = railHoriz ? IconId::ArrowsVertical : IconId::ArrowsHorizontal;
-            const IconId icon = isTheme ? themeIcon : (isSide ? sideIcon : kSections[i].icon);
-            ImU32 iconCol = active ? A(th->ink) : A(LerpColor(th->railIcon, th->ink, hv));
-            DrawIcon(dl, icon, c0, 17.0f * k * scale, iconCol);
+            const IconId icon = isTheme
+                ? (th->night ? IconId::Sun : IconId::Moon)
+                : isSide
+                    ? (railHoriz ? IconId::ArrowsVertical
+                                 : IconId::ArrowsHorizontal)
+                    : item.icon;
+            ImU32 iconCol = active
+                ? A(th->ink, enterA)
+                : A(LerpColor(th->railIcon, th->ink, hv), enterA);
+            DrawIcon(dl, icon, ec, 17.0f * k * scale, iconCol);
         }
 
-        if (clicked && isClose)
+        if (!clicked) continue;
+        st->SpawnRipple(io.MousePos, mn, mx);
+        auto enterMode = [&](RailMode mode, int section) {
+            st->railMode = mode;
+            st->railModeT = c->now;
+            for (float& h : st->railHover) h = 0.0f;
+            for (auto& hint : st->railHints) hint = {};
+            st->hintCandidate = -1;
+            if (section >= 0) SelectSection(section);
+        };
+        switch (item.action)
         {
-            st->SpawnRipple(io.MousePos, mn, mx);
-            requestQuit = true;
-        }
-        else if (clicked && isSide)
-        {
+        case 7: requestQuit = true; break;
+        case 6:
             if (railHoriz)
-                st->horizontalEdge = dock == RailEdge::Top ? RailEdge::Bottom : RailEdge::Top;
+                st->horizontalEdge = dock == RailEdge::Top
+                    ? RailEdge::Bottom : RailEdge::Top;
             else
-                st->verticalEdge = dock == RailEdge::Left ? RailEdge::Right : RailEdge::Left;
-        }
-        else if (clicked && (!isTheme || c->RequestThemeSwitch()))
-        {
-            st->SpawnRipple(io.MousePos, mn, mx);
-            if (!isTheme) SelectSection(i);
+                st->verticalEdge = dock == RailEdge::Left
+                    ? RailEdge::Right : RailEdge::Left;
+            break;
+        case 5: c->RequestThemeSwitch(); break;
+        case 4: enterMode(RailMode::Main, S_HOME); break;
+        case 1: enterMode(RailMode::Cloud, S_RVC); break;
+        case 2: enterMode(RailMode::Local, S_BRIDGE); break;
+        case 3:
+            if (st->railMode != RailMode::Ui)
+                enterMode(RailMode::Ui, S_GENERAL);
+            break;
+        default: SelectSection(item.section); break;
         }
     }
 }
@@ -2526,11 +2663,71 @@ void UI::DrawCloudBody()
     }
 }
 
+// 主页：项目介绍与作者版权
+void UI::DrawHomeBody()
+{
+    const float left = pMin.x + padX;
+    const float right = pMax.x - padX;
+    const float width = right - left;
+    float y = bodyTop + 26.0f * s;
+    auto label = [&](const char* text, float size, ImU32 col,
+                     float x, float top, bool bold = false) {
+        Text(dl, bold ? fn->uiBold : fn->ui, size, ImVec2(x, top),
+             col, text);
+    };
+    label("RVC Cloud", 34.0f * s, A(th->ink), left, y, true);
+    y += 52.0f * s;
+    label("云端 GPU 实时变声 · 本地手机变声", 15.0f * s,
+          A(th->ink2), left, y);
+    y += 40.0f * s;
+    const char* lines[] = {
+        "把 RVC 推理放到云端显卡上，本地只负责采集与播放，",
+        "低延迟实时变声；也可以用本机 RVC 包配合手机桥接。",
+        "",
+        "云端变声：一键部署、SSH 隧道、模型上传与主控台统计。",
+        "本地手机变声：桥接模式与直连模式（开发中）。",
+    };
+    for (const char* line : lines)
+    {
+        label(line, 13.5f * s, A(th->ink2), left, y);
+        y += 24.0f * s;
+    }
+    y += 26.0f * s;
+    dl->AddLine(ImVec2(left, y), ImVec2(right, y), A(th->hair), 1.0f);
+    y += 24.0f * s;
+    label("作者", 13.0f * s, A(th->ink3), left, y);
+    label("TTJx03", 15.0f * s, A(th->ink), left + 64.0f * s,
+          y - 2.0f * s, true);
+    y += 30.0f * s;
+    label("UI 原型", 13.0f * s, A(th->ink3), left, y);
+    label("PanelUI · 万宸舟（优化 LNate）", 13.5f * s, A(th->ink2),
+          left + 64.0f * s, y);
+    y += 30.0f * s;
+    label("版权", 13.0f * s, A(th->ink3), left, y);
+    label("© RVC Cloud · 保留所有权利", 13.5f * s, A(th->ink2),
+          left + 64.0f * s, y);
+    (void)width;
+}
+
+// 本地手机变声占位页（桥接/直连下一步做）
+void UI::DrawLocalBody(bool bridge)
+{
+    const float left = pMin.x + padX;
+    float y = bodyTop + 26.0f * s;
+    Text(dl, fn->uiBold, 20.0f * s, ImVec2(left, y), A(th->ink),
+         bridge ? "桥接模式" : "直连模式");
+    y += 40.0f * s;
+    Text(dl, fn->ui, 13.5f * s, ImVec2(left, y), A(th->ink2),
+         bridge ? "手机通过桥接连接本机 RVC 服务，功能开发中。"
+                : "手机直连本机 RVC 服务，功能开发中。");
+}
+
 void UI::DrawBody()
 {
     if (s <= 0 || bodyH <= 0) return;
     if (st->section == S_RVC || st->section == S_PARAMS ||
-        st->section == S_CLOUD)
+        st->section == S_CLOUD || st->section == S_HOME ||
+        st->section == S_BRIDGE || st->section == S_DIRECT)
     {
         // 自研页切换动画：与原有页同一套（动效页开关/时长/弹性曲线，
         // 以 sectionT 为基准，EaseRise/EaseSpring + 8px 上浮淡入）
@@ -2549,7 +2746,9 @@ void UI::DrawBody()
         bodyTop += (1.0f - ease) * 8.0f * s;
         if (st->section == S_RVC) DrawRvcBody();
         else if (st->section == S_PARAMS) DrawParamsBody();
-        else DrawCloudBody();
+        else if (st->section == S_CLOUD) DrawCloudBody();
+        else if (st->section == S_HOME) DrawHomeBody();
+        else DrawLocalBody(st->section == S_BRIDGE);
         bodyTop = savedTop;
         if (t < 1.0f)
             FillRoundRect(dl, ImVec2(pMin.x, bodyTop),
@@ -2731,9 +2930,11 @@ void UI::DrawTooltip()
         if (c->themeSwitchSeconds > 0.0f) themeLabel = "主题切换中";
         const char* moveLabel = railHoriz ? (dock == RailEdge::Top ? "移到底部" : "移到顶部")
                                           : (dock == RailEdge::Left ? "移到右侧" : "移到左侧");
-        const char* label = button == kThemeButton ? themeLabel :
-                            button == kRailSideButton ? moveLabel :
-                            button == kRailCloseButton ? "关闭" : kSections[button].label;
+        const char* raw = railLabels[button];
+        if (!raw || !raw[0]) return;
+        const std::string rawStr = raw;
+        const char* label = rawStr == "切换主题" ? themeLabel :
+                            rawStr == "移动图标栏" ? moveLabel : raw;
         const float fs = 12.0f * s;
         const float w = Measure(fn->ui, fs, label).x + 20.0f * s;
         const float h = 30.0f * s;
@@ -2816,15 +3017,24 @@ void UI::HandleKeys()
 
     if (!st->rows[S_KEYS][0].b) return;
 
+    // Tab/方向键只在当前图标栏形态的页面之间循环
+    auto cycle = [&](int dir) {
+        RailItem items[kRailButtonCount];
+        const int n = BuildRailItems(st->railMode, items);
+        int pages[kRailButtonCount], m = 0, cur = 0;
+        for (int i = 0; i < n; ++i)
+            if (items[i].action == 0)
+            {
+                if (items[i].section == st->section) cur = m;
+                pages[m++] = items[i].section;
+            }
+        if (m > 0) SelectSection(pages[(cur + dir + m) % m]);
+    };
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) ||
         ImGui::IsKeyPressed(ImGuiKey_Tab, false))
-    {
-        SelectSection((st->section + 1) % kSectionCount);
-    }
+        cycle(1);
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))
-    {
-        SelectSection((st->section + kSectionCount - 1) % kSectionCount);
-    }
+        cycle(-1);
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
     {
         requestQuit = true;

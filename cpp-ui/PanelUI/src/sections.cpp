@@ -13,7 +13,7 @@ const SectionDef kSections[] = {
     // 内容由 panel.cpp 的 DrawRvcBody 自定义绘制（模式/模型来自
     // Python 核心的实时状态），这里的 rows 只是占位。
     {
-        .id = "rvc", .label = "变声", .title = "变声", .sub = "模式与模型",
+        .id = "rvc", .label = "主控台", .title = "主控台", .sub = "云端变声",
         .icon = IconId::Mic,
         .rows = {
             { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
@@ -24,7 +24,7 @@ const SectionDef kSections[] = {
     // 内容由 panel.cpp 的 DrawParamsBody 自定义绘制（参数定义来自
     // Python 核心 PARAM_DEFS），这里的 rows 只是占位。
     {
-        .id = "params", .label = "参数", .title = "参数", .sub = "预设与推理参数",
+        .id = "params", .label = "变声参数", .title = "变声参数", .sub = "预设与推理参数",
         .icon = IconId::Sliders,
         .rows = {
             { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
@@ -34,7 +34,7 @@ const SectionDef kSections[] = {
     // ------------------------------------------------------------ 03 云端
     // 内容由 panel.cpp 的 DrawCloudBody 自定义绘制。
     {
-        .id = "cloud", .label = "云端", .title = "云端", .sub = "SSH 与隧道",
+        .id = "cloud", .label = "云端部署", .title = "云端部署", .sub = "SSH 与隧道",
         .icon = IconId::Cloud,
         .rows = {
             { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
@@ -44,7 +44,7 @@ const SectionDef kSections[] = {
     // ------------------------------------------------------------ 04 通用
     {
         .id = "general", .label = "通用", .title = "通用", .sub = "面板基础行为",
-        .icon = IconId::General,
+        .icon = IconId::Gear,
         .rows = {
             { .kind = RowKind::Toggle, .name = "高斯模糊",     .desc = "柔化面板后的背景",         .b = true  },
             { .kind = RowKind::Toggle, .name = "倾斜感应",     .desc = "面板朝向鼠标，越靠近边缘倾斜越明显", .b = true },
@@ -179,6 +179,36 @@ const SectionDef kSections[] = {
             { .kind = RowKind::Meta, .name = "优化者：", .meta = "LNate" },
             { .kind = RowKind::Meta, .name = "渲染", .desc = "原生窗口",         .meta = "Direct3D 11" },
             { .kind = RowKind::Meta, .name = "说明", .desc = "开关只有视觉状态", .meta = "无功能逻辑" },
+        },
+    },
+    // ------------------------------------------------------------ 主页
+    // 内容由 panel.cpp 的 DrawHomeBody 自定义绘制（项目介绍与版权）。
+    {
+        .id = "home", .label = "主页", .title = "主页", .sub = "RVC Cloud",
+        .icon = IconId::General,
+        .rows = {
+            { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
+              .meta = "—" },
+        },
+    },
+    // ------------------------------------------------------------ 桥接模式
+    {
+        .id = "bridge", .label = "桥接模式", .title = "桥接模式",
+        .sub = "本地手机变声",
+        .icon = IconId::Bridge,
+        .rows = {
+            { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
+              .meta = "—" },
+        },
+    },
+    // ------------------------------------------------------------ 直连模式
+    {
+        .id = "direct", .label = "直连模式", .title = "直连模式",
+        .sub = "本地手机变声",
+        .icon = IconId::Direct,
+        .rows = {
+            { .kind = RowKind::Meta, .name = "核心状态", .desc = "Python 桥接",
+              .meta = "—" },
         },
     },
 };
