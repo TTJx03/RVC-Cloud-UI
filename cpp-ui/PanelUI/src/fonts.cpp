@@ -40,11 +40,16 @@ bool Fonts::Load()
     // The supplied face has a narrower '1'. Keep clocks and value labels stable.
     cfg.GlyphMinAdvanceX = cfg.GlyphMaxAdvanceX = 8.25f;
     mono = add("OPPOSans Heavy (fixed width)", 12.0f);
-    cfg.GlyphMinAdvanceX = cfg.GlyphMaxAdvanceX = 0.0f;
-    std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", "LXGW WenKai (home)");
-    home = io.Fonts->AddFontFromMemoryTTF(
-        const_cast<unsigned char*>(kHomeFontData),
-        static_cast<int>(kHomeFontSize), 16.0f, &cfg);
+    {
+        ImFontConfig homeCfg;
+        homeCfg.FontDataOwnedByAtlas = false;
+        homeCfg.FontDataIsPersistent = true;
+        std::snprintf(homeCfg.Name, sizeof(homeCfg.Name), "%s",
+                      "LXGW WenKai (home)");
+        home = io.Fonts->AddFontFromMemoryTTF(
+            const_cast<unsigned char*>(kHomeFontData),
+            static_cast<int>(kHomeFontSize), 16.0f, &homeCfg);
+    }
     return ui && uiBold && mono;
 }
 
