@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "panel.h"
 #include "draw2d.h"
 #include "widgets.h"
@@ -2858,9 +2859,22 @@ void UI::DrawLocalBody(bool bridge)
     static float menuScroll = 0.0f;
     static int menuFrame = -1;
     static float menuTop = 0.0f;
+    // 与 Qt 版一致：输入+输出的 WASAPI 设备都列（Mix 等
+    // 输入通道也要能选），按设备序号排序去重。
     std::vector<std::string> wasapi;
-    for (const auto& d : core.outputDevices)
-        if (d.find("WASAPI") != std::string::npos) wasapi.push_back(d);
+    for (const auto& list : {core.inputDevices, core.outputDevices})
+        for (const auto& d : list)
+            if (d.find("WASAPI") != std::string::npos &&
+                std::find(wasapi.begin(), wasapi.end(), d) ==
+                    wasapi.end())
+                wasapi.push_back(d);
+    std::sort(wasapi.begin(), wasapi.end(),
+              [](const std::string& a, const std::string& b) {
+                  auto idx = [](const std::string& v) {
+                      return std::atoi(v.c_str() + 1);
+                  };
+                  return idx(a) < idx(b);
+              });
     const std::string current =
         core.outputDevice.find("WASAPI") != std::string::npos
             ? core.outputDevice
