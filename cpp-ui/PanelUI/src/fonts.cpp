@@ -3,6 +3,7 @@
 // ============================================================================
 #include "fonts.h"
 #include "../res/resource.h"
+#include "home_font_data.h"
 #include <windows.h>
 #include <cstdio>
 
@@ -39,6 +40,11 @@ bool Fonts::Load()
     // The supplied face has a narrower '1'. Keep clocks and value labels stable.
     cfg.GlyphMinAdvanceX = cfg.GlyphMaxAdvanceX = 8.25f;
     mono = add("OPPOSans Heavy (fixed width)", 12.0f);
+    cfg.GlyphMinAdvanceX = cfg.GlyphMaxAdvanceX = 0.0f;
+    std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", "LXGW WenKai (home)");
+    home = io.Fonts->AddFontFromMemoryTTF(
+        const_cast<unsigned char*>(kHomeFontData),
+        static_cast<int>(kHomeFontSize), 16.0f, &cfg);
     return ui && uiBold && mono;
 }
 

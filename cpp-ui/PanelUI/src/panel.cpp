@@ -2610,7 +2610,7 @@ void UI::DrawHomeBody()
     float y = bodyTop + 22.0f * s;
     auto label = [&](const char* text, float size, ImU32 col,
                      float x, float top, bool bold = false) {
-        Text(dl, bold ? fn->uiBold : fn->ui, size, ImVec2(x, top),
+        Text(dl, fn->home ? fn->home : (bold ? fn->uiBold : fn->ui), size, ImVec2(x, top),
              col, text);
     };
     // 作者头像（右上角，圆角）+ 下方社交图标（点击跳转）

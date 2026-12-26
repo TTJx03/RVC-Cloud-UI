@@ -14,6 +14,7 @@ struct Fonts
     ImFont* ui     = nullptr;   // 正文与默认控件
     ImFont* uiBold = nullptr;   // 标题与强调文字
     ImFont* mono   = nullptr;   // 时钟、数值和键帽采用等宽间距
+    ImFont* home   = nullptr;   // 主页霞鹜文楷（子集）
 
     bool Load();
 };
