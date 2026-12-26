@@ -2836,7 +2836,7 @@ void UI::DrawLocalBody(bool bridge)
             tx += Measure(fn->uiBold, 16.0f * s, t).x;
         };
         auto arrow = [&]() {
-            const float cy = y + 11.0f * s;
+            const float cy = y + 8.0f * s;
             const ImU32 col = A(th->ink2);
             dl->AddLine(ImVec2(tx + 6.0f * s, cy),
                         ImVec2(tx + 20.0f * s, cy), col, 1.8f * s);
@@ -2866,17 +2866,17 @@ void UI::DrawLocalBody(bool bridge)
             ? core.outputDevice
             : (wasapi.empty() ? std::string("没有可用的 WASAPI 输出设备")
                               : wasapi[0]);
-    label("音频输出设备", 12.5f * s, A(th->ink2), left, y + 10.0f * s);
     {
-        ImVec2 mn(left + 104.0f * s, y), mx(right, y + 38.0f * s);
+        ImVec2 mn(left, y), mx(right, y + 40.0f * s);
         const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
         FillRoundRect(dl, mn, mx, 10.0f * s,
-                      A(hover ? th->rowHover : th->chipBg, 0.55f));
+                      A(hover ? th->rowHover : th->chipBg, 0.8f));
         StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
-        dl->PushClipRect(ImVec2(mn.x + 10.0f * s, mn.y),
-                         ImVec2(mx.x - 10.0f * s, mx.y), true);
-        label(current.c_str(), 13.0f * s, A(th->ink),
-              mn.x + 12.0f * s, mn.y + 11.0f * s);
+        label("音频输出设备", 11.0f * s, A(th->ink2),
+              mn.x + 12.0f * s, mn.y + 4.0f * s);
+        dl->PushClipRect(mn, ImVec2(mx.x - 8.0f * s, mx.y), true);
+        label(current.c_str(), 12.5f * s, A(th->ink),
+              mn.x + 12.0f * s, mn.y + 19.0f * s);
         dl->PopClipRect();
         if (hover && ImGui::IsMouseClicked(0) && !core.bridgeRunning)
         {
@@ -2885,7 +2885,7 @@ void UI::DrawLocalBody(bool bridge)
             menuTop = mx.y + 6.0f * s;
             if (menuOpen) send("refresh_devices", "{}");
         }
-        y += 50.0f * s;
+        y += 52.0f * s;
         // 菜单浮层在页面最后绘制，避免被下面控件盖住
     }
     // ESP32 地址（自动发现回填，可手改）
@@ -2898,7 +2898,7 @@ void UI::DrawLocalBody(bool bridge)
         const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
         FillRoundRect(dl, mn, mx, 10.0f * s,
                       A(hover || ipFocused ? th->rowHover : th->chipBg,
-                        0.55f));
+                        0.8f));
         if (ipFocused)
             StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->accentB),
                             1.2f);
@@ -2960,14 +2960,14 @@ void UI::DrawLocalBody(bool bridge)
         if (hover && ImGui::IsMouseClicked(0)) send(method, params);
     };
     {
-        ImVec2 mn(left, y), mx(right, y + 52.0f * s);
+        ImVec2 mn(left, y), mx(right, y + 42.0f * s);
         const bool enabled = core.bridgeRunning || !core.streaming;
         const bool hover = enabled &&
                            ImGui::IsMouseHoveringRect(mn, mx);
         FillRoundRect(dl, mn, mx, 12.0f * s,
                       A(core.bridgeRunning
-                            ? Rgba(230, 90, 90, 0.92f)
-                            : (hover ? th->accentB : th->accentA),
+                            ? Rgba(220, 38, 38, 1.0f)
+                            : th->accentB,
                         enabled ? 1.0f : 0.45f));
         const char* text = core.bridgeRunning ? "停止桥接" : "开始桥接";
         const float textW =
@@ -2975,24 +2975,29 @@ void UI::DrawLocalBody(bool bridge)
         const float groupW = 16.0f * s + 10.0f * s + textW;
         const float gx = (mn.x + mx.x - groupW) * 0.5f;
         const float cy = (mn.y + mx.y) * 0.5f;
-        const ImU32 fg = A(th->night ? Rgba(24, 28, 34, 1.0f)
-                                     : Rgba(240, 244, 248, 1.0f),
+        const ImU32 fg = A(core.bridgeRunning
+                               ? Rgba(255, 255, 255, 1.0f)
+                               : (th->night ? Rgba(24, 28, 34, 1.0f)
+                                            : Rgba(240, 244, 248, 1.0f)),
                            enabled ? 1.0f : 0.5f);
         if (core.bridgeRunning)
         {
-            FillRoundRect(dl, ImVec2(gx, cy - 7.0f * s),
-                          ImVec2(gx + 14.0f * s, cy + 7.0f * s),
+            FillRoundRect(dl, ImVec2(gx, cy - 6.0f * s),
+                          ImVec2(gx + 12.0f * s, cy + 6.0f * s),
                           3.0f * s, fg);
         }
         else
         {
             dl->AddTriangleFilled(
-                ImVec2(gx + 2.0f * s, cy - 8.0f * s),
-                ImVec2(gx + 2.0f * s, cy + 8.0f * s),
-                ImVec2(gx + 15.0f * s, cy), fg);
+                ImVec2(gx + 1.0f * s, cy - 7.0f * s),
+                ImVec2(gx + 1.0f * s, cy + 7.0f * s),
+                ImVec2(gx + 13.0f * s, cy), fg);
         }
         Text(dl, fn->uiBold, 15.0f * s,
-             ImVec2(gx + 26.0f * s, cy - 10.0f * s), fg, text);
+             ImVec2(gx + 26.0f * s,
+                    cy - Measure(fn->uiBold, 15.0f * s, text).y *
+                             0.5f),
+             fg, text);
         if (hover && ImGui::IsMouseClicked(0))
         {
             if (core.bridgeRunning)
@@ -3011,9 +3016,14 @@ void UI::DrawLocalBody(bool bridge)
         const float menuH = fminf(
             (float)wasapi.size() * itemH + 8.0f * s,
             fmaxf(80.0f * s, bodyBot - menuTop - 8.0f * s));
-        ImVec2 mmn(left + 104.0f * s, menuTop), mmx(right, menuTop + menuH);
-        FillRoundRect(dl, mmn, mmx, 12.0f * s, A(th->chipBg));
-        StrokeRoundRect(dl, mmn, mmx, 12.0f * s, A(th->hair), 1.0f);
+        ImVec2 mmn(left, menuTop), mmx(right, menuTop + menuH);
+        FillRoundRectVGradient(dl, mmn, mmx, 14.0f * s,
+                               A(th->glassTop), A(th->glassBot));
+        FillRoundRect(dl, mmn, mmx, 14.0f * s,
+                      A(th->night ? Rgba(10, 12, 16, 0.42f)
+                                  : Rgba(255, 255, 255, 0.30f)));
+        StrokeRoundRect(dl, mmn, mmx, 14.0f * s, A(th->glassLine),
+                        1.0f);
         if (ImGui::IsMouseHoveringRect(mmn, mmx))
             menuScroll -= ImGui::GetIO().MouseWheel * 40.0f * s;
         const float maxScroll = fmaxf(
@@ -3033,7 +3043,8 @@ void UI::DrawLocalBody(bool bridge)
             label(d.c_str(), 12.5f * s, A(th->ink),
                   imn.x + 10.0f * s, iy + 9.0f * s);
             dl->PopClipRect();
-            if (ih && ImGui::IsMouseClicked(0))
+            if (ih && ImGui::IsMouseClicked(0) &&
+                menuFrame != ImGui::GetFrameCount())
             {
                 send("set_device",
                      "{\"kind\":\"output\",\"label\":\"" +
