@@ -650,33 +650,9 @@ void App::LoadSettings()
         return si - 3;
     };
 
-    // section（钳制范围，防止 ini 被改坏后越界访问 kSections）
-    GetPrivateProfileStringW(L"state", L"section", L"0", buf, 64, path.c_str());
-    {
-        const int stored = _wtoi(buf);
-        state_.section = settingsVersion >= 4 ? stored
-                         : settingsVersion == 3
-                             ? (stored <= 1 ? stored : stored + 1)
-                         : settingsVersion == 2
-                             ? (stored == 0 ? 0 : stored + 2)
-                             : stored + 3;
-    }
-    if (state_.section < 0) state_.section = 0;
-    if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
-    // 关于/快捷键页已移除：旧设置停在那两页时回主页
-    if (state_.section == S_ABOUT || state_.section == S_KEYS)
-        state_.section = S_HOME;
-    // 按恢复的页面推导图标栏形态
-    if (state_.section == S_RVC || state_.section == S_PARAMS ||
-        state_.section == S_CLOUD)
-        state_.railMode = RailMode::Cloud;
-    else if (state_.section == S_BRIDGE ||
-             state_.section == S_DIRECT)
-        state_.railMode = RailMode::Local;
-    else if (state_.section == S_HOME)
-        state_.railMode = RailMode::Main;
-    else
-        state_.railMode = RailMode::Ui;
+    // 不保存当前页面：每次打开都进主页（UI 个性化设置照常保存）
+    state_.section = S_HOME;
+    state_.railMode = RailMode::Main;
 
     // 图标栏停靠边
     auto loadEdge = [&](const wchar_t* key, RailEdge fallback) {
