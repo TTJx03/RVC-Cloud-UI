@@ -12,3 +12,4 @@ pyinstaller>=6.0        # build-only: packaging/RVCLinkQt.spec
 # the non-UI helpers from client.app and stubs tkinter/customtkinter if
 # they are absent; the Tkinter UI is never instantiated.
 SoundCard>=0.4.2
+soundcard>=0.4.3       # ESP32 bridge loopback capture

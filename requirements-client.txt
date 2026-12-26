@@ -7,3 +7,4 @@ customtkinter>=5.2     # modern rounded UI widgets (dark/light/system)
 soxr>=0.3.7             # optional: high-quality resampling (falls back to numpy)
 pyinstaller>=6.0        # build-only: packaging/build_exe.py / RVCLink.spec
 SoundCard>=0.4.2
+soundcard>=0.4.3       # ESP32 bridge loopback capture
