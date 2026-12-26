@@ -8,6 +8,10 @@
 #include <map>
 #include <cstdio>
 #include <ctime>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace panel {
 
@@ -135,8 +139,8 @@ int BuildRailItems(RailMode mode, RailItem* out)
         else
         {
             const int uiSections[] = { S_GENERAL, S_LOOK, S_MOTION,
-                S_LAYOUT, S_TYPE, S_DATA, S_KEYS, S_ABOUT };
-            for (int i = 0; i < 8; ++i)
+                S_LAYOUT, S_TYPE, S_DATA };
+            for (int i = 0; i < 6; ++i)
                 add(kSections[uiSections[i]].icon,
                     kSections[uiSections[i]].label,
                     uiSections[i], 0, i == 0);
@@ -228,7 +232,7 @@ void UI::Layout()
     float subS = 12.0f * s;
     headH = 24.0f * s + eS * 1.34f + 7.0f * s + tS * 1.34f + 5.0f * s + subS * 1.34f + 18.0f * s;
 
-    float fS = st->rows[S_DATA][5].f * s;
+    float fS = st->rows[S_DATA][3].f * s;
     footH = 12.0f * s + fS * 1.34f + 12.0f * s + 1.0f;
 
     bodyTop = pMin.y + headH;
@@ -445,7 +449,7 @@ void UI::DrawRail()
         if (item.separatorBefore)
         {
             const float sepAt = (along - metrics.button * 0.5f -
-                                 metrics.gap * 0.5f -
+                                 metrics.gap * 0.5f +
                                  metrics.groupGap * 0.5f) * k;
             dl->AddLine(onRail(sepAt, -7*k), onRail(sepAt, 7*k),
                         A(th->hair), k);
@@ -584,6 +588,12 @@ void UI::DrawRail()
             for (auto& hint : st->railHints) hint = {};
             st->hintCandidate = -1;
             if (section >= 0) SelectSection(section);
+            if (c->bridge && mode == RailMode::Cloud)
+                c->bridge->SendCommand("set_mode",
+                                       "{\"mode\":\"cloud\"}");
+            if (c->bridge && mode == RailMode::Local)
+                c->bridge->SendCommand("set_mode",
+                                       "{\"mode\":\"local\"}");
         };
         switch (item.action)
         {
@@ -648,9 +658,9 @@ void UI::DrawHead()
     float metaCy = pMin.y + 24.0f * s + 4.0f * s + 12.0f * s;
 
     // 呼吸指示灯（最右）
-    if (st->rows[S_DATA][1].b)
+    if (st->rows[S_DATA][0].b)
     {
-        float period = st->rows[S_DATA][4].f;
+        float period = st->rows[S_DATA][2].f;
         if (period < 0.5f) period = 0.5f;
         float ph = (float)fmod((double)c->now, (double)period) / period;
         float pulse = 0.5f - 0.5f * cosf(ph * 6.2831853f);
@@ -659,22 +669,6 @@ void UI::DrawHead()
         SoftBlob(dl, dc, (7.0f + 5.0f * pulse) * s, A(Rgba(150, 165, 185, 0.45f)), 10);
         dl->AddCircleFilled(dc, 3.5f * s, A(th->accentB), 24);
         right -= 7.0f * s + 9.0f * s;
-    }
-
-    // 分组序号
-    if (st->rows[S_DATA][3].b)
-    {
-        char idx[16];
-        snprintf(idx, sizeof(idx), "%02d / %02d", st->section + 1, kSectionCount);
-        float fs = 11.0f * s;
-        ImVec2 ts = Measure(fn->mono, fs, idx);
-        float w = ts.x + 18.0f * s;
-        float h = fs * 1.34f + 8.0f * s;
-        ImVec2 mn(right - w, metaCy - h * 0.5f), mx(right, metaCy + h * 0.5f);
-        FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
-        StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
-        TextCentered(dl, fn->mono, fs, mn, mx, A(th->ink2), idx);
-        right -= w + 9.0f * s;
     }
 
     // 时钟
@@ -694,20 +688,6 @@ void UI::DrawHead()
         FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
         StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
         TextCentered(dl, f, fs, mn, mx, A(th->ink), clock);
-        right -= w + 9.0f * s;
-    }
-
-    // 版本号（最左）
-    if (st->rows[S_DATA][0].b)
-    {
-        float fs = 11.0f * s;
-        ImVec2 ts = Measure(fn->mono, fs, "v0.3");
-        float w = ts.x + 18.0f * s;
-        float h = fs * 1.34f + 8.0f * s;
-        ImVec2 mn(right - w, metaCy - h * 0.5f), mx(right, metaCy + h * 0.5f);
-        FillRoundRect(dl, mn, mx, 7.0f * s, A(th->chipBg));
-        StrokeRoundRect(dl, mn, mx, 7.0f * s, A(th->hair), 1.0f);
-        TextCentered(dl, fn->mono, fs, mn, mx, A(th->ink2), "v0.3");
         right -= w + 9.0f * s;
     }
 
@@ -935,49 +915,6 @@ void UI::DrawRvcBody()
               mn.x + 14.0f * s, mn.y + 26.0f * s);
         dl->PopClipRect();
         y += 46.0f * s + 12.0f * s;
-    }
-
-    // ---- 运行模式 ----
-    label("运行模式", 13.0f * s, A(th->ink2), left, y);
-    y += 24.0f * s;
-    {
-        const float segH = 38.0f * s;
-        const float segW = (width - 10.0f * s) * 0.5f;
-        struct ModeBtn { const char* id; const char* text; const char* desc; };
-        const ModeBtn modes[2] = {
-            { "cloud", "云端模式", "推理在云端 GPU" },
-            { "local", "本地模式", "推理在本机 RVC 包" },
-        };
-        for (int i = 0; i < 2; ++i)
-        {
-            ImVec2 mn(left + i * (segW + 10.0f * s), y);
-            ImVec2 mx(mn.x + segW, y + segH);
-            const bool selected = core.connected && core.mode == modes[i].id;
-            const bool hover = core.connected && !core.streaming &&
-                               core.busy.empty() &&
-                               ImGui::IsMouseHoveringRect(mn, mx);
-            FillRoundRect(dl, mn, mx, 10.0f * s,
-                          A(selected ? th->accentB
-                                     : (hover ? th->rowHover : th->chipBg)));
-            StrokeRoundRect(dl, mn, mx, 10.0f * s,
-                            A(selected ? th->accentB : th->hair), 1.0f);
-            const ImU32 onAccent = th->night ? Rgba(24, 28, 34, 1.0f)
-                                             : Rgba(240, 244, 248, 1.0f);
-            const ImU32 ink = selected ? onAccent : th->ink;
-            const ImU32 sub = selected ? onAccent : th->ink2;
-            TextCentered(dl, fn->uiBold, 14.0f * s,
-                         ImVec2(mn.x, mn.y + 3.0f * s),
-                         ImVec2(mx.x, mn.y + segH * 0.58f), A(ink),
-                         modes[i].text);
-            TextCentered(dl, fn->ui, 11.0f * s,
-                         ImVec2(mn.x, mn.y + segH * 0.52f),
-                         ImVec2(mx.x, mx.y - 2.0f * s), A(sub),
-                         modes[i].desc);
-            if (hover && ImGui::IsMouseClicked(0) && !selected)
-                send("set_mode",
-                     std::string("{\"mode\":\"") + modes[i].id + "\"}");
-        }
-        y += segH + 14.0f * s;
     }
 
     // ---- 设备（下拉列表选择） ----
@@ -2668,45 +2605,65 @@ void UI::DrawHomeBody()
 {
     const float left = pMin.x + padX;
     const float right = pMax.x - padX;
-    const float width = right - left;
     float y = bodyTop + 26.0f * s;
     auto label = [&](const char* text, float size, ImU32 col,
                      float x, float top, bool bold = false) {
         Text(dl, bold ? fn->uiBold : fn->ui, size, ImVec2(x, top),
              col, text);
     };
+    // 作者头像（右上角，圆角）
+    if (c->avatarTex)
+    {
+        const float av = 104.0f * s;
+        const ImVec2 mn(right - av, y);
+        const ImVec2 mx(right, y + av);
+        dl->AddImageRounded(c->avatarTex, mn, mx, ImVec2(0, 0),
+                            ImVec2(1, 1),
+                            A(Rgba(255, 255, 255, 1.0f)),
+                            20.0f * s);
+        StrokeRoundRect(dl, mn, mx, 20.0f * s, A(th->glassLine),
+                        1.0f);
+    }
     label("RVC Cloud", 34.0f * s, A(th->ink), left, y, true);
     y += 52.0f * s;
-    label("云端 GPU 实时变声 · 本地手机变声", 15.0f * s,
-          A(th->ink2), left, y);
-    y += 40.0f * s;
+    label("云端显卡变声 · 本地手机变声", 15.0f * s,
+          A(th->ink), left, y);
+    y += 44.0f * s;
     const char* lines[] = {
-        "把 RVC 推理放到云端显卡上，本地只负责采集与播放，",
-        "低延迟实时变声；也可以用本机 RVC 包配合手机桥接。",
+        "云端模式：一键部署，把 RVC 推理放到「租用的云端显卡",
+        "实例」上推理运行，本地只负责采集与播放；",
         "",
-        "云端变声：一键部署、SSH 隧道、模型上传与主控台统计。",
-        "本地手机变声：桥接模式与直连模式（开发中）。",
+        "本地模式：两种使用模式",
+        "『桥接（需要坐在电脑旁边）使用 ESP32 S3 或 ESP32 C5",
+        "刷好我提供好的固件，局域网连接好，本地变声设置好",
+        "就可以使用了』",
+        "『直连 使用 ESP32 S3 或 ESP32 C5 刷好我提供好的固件",
+        "+ 模块麦克风，局域网连接到电脑，在一定范围内就可以",
+        "正常使用了』",
     };
     for (const char* line : lines)
     {
-        label(line, 13.5f * s, A(th->ink2), left, y);
+        label(line, 13.5f * s, A(th->ink), left, y);
         y += 24.0f * s;
     }
-    y += 26.0f * s;
+    y += 18.0f * s;
     dl->AddLine(ImVec2(left, y), ImVec2(right, y), A(th->hair), 1.0f);
     y += 24.0f * s;
-    label("作者", 13.0f * s, A(th->ink3), left, y);
+    label("作者", 13.0f * s, A(th->ink2), left, y);
     label("TTJx03", 15.0f * s, A(th->ink), left + 64.0f * s,
           y - 2.0f * s, true);
     y += 30.0f * s;
-    label("UI 原型", 13.0f * s, A(th->ink3), left, y);
-    label("PanelUI · 万宸舟（优化 LNate）", 13.5f * s, A(th->ink2),
+    label("UI 原型", 13.0f * s, A(th->ink2), left, y);
+    label("PanelUI · 万宸舟（优化 LNate）", 13.5f * s, A(th->ink),
           left + 64.0f * s, y);
     y += 30.0f * s;
-    label("版权", 13.0f * s, A(th->ink3), left, y);
-    label("© RVC Cloud · 保留所有权利", 13.5f * s, A(th->ink2),
+    label("渲染", 13.0f * s, A(th->ink2), left, y);
+    label("Direct3D 11", 13.5f * s, A(th->ink),
           left + 64.0f * s, y);
-    (void)width;
+    y += 30.0f * s;
+    label("版权", 13.0f * s, A(th->ink2), left, y);
+    label("© RVC Cloud · 保留所有权利", 13.5f * s, A(th->ink),
+          left + 64.0f * s, y);
 }
 
 // 本地手机变声占位页（桥接/直连下一步做）
@@ -2810,14 +2767,47 @@ void UI::DrawFoot()
                       ImDrawFlags_RoundCornersBottom);
     dl->AddLine(ImVec2(pMin.x, top), ImVec2(pMax.x, top), A(th->hair), 1.0f);
 
-    const float size = st->rows[S_DATA][5].f * s;
-    if (st->rows[S_DATA][2].b)
+    const float size = st->rows[S_DATA][3].f * s;
+    if (st->rows[S_DATA][1].b)
     {
-        constexpr char prefix[] = "个人主页：LNate.cn，UI原作者：";
-        const ImVec2 extent = Measure(fn->ui, size, prefix);
-        const ImVec2 pos(pMin.x + padX, top + (footH - extent.y) * 0.5f);
-        Text(dl, fn->ui, size, pos, A(th->ink2), prefix);
-        Text(dl, fn->uiBold, size, ImVec2(pos.x + extent.x, pos.y), A(th->ink2), "万宸舟");
+        // 个人主页 / 资源网站链接，点击打开浏览器
+        struct Link { const char* text; const char* url; bool bold; };
+        const Link links[] = {
+            { "个人主页：", nullptr, false },
+            { "抖音", "https://v.douyin.com/xEVgxzOHbdQ/", true },
+            { " / ", nullptr, false },
+            { "B站", "https://space.bilibili.com/310791776", true },
+            { "，资源网站：", nullptr, false },
+            { "国内", "https://ttj-x03.kicp.fun/", true },
+            { " / ", nullptr, false },
+            { "国外", "https://ttj-x03.pages.dev/", true },
+        };
+        float x = pMin.x + padX;
+        const float y = top + (footH - size * 1.34f) * 0.5f;
+        for (const Link& link : links)
+        {
+            const ImVec2 extent = Measure(
+                link.bold ? fn->uiBold : fn->ui, size, link.text);
+            const bool hover = link.url &&
+                ImGui::IsMouseHoveringRect(
+                    ImVec2(x, y), ImVec2(x + extent.x, y + extent.y));
+            if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            Text(dl, link.bold ? fn->uiBold : fn->ui, size,
+                 ImVec2(x, y),
+                 A(hover ? th->accentB : th->ink2), link.text);
+            if (hover)
+                dl->AddLine(ImVec2(x, y + extent.y),
+                            ImVec2(x + extent.x, y + extent.y),
+                            A(th->accentB), 1.0f);
+            if (hover && ImGui::IsMouseClicked(0))
+            {
+#ifdef _WIN32
+                ShellExecuteA(nullptr, "open", link.url, nullptr,
+                              nullptr, SW_SHOWNORMAL);
+#endif
+            }
+            x += extent.x;
+        }
     }
 
     // 右侧：Python 核心桥接状态（功能状态，不受“底部提示语”开关影响）
@@ -3049,7 +3039,7 @@ void UI::Run()
     fn = &c->fonts;
     st = c->st;
 
-    HandleKeys();
+    // 快捷键已按需求移除，避免与系统快捷键冲突
     Layout();
     UpdateTilt();
     UpdateHoverLight();

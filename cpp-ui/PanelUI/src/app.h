@@ -58,6 +58,7 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionTarget> target_;
     Microsoft::WRL::ComPtr<IDCompositionVisual> visual_;
     ID3D11RenderTargetView* rtv_  = nullptr;
+    ID3D11ShaderResourceView* avatarSrv_ = nullptr;
     UINT bufferWidth_ = 0, bufferHeight_ = 0;
     HRESULT renderError_ = S_OK;
     bool rendering_ = false;

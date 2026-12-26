@@ -140,10 +140,8 @@ const SectionDef kSections[] = {
         .id = "data", .label = "显示项", .title = "显示项", .sub = "面板上的辅助信息",
         .icon = IconId::Data,
         .rows = {
-            { .kind = RowKind::Toggle, .name = "版本号",       .desc = "右上角的版本标签",     .b = true },
             { .kind = RowKind::Toggle, .name = "状态指示灯",   .desc = "呼吸动画的小圆点",     .b = true },
-            { .kind = RowKind::Toggle, .name = "底部提示语",   .desc = "显示个人主页和 UI 原作者", .b = true },
-            { .kind = RowKind::Toggle, .name = "分组序号",     .desc = "右上角的 01 / 08",     .b = true },
+            { .kind = RowKind::Toggle, .name = "底部提示语",   .desc = "显示个人主页", .b = true },
             { .kind = RowKind::Slider, .name = "状态刷新间隔", .desc = "指示灯呼吸周期",
               .f = 3.0f,  .min = 1.0f,  .max = 10.0f, .step = 0.5f, .fmt = OutFmt::Sec },
             { .kind = RowKind::Slider, .name = "页脚字号",     .desc = "底部说明文字大小",

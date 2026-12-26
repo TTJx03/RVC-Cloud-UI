@@ -78,6 +78,7 @@ struct FrameCtx
     float blurMix = 1.0f;
     ImTextureID noiseTex  = 0;
     ImTextureID hoverLight = 0;
+    ImTextureID avatarTex = 0;
 
     ImVec2 proximityCursor = ImVec2(-FLT_MAX, -FLT_MAX);
     bool canTilt = false;

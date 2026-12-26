@@ -2,6 +2,7 @@
 //  app.cpp — 无边框窗口 + D3D11 + Dear ImGui 主循环
 // ============================================================================
 #include "app.h"
+#include "avatar_data.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -498,6 +499,29 @@ void App::RenderFrame()
     fc.blurMix   = blurMix;
     fc.noiseTex  = state_.rows[S_LOOK][3].b ? backdrop_.Noise() : 0;
     fc.hoverLight = backdrop_.HoverLight();
+    if (!avatarSrv_ && device_)
+    {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = kAvatarSize;
+        desc.Height = kAvatarSize;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init = {};
+        init.pSysMem = kAvatarRgba;
+        init.SysMemPitch = kAvatarSize * 4;
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(device_->CreateTexture2D(&desc, &init, &tex)))
+        {
+            device_->CreateShaderResourceView(tex, nullptr,
+                                              &avatarSrv_);
+            tex->Release();
+        }
+    }
+    fc.avatarTex = (ImTextureID)(intptr_t)avatarSrv_;
     fc.core   = bridge_.Snapshot();
     fc.bridge = &bridge_;
     POINT cursor;

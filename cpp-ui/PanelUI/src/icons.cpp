@@ -225,15 +225,22 @@ void DrawIcon(ImDrawList* dl, IconId id, ImVec2 center, float size, ImU32 col)
     }
     case IconId::Gear:
     {
-        d2d::StrokeCircle(dl, sp.P(12, 12), 3.4f * sp.s, col, sp.thick);
+        // 齿轮：8 齿外轮廓 + 中心圆孔（与太阳图标明显区分）
+        ImVec2 pts[32];
+        int n = 0;
         for (int i = 0; i < 8; ++i)
         {
             const float a = i * kPi * 0.25f;
-            const float x = cosf(a), y = sinf(a);
-            dl->AddLine(sp.P(12 + 6.4f * x, 12 + 6.4f * y),
-                        sp.P(12 + 9.2f * x, 12 + 9.2f * y),
-                        col, sp.thick * 1.35f);
+            const float angles[4] = { a - 0.16f, a - 0.16f,
+                                      a + 0.16f, a + 0.16f };
+            const float radii[4] = { 6.6f, 9.4f, 9.4f, 6.6f };
+            for (int j = 0; j < 4; ++j)
+                pts[n++] = sp.P(12 + cosf(angles[j]) * radii[j],
+                                12 + sinf(angles[j]) * radii[j]);
         }
+        d2d::StrokePolyline(dl, pts, n, col, sp.thick, true);
+        d2d::StrokeCircle(dl, sp.P(12, 12), 3.2f * sp.s, col,
+                          sp.thick);
         break;
     }
     case IconId::Bridge:
