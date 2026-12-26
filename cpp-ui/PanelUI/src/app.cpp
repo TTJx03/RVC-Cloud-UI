@@ -659,6 +659,9 @@ void App::LoadSettings()
     }
     if (state_.section < 0) state_.section = 0;
     if (state_.section >= kSectionCount) state_.section = kSectionCount - 1;
+    // 关于/快捷键页已移除：旧设置停在那两页时回主页
+    if (state_.section == S_ABOUT || state_.section == S_KEYS)
+        state_.section = S_HOME;
     // 按恢复的页面推导图标栏形态
     if (state_.section == S_RVC || state_.section == S_PARAMS ||
         state_.section == S_CLOUD)
