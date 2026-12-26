@@ -2616,7 +2616,7 @@ void UI::DrawHomeBody()
     // 作者头像（右上角，圆角）+ 下方社交图标（点击跳转）
     if (c->avatarTex)
     {
-        const float av = 104.0f * s;
+        const float av = 148.0f * s;
         const ImVec2 mn(right - av, y);
         const ImVec2 mx(right, y + av);
         dl->AddImageRounded(c->avatarTex, mn, mx, ImVec2(0, 0),
@@ -2625,18 +2625,22 @@ void UI::DrawHomeBody()
                             20.0f * s);
         StrokeRoundRect(dl, mn, mx, 20.0f * s, A(th->glassLine),
                         1.0f);
-        // 抖音 / B站 图标按钮
+        // 社交 / 资源站图标按钮（2x2，点击跳转）
         struct Social { const char* name; const char* url; int kind; };
-        const Social socials[2] = {
+        const Social socials[4] = {
             { "抖音", "https://v.douyin.com/xEVgxzOHbdQ/", 0 },
             { "B站", "https://space.bilibili.com/310791776", 1 },
+            { "国内站", "https://ttj-x03.kicp.fun/", 2 },
+            { "国外站", "https://ttj-x03.pages.dev/", 2 },
         };
         const float chipW = (av - 8.0f * s) * 0.5f;
-        const float chipY = y + av + 10.0f * s;
-        for (int i = 0; i < 2; ++i)
+        const float chipH = 36.0f * s;
+        for (int i = 0; i < 4; ++i)
         {
-            ImVec2 cmn(right - av + i * (chipW + 8.0f * s), chipY);
-            ImVec2 cmx(cmn.x + chipW, chipY + 34.0f * s);
+            const int colI = i % 2, rowI = i / 2;
+            ImVec2 cmn(right - av + colI * (chipW + 8.0f * s),
+                       y + av + 10.0f * s + rowI * (chipH + 8.0f * s));
+            ImVec2 cmx(cmn.x + chipW, cmn.y + chipH);
             const bool hover =
                 ImGui::IsMouseHoveringRect(cmn, cmx);
             if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -2644,43 +2648,55 @@ void UI::DrawHomeBody()
                           A(hover ? th->rowHover : th->chipBg));
             StrokeRoundRect(dl, cmn, cmx, 10.0f * s,
                             A(th->hair), 1.0f);
-            const ImVec2 ic(cmn.x + 16.0f * s,
+            // 图标+文字整体居中
+            const float textW = Measure(fn->home ? fn->home : fn->ui,
+                                        13.0f * s, socials[i].name).x;
+            const float groupW = 18.0f * s + 6.0f * s + textW;
+            const ImVec2 ic(cmn.x + (chipW - groupW) * 0.5f + 9.0f * s,
                             (cmn.y + cmx.y) * 0.5f);
             const ImU32 col = A(th->ink);
             if (socials[i].kind == 0)
             {
-                // 抖音音符（简化矢量）
-                dl->AddCircle(ImVec2(ic.x + -2.0f * s, ic.y + 4.0f * s),
+                dl->AddCircle(ImVec2(ic.x - 2.0f * s, ic.y + 4.0f * s),
                               4.2f * s, col, 20, 1.6f * s);
                 dl->AddLine(ImVec2(ic.x + 2.2f * s, ic.y + 4.0f * s),
-                            ImVec2(ic.x + 2.2f * s, ic.y + -7.0f * s),
+                            ImVec2(ic.x + 2.2f * s, ic.y - 7.0f * s),
                             col, 1.6f * s);
                 dl->AddBezierQuadratic(
-                    ImVec2(ic.x + 2.2f * s, ic.y + -7.0f * s),
-                    ImVec2(ic.x + 7.5f * s, ic.y + -6.0f * s),
-                    ImVec2(ic.x + 7.0f * s, ic.y + -1.5f * s),
+                    ImVec2(ic.x + 2.2f * s, ic.y - 7.0f * s),
+                    ImVec2(ic.x + 7.5f * s, ic.y - 6.0f * s),
+                    ImVec2(ic.x + 7.0f * s, ic.y - 1.5f * s),
                     col, 1.6f * s, 12);
             }
-            else
+            else if (socials[i].kind == 1)
             {
-                // B站小电视（简化矢量）
-                const ImVec2 a = ImVec2(ic.x + -7.0f * s, ic.y + -3.0f * s);
-                const ImVec2 b = ImVec2(ic.x + 7.0f * s, ic.y + 7.0f * s);
+                const ImVec2 a(ic.x - 7.0f * s, ic.y - 3.0f * s);
+                const ImVec2 b(ic.x + 7.0f * s, ic.y + 7.0f * s);
                 dl->AddRect(a, b, col, 2.5f * s, 0, 1.6f * s);
-                dl->AddLine(ImVec2(ic.x + -4.5f * s, ic.y + -7.5f * s),
-                            ImVec2(ic.x + -1.0f * s, ic.y + -3.0f * s),
+                dl->AddLine(ImVec2(ic.x - 4.5f * s, ic.y - 7.5f * s),
+                            ImVec2(ic.x - 1.0f * s, ic.y - 3.0f * s),
                             col, 1.6f * s);
-                dl->AddLine(ImVec2(ic.x + 4.5f * s, ic.y + -7.5f * s),
-                            ImVec2(ic.x + 1.0f * s, ic.y + -3.0f * s),
+                dl->AddLine(ImVec2(ic.x + 4.5f * s, ic.y - 7.5f * s),
+                            ImVec2(ic.x + 1.0f * s, ic.y - 3.0f * s),
                             col, 1.6f * s);
-                dl->AddCircleFilled(ImVec2(ic.x + -3.0f * s, ic.y + 1.5f * s),
+                dl->AddCircleFilled(ImVec2(ic.x - 3.0f * s, ic.y + 1.5f * s),
                                     1.2f * s, col);
                 dl->AddCircleFilled(ImVec2(ic.x + 3.0f * s, ic.y + 1.5f * s),
                                     1.2f * s, col);
             }
-            label(socials[i].name, 12.5f * s, A(th->ink),
-                  cmn.x + 28.0f * s,
-                  (cmn.y + cmx.y) * 0.5f - 8.0f * s, true);
+            else
+            {
+                // 资源站地球图标
+                dl->AddCircle(ic, 7.0f * s, col, 24, 1.6f * s);
+                dl->AddEllipse(ic, ImVec2(3.2f * s, 7.0f * s), col,
+                               0.0f, 24, 1.3f * s);
+                dl->AddLine(ImVec2(ic.x - 7.0f * s, ic.y),
+                            ImVec2(ic.x + 7.0f * s, ic.y),
+                            col, 1.3f * s);
+            }
+            label(socials[i].name, 13.0f * s, A(th->ink),
+                  ic.x + 15.0f * s,
+                  (cmn.y + cmx.y) * 0.5f - 8.5f * s, true);
             if (hover && ImGui::IsMouseClicked(0))
             {
 #ifdef _WIN32
@@ -2715,9 +2731,8 @@ void UI::DrawHomeBody()
     y += 20.0f * s;
     struct Row { const char* k; const char* v; bool bold; };
     const Row rows[] = {
-        { "作者", "TTJx03", true },
-        { "UI 原型", "PanelUI · 万宸舟（优化 LNate）", false },
-        { "渲染", "Direct3D 11", false },
+        { "作者", "桃桃瑾（TTJ_X）", true },
+        { "界面技术", "C++ · Dear ImGui · Direct3D 11", false },
         { "版权", "© RVC Cloud · 保留所有权利", false },
     };
     for (const Row& row : rows)
@@ -2838,7 +2853,7 @@ void UI::DrawFoot()
         // 个人主页 / 资源网站链接，点击打开浏览器
         struct Link { const char* text; const char* url; bool bold; };
         const Link links[] = {
-            { "个人主页：", nullptr, false },
+            { "桃桃瑾·个人主页：", nullptr, false },
             { "抖音", "https://v.douyin.com/xEVgxzOHbdQ/", true },
             { " / ", nullptr, false },
             { "B站", "https://space.bilibili.com/310791776", true },
@@ -2855,7 +2870,8 @@ void UI::DrawFoot()
                 link.bold ? fn->uiBold : fn->ui, size, link.text);
             const bool hover = link.url &&
                 ImGui::IsMouseHoveringRect(
-                    ImVec2(x, y), ImVec2(x + extent.x, y + extent.y));
+                    ImVec2(x - 3.0f * s, top),
+                    ImVec2(x + extent.x + 3.0f * s, top + footH));
             if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             Text(dl, link.bold ? fn->uiBold : fn->ui, size,
                  ImVec2(x, y),
