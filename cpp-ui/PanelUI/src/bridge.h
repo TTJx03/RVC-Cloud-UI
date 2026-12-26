@@ -98,6 +98,12 @@ struct BridgeSnapshot
     std::string autodlEndpoint, autodlBalance = "余额: 未查询";
     bool hasAutodlToken = false;
     std::string cloudNotes;
+    // 本地桥接
+    std::string esp32Ip;
+    bool bridgeRunning = false, bridgeAck = false;
+    double bridgeRttMs = -1;
+    long long bridgePackets = 0, bridgeSendErrors = 0;
+    std::string bridgeStatus = "桥接: 未启动";
 };
 
 class BridgeClient

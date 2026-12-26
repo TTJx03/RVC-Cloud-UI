@@ -112,6 +112,14 @@ class CoreBridgeHandler:
         self._host_key_prompt = None
         self._host_key_event = threading.Event()
         self._host_key_answer = False
+        self.bridge = {"running": False, "ip": "", "packets": 0,
+                       "send_errors": 0, "ack": False, "rtt_ms": None,
+                       "status": "桥接: 未启动"}
+        self._bridge_stop = threading.Event()
+        self._ack_seq = -1
+        self._ack_t = 0.0
+        threading.Thread(target=self._discover_esp32, daemon=True,
+                         name="esp32-discover").start()
         b.status.connect(self._on_status)
         b.log.connect(self._on_log)
         b.models_changed.connect(self._on_models)
@@ -307,6 +315,7 @@ class CoreBridgeHandler:
             "accel": self._accel(),
             "articulation_status": self.articulation_status,
             "recording": dict(self.recording),
+            "bridge": dict(self.bridge),
         }
         state["summary"] = _summary(state)
         if state["streaming"]:
@@ -444,6 +453,13 @@ class CoreBridgeHandler:
                                   "set_device 需要 kind=mic|output 与 label")
             s[key] = label
             return self._persist()
+        if method == "set_esp32_ip":
+            s["esp32_ip"] = str(params.get("value", "")).strip()
+            return self._persist()
+        if method == "start_bridge":
+            return self._start_bridge(params)
+        if method == "stop_bridge":
+            return self._stop_bridge()
         if method == "set_wasapi":
             s["wasapi_exclusive"] = bool(params.get("value"))
             return self._persist()
@@ -928,6 +944,134 @@ class CoreBridgeHandler:
         self._on_status(
             f"__upload_progress__:{pct}:{sent / 1048576:.1f}:"
             f"{total / 1048576:.1f}:{name}")
+
+    # -- ESP32 bridge ----------------------------------------------------
+    def _discover_esp32(self):
+        import socket as _s
+        try:
+            sk = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+            sk.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+            sk.bind(("", 8767))
+            while True:
+                data, _addr = sk.recvfrom(128)
+                if data.startswith(b"RVCBRIDGE"):
+                    ip = data.decode(errors="ignore").split()[-1]
+                    if self.backend.state.get("esp32_ip") != ip:
+                        self.backend.state["esp32_ip"] = ip
+                        self._emit_state()
+        except Exception:
+            pass
+
+    def _start_bridge(self, params):
+        b = self.backend
+        s = b.state
+        if self.bridge["running"]:
+            raise BridgeError("busy", "桥接已在运行，先停止再重新开始")
+        if b.streaming:
+            raise BridgeError("busy", "云端变声运行中，请先停止再开始桥接")
+        ip = str(params.get("ip") or s.get("esp32_ip", "")).strip()
+        if not ip:
+            raise BridgeError("bad_params", "请填写 ESP32 IP 地址")
+        import ipaddress
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            raise BridgeError("bad_params", "ESP32 IP 地址格式不正确")
+        device = str(params.get("device") or s.get("output_device", ""))
+        if "WASAPI" not in device:
+            raise BridgeError("bad_params", "请选择 WASAPI 版音频输出设备")
+        s["esp32_ip"] = ip
+        s["output_device"] = device
+        self._persist()
+        stop = threading.Event()
+        self._bridge_stop = stop
+        self.bridge.update(running=True, ip=ip, packets=0,
+                           send_errors=0, ack=False, rtt_ms=None,
+                           status=f"桥接发送中 → {ip}:8766 "
+                                  "(48k PCM，未确认接收)")
+
+        def work():
+            import socket
+            sock = None
+            try:
+                import soundcard as sc
+                import numpy as np
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+                def ack_loop():
+                    sock.settimeout(0.5)
+                    while not stop.is_set():
+                        try:
+                            d, _ = sock.recvfrom(64)
+                        except Exception:
+                            continue
+                        if len(d) == 4 and int.from_bytes(
+                                d, "little") == self._ack_seq:
+                            rtt = (time.monotonic() - self._ack_t) * 1000
+                            prev = self.bridge["rtt_ms"]
+                            self.bridge["rtt_ms"] = (
+                                rtt if prev is None
+                                else prev * 0.7 + rtt * 0.3)
+                            self.bridge["ack"] = True
+                threading.Thread(target=ack_loop, daemon=True).start()
+                seq = 0
+                name = device.split("] ", 1)[-1].replace(
+                    " (Windows WASAPI)", "")
+                spk = next((x for x in sc.all_speakers()
+                            if x.name in name or name in x.name), None)
+                if spk is not None:
+                    mic = sc.get_microphone(spk.id, include_loopback=True)
+                else:
+                    mic = next((x for x in sc.all_microphones()
+                                if x.name in name or name in x.name), None)
+                    if mic is None:
+                        raise RuntimeError(f"找不到设备 {name}")
+                with mic.recorder(samplerate=48000, channels=2) as rec:
+                    next_pkt = time.perf_counter()
+                    while not stop.is_set():
+                        data = rec.record(numframes=480)
+                        now = time.perf_counter()
+                        next_pkt = max(next_pkt + 0.01, now)
+                        time.sleep(max(0, next_pkt - now))
+                        mono = data.mean(axis=1) if data.ndim > 1 else data
+                        pcm = (np.clip(mono, -1, 1) * 32767).astype(
+                            "<i2").tobytes()
+                        if seq % 20 == 0:
+                            self._ack_t = time.monotonic()
+                            self._ack_seq = seq
+                        try:
+                            sock.sendto(
+                                (seq & 0xFFFFFFFF).to_bytes(4, "little")
+                                + pcm, (ip, 8766))
+                        except OSError:
+                            self.bridge["send_errors"] += 1
+                            continue
+                        seq += 1
+                        self.bridge["packets"] = seq
+                        if seq % 100 == 0:
+                            self.bridge["status"] = (
+                                f"桥接发送中 → {ip}:8766 (48k PCM，"
+                                f"已发 {seq} 包，"
+                                + ("ESP32 已确认接收)"
+                                   if self.bridge["ack"]
+                                   else "未确认接收)"))
+                            self._emit_state()
+            except Exception as exc:
+                self.bridge["status"] = f"桥接失败: {exc}"
+            finally:
+                self.bridge["running"] = False
+                self._emit_state()
+                if sock is not None:
+                    sock.close()
+        threading.Thread(target=work, daemon=True,
+                         name="esp32-bridge").start()
+        return self.state()
+
+    def _stop_bridge(self):
+        self._bridge_stop.set()
+        self.bridge["running"] = False
+        self.bridge["status"] = "桥接: 已停止"
+        return self.state()
 
     def _set_mode(self, params: dict) -> dict:
         mode = str(params.get("mode", ""))

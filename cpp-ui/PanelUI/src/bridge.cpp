@@ -395,6 +395,28 @@ struct BridgeClient::Impl
         }
         snapshot.articulationStatus =
             state->Str("articulation_status");
+        snapshot.esp32Ip = state->Str("esp32_ip");
+        if (const Json* br = state->Find("bridge");
+            br && br->type == Json::Object)
+        {
+            if (const Json* v = br->Find("running");
+                v && v->type == Json::Bool)
+                snapshot.bridgeRunning = v->boolean;
+            if (const Json* v = br->Find("ack");
+                v && v->type == Json::Bool)
+                snapshot.bridgeAck = v->boolean;
+            if (const Json* v = br->Find("rtt_ms");
+                v && v->type == Json::Number)
+                snapshot.bridgeRttMs = v->number;
+            else snapshot.bridgeRttMs = -1;
+            if (const Json* v = br->Find("packets");
+                v && v->type == Json::Number)
+                snapshot.bridgePackets = (long long)v->number;
+            if (const Json* v = br->Find("send_errors");
+                v && v->type == Json::Number)
+                snapshot.bridgeSendErrors = (long long)v->number;
+            snapshot.bridgeStatus = br->Str("status");
+        }
         snapshot.lastPreset = state->Str("last_preset");
         if (const Json* rec = state->Find("recording");
             rec && rec->type == Json::Object)

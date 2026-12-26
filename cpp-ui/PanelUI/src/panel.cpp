@@ -573,9 +573,14 @@ void UI::DrawRail()
                     ? (railHoriz ? IconId::ArrowsVertical
                                  : IconId::ArrowsHorizontal)
                     : item.icon;
+            const bool locked =
+                (item.action == 1 && c->core.bridgeRunning) ||
+                (item.action == 2 && c->core.streaming) ||
+                (item.section == S_DIRECT && c->core.bridgeRunning);
             ImU32 iconCol = active
                 ? A(th->ink, enterA)
-                : A(LerpColor(th->railIcon, th->ink, hv), enterA);
+                : A(LerpColor(th->railIcon, th->ink, hv),
+                    enterA * (locked ? 0.3f : 1.0f));
             DrawIcon(dl, icon, ec, 17.0f * k * scale, iconCol);
         }
 
@@ -608,13 +613,22 @@ void UI::DrawRail()
             break;
         case 5: c->RequestThemeSwitch(); break;
         case 4: enterMode(RailMode::Main, S_HOME); break;
-        case 1: enterMode(RailMode::Cloud, S_RVC); break;
-        case 2: enterMode(RailMode::Local, S_BRIDGE); break;
+        case 1:
+            if (!c->core.bridgeRunning)
+                enterMode(RailMode::Cloud, S_RVC);
+            break;
+        case 2:
+            if (!c->core.streaming)
+                enterMode(RailMode::Local, S_BRIDGE);
+            break;
         case 3:
             if (st->railMode != RailMode::Ui)
                 enterMode(RailMode::Ui, S_GENERAL);
             break;
-        default: SelectSection(item.section); break;
+        default:
+            if (!(item.section == S_DIRECT && c->core.bridgeRunning))
+                SelectSection(item.section);
+            break;
         }
     }
 }
@@ -2748,17 +2762,236 @@ void UI::DrawHomeBody()
     dl->PopClipRect();
 }
 
-// 本地手机变声占位页（桥接/直连下一步做）
+// 本地手机变声：桥接模式（直连下一步）
 void UI::DrawLocalBody(bool bridge)
 {
+    const BridgeSnapshot& core = c->core;
     const float left = pMin.x + padX;
-    float y = bodyTop + 26.0f * s;
-    Text(dl, fn->uiBold, 20.0f * s, ImVec2(left, y), A(th->ink),
-         bridge ? "桥接模式" : "直连模式");
-    y += 40.0f * s;
-    Text(dl, fn->ui, 13.5f * s, ImVec2(left, y), A(th->ink2),
-         bridge ? "手机通过桥接连接本机 RVC 服务，功能开发中。"
-                : "手机直连本机 RVC 服务，功能开发中。");
+    const float right = pMax.x - padX;
+    const float width = right - left;
+    float y = bodyTop + 18.0f * s;
+    auto label = [&](const char* text, float size, ImU32 col,
+                     float x, float top) {
+        Text(dl, fn->ui, size, ImVec2(x, top), col, text);
+    };
+    auto send = [&](const char* method, const std::string& params) {
+        if (c->bridge) c->bridge->SendCommand(method, params);
+    };
+    auto jsonEscape = [](const std::string& in) {
+        std::string out;
+        for (char ch : in)
+        {
+            if (ch == '"' || ch == '\\') out += '\\';
+            out += ch;
+        }
+        return out;
+    };
+    if (!bridge)
+    {
+        Text(dl, fn->uiBold, 20.0f * s, ImVec2(left, y), A(th->ink),
+             "直连模式");
+        y += 40.0f * s;
+        label("手机直连本机 RVC 服务，功能开发中。", 13.5f * s,
+              A(th->ink2), left, y);
+        return;
+    }
+    if (!core.connected)
+    {
+        label("等待 Python 核心连接…", 14.0f * s, A(th->ink2), left, y);
+        return;
+    }
+    // 状态条：ESP32 连接 / 局域网延迟 / 发送缓冲 / 丢块欠载
+    {
+        ImVec2 mn(left, y), mx(right, y + 46.0f * s);
+        FillRoundRect(dl, mn, mx, 10.0f * s, A(th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        label("ESP32 连接: 见桥接状态", 12.0f * s, A(th->ink2),
+              mn.x + 14.0f * s, mn.y + 6.0f * s);
+        char line[256];
+        char rtt[32];
+        if (core.bridgeAck && core.bridgeRttMs >= 0)
+            snprintf(rtt, sizeof(rtt), "%.0f ms", core.bridgeRttMs);
+        else
+            snprintf(rtt, sizeof(rtt), "—");
+        snprintf(line, sizeof(line),
+                 "ESP32 连接  %s    局域网延迟  %s    发送缓冲  %s    "
+                 "丢块 / 欠载  %lld",
+                 core.bridgeRunning
+                     ? (core.bridgeAck ? "已确认接收" : "发送中·未确认")
+                     : "未启动",
+                 rtt, core.bridgeRunning ? "10 ms/包" : "—",
+                 core.bridgeSendErrors);
+        Text(dl, fn->uiBold, 13.0f * s,
+             ImVec2(mn.x + 14.0f * s, mn.y + 24.0f * s),
+             A(core.bridgeRunning ? Rgba(61, 220, 132, 1.0f)
+                                  : th->ink),
+             line);
+        y += 46.0f * s + 18.0f * s;
+    }
+    Text(dl, fn->uiBold, 16.0f * s, ImVec2(left, y), A(th->ink),
+         "桥接模式（电脑音频 → ESP32 → 手机 USB 麦克风）");
+    y += 34.0f * s;
+    // 音频输出设备（仅 WASAPI，与 Qt 版一致）
+    static bool menuOpen = false;
+    static float menuScroll = 0.0f;
+    static int menuFrame = -1;
+    std::vector<std::string> wasapi;
+    for (const auto& d : core.outputDevices)
+        if (d.find("WASAPI") != std::string::npos) wasapi.push_back(d);
+    const std::string current =
+        core.outputDevice.find("WASAPI") != std::string::npos
+            ? core.outputDevice
+            : (wasapi.empty() ? std::string("没有可用的 WASAPI 输出设备")
+                              : wasapi[0]);
+    label("音频输出设备", 12.5f * s, A(th->ink2), left, y + 10.0f * s);
+    {
+        ImVec2 mn(left + 104.0f * s, y), mx(right, y + 38.0f * s);
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(hover ? th->rowHover : th->chipBg, 0.55f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        dl->PushClipRect(ImVec2(mn.x + 10.0f * s, mn.y),
+                         ImVec2(mx.x - 10.0f * s, mx.y), true);
+        label(current.c_str(), 13.0f * s, A(th->ink),
+              mn.x + 12.0f * s, mn.y + 11.0f * s);
+        dl->PopClipRect();
+        if (hover && ImGui::IsMouseClicked(0) && !core.bridgeRunning)
+        {
+            menuOpen = !menuOpen;
+            menuFrame = ImGui::GetFrameCount();
+            if (menuOpen) send("refresh_devices", "{}");
+        }
+        y += 50.0f * s;
+        if (menuOpen)
+        {
+            const float itemH = 34.0f * s;
+            const float menuH = fminf(
+                (float)wasapi.size() * itemH + 8.0f * s,
+                fmaxf(80.0f * s, bodyBot - y - 8.0f * s));
+            ImVec2 mmn(left + 104.0f * s, y), mmx(right, y + menuH);
+            FillRoundRect(dl, mmn, mmx, 12.0f * s, A(th->chipBg));
+            StrokeRoundRect(dl, mmn, mmx, 12.0f * s, A(th->hair), 1.0f);
+            if (ImGui::IsMouseHoveringRect(mmn, mmx))
+                menuScroll -= ImGui::GetIO().MouseWheel * 40.0f * s;
+            const float maxScroll = fmaxf(
+                0.0f, (float)wasapi.size() * itemH + 8.0f * s - menuH);
+            menuScroll = fmaxf(0.0f, fminf(menuScroll, maxScroll));
+            dl->PushClipRect(mmn, mmx, true);
+            float iy = mmn.y + 4.0f * s - menuScroll;
+            for (const auto& d : wasapi)
+            {
+                ImVec2 imn(mmn.x + 4.0f * s, iy),
+                       imx(mmx.x - 4.0f * s, iy + itemH);
+                const bool ih = ImGui::IsMouseHoveringRect(imn, imx);
+                if (ih || d == current)
+                    FillRoundRect(dl, imn, imx, 8.0f * s,
+                                  A(th->rowHover));
+                dl->PushClipRect(imn, imx, true);
+                label(d.c_str(), 12.5f * s, A(th->ink),
+                      imn.x + 10.0f * s, iy + 9.0f * s);
+                dl->PopClipRect();
+                if (ih && ImGui::IsMouseClicked(0))
+                {
+                    send("set_device",
+                         "{\"kind\":\"output\",\"label\":\"" +
+                             jsonEscape(d) + "\"}");
+                    menuOpen = false;
+                }
+                iy += itemH;
+            }
+            dl->PopClipRect();
+            if (ImGui::IsMouseClicked(0) &&
+                !ImGui::IsMouseHoveringRect(mmn, mmx) &&
+                menuFrame != ImGui::GetFrameCount())
+                menuOpen = false;
+            y += menuH + 12.0f * s;
+        }
+    }
+    // ESP32 地址（自动发现回填，可手改）
+    static std::string ipEdit;
+    static bool ipFocused = false;
+    if (!ipFocused) ipEdit = core.esp32Ip;
+    label("ESP32 地址", 12.5f * s, A(th->ink2), left, y + 10.0f * s);
+    {
+        ImVec2 mn(left + 104.0f * s, y), mx(right, y + 38.0f * s);
+        const bool hover = ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(hover || ipFocused ? th->rowHover : th->chipBg,
+                        0.55f));
+        if (ipFocused)
+            StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->accentB),
+                            1.2f);
+        label(ipEdit.empty() ? "ESP32 IP，如 192.168.1.50"
+                             : ipEdit.c_str(),
+              13.0f * s, A(ipEdit.empty() ? th->ink3 : th->ink),
+              mn.x + 12.0f * s, mn.y + 11.0f * s);
+        if (hover && ImGui::IsMouseClicked(0) && !core.bridgeRunning)
+            ipFocused = true;
+        if (ipFocused)
+        {
+            for (ImWchar ch : ImGui::GetIO().InputQueueCharacters)
+                if (ch >= 0x20 && ch < 0x7F) ipEdit += (char)ch;
+            if (ImGui::IsKeyPressed(ImGuiKey_Backspace) &&
+                !ipEdit.empty())
+                ipEdit.pop_back();
+            if (ImGui::GetIO().KeyCtrl &&
+                ImGui::IsKeyPressed(ImGuiKey_V))
+                if (const char* clip = ImGui::GetClipboardText())
+                    ipEdit += clip;
+            auto commit = [&]() {
+                send("set_esp32_ip", "{\"value\":\"" +
+                                         jsonEscape(ipEdit) + "\"}");
+                ipFocused = false;
+            };
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+                ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
+                commit();
+            else if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+                ipFocused = false;
+            else if (ImGui::IsMouseClicked(0) && !hover)
+                commit();
+        }
+        y += 50.0f * s;
+    }
+    label(core.bridgeStatus.c_str(), 13.0f * s, A(th->ink2), left, y);
+    y += 30.0f * s;
+    // 开始 / 停止
+    auto button = [&](const char* text, float x, float w, bool primary,
+                      bool enabled, const char* method,
+                      const std::string& params) {
+        ImVec2 mn(x, y), mx(x + w, y + 42.0f * s);
+        const bool hover = enabled &&
+                           ImGui::IsMouseHoveringRect(mn, mx);
+        FillRoundRect(dl, mn, mx, 10.0f * s,
+                      A(!enabled ? th->chipBg
+                                 : primary ? th->accentB
+                                           : (hover ? th->rowHover
+                                                    : th->chipBg),
+                        enabled ? 1.0f : 0.5f));
+        StrokeRoundRect(dl, mn, mx, 10.0f * s, A(th->hair), 1.0f);
+        TextCentered(dl, fn->uiBold, 14.0f * s, mn, mx,
+                     A(primary && enabled
+                           ? (th->night ? Rgba(24, 28, 34, 1.0f)
+                                        : Rgba(240, 244, 248, 1.0f))
+                           : th->ink,
+                       enabled ? 1.0f : 0.45f),
+                     text);
+        if (hover && ImGui::IsMouseClicked(0)) send(method, params);
+    };
+    const float bw = (width - 12.0f * s) * 0.5f;
+    button("开始桥接", left, bw, true,
+           !core.bridgeRunning && !core.streaming, "start_bridge",
+           "{\"ip\":\"" + jsonEscape(ipEdit) + "\",\"device\":\"" +
+               jsonEscape(current) + "\"}");
+    button("停止桥接", left + bw + 12.0f * s, bw, false,
+           core.bridgeRunning, "stop_bridge", "{}");
+    y += 58.0f * s;
+    if (core.bridgeRunning)
+        label("桥接运行中：云端变声与直连模式已暂时锁定，停止桥接后恢复。",
+              12.0f * s, A(th->ink2), left, y);
+    else if (core.streaming)
+        label("云端变声运行中：先停止变声才能开始桥接。",
+              12.0f * s, A(th->ink2), left, y);
 }
 
 void UI::DrawBody()
