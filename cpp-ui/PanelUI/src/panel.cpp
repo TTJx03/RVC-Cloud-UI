@@ -881,13 +881,15 @@ void UI::DrawRvcBody()
              A(th->ink), modelName.c_str());
         const ImVec2 nameExt = Measure(fn->uiBold, 14.0f * s,
                                        modelName.c_str());
+        const bool localMode = core.mode == "local" &&
+                               st->railMode != RailMode::Cloud;
         const std::string tunnelText =
-            core.mode == "local"
+            localMode
                 ? "本地模式"
                 : (core.tunnelActive ? "SSH 隧道: 已建立"
                                      : "SSH 隧道: 未建立");
         label(tunnelText.c_str(), 12.0f * s,
-              A(core.tunnelActive || core.mode == "local"
+              A(core.tunnelActive && !localMode
                     ? Rgba(61, 220, 132, 1.0f) : th->ink2),
               mn.x + 24.0f * s + nameExt.x, mn.y + 9.0f * s);
         char stats[256];
@@ -2780,6 +2782,8 @@ void UI::DrawBody()
                                        : EaseRise(t))
             : 1.0f;
         const float savedTop = bodyTop;
+        const float savedGa = ga;
+        ga = savedGa * fmaxf(0.0f, fminf(1.0f, ease));
         bodyTop += (1.0f - ease) * 8.0f * s;
         if (st->section == S_RVC) DrawRvcBody();
         else if (st->section == S_PARAMS) DrawParamsBody();
@@ -2787,12 +2791,7 @@ void UI::DrawBody()
         else if (st->section == S_HOME) DrawHomeBody();
         else DrawLocalBody(st->section == S_BRIDGE);
         bodyTop = savedTop;
-        if (t < 1.0f)
-            FillRoundRect(dl, ImVec2(pMin.x, bodyTop),
-                          ImVec2(pMax.x, bodyBot), 0,
-                          A(th->night ? Rgba(8, 10, 14, 1.0f)
-                                      : Rgba(245, 247, 250, 1.0f),
-                            fmaxf(0.0f, 1.0f - ease) * 0.55f));
+        ga = savedGa;
         return;
     }
     const int rowCount = kSections[st->section].RowCount();
