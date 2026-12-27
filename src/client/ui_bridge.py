@@ -1008,6 +1008,9 @@ class CoreBridgeHandler:
             import socket
             sock = None
             try:
+                import warnings
+                warnings.filterwarnings(
+                    "ignore", message="data discontinuity.*")
                 import soundcard as sc
                 import numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1061,15 +1064,14 @@ class CoreBridgeHandler:
                     raise RuntimeError(
                         f"打开设备 {name} 失败: {last_err}")
                 with stack:
-                    next_pkt = time.perf_counter()
                     while not stop.is_set():
                         # 每包固定 10ms；降级到 44.1k 时按其
                         # 采样率取帧，再重采样回 48k 发给 ESP32，
                         # 否则音调偏移且延迟不断累积
+                        # record 本身阻塞等满 10ms 数据，不要再
+                        # sleep 人为限速，否则缓冲区溢出丢数据
+                        # (data discontinuity)
                         data = rec.record(numframes=rec_sr // 100)
-                        now = time.perf_counter()
-                        next_pkt = max(next_pkt + 0.01, now)
-                        time.sleep(max(0, next_pkt - now))
                         mono = data.mean(axis=1) if data.ndim > 1 else data
                         if rec_sr != 48000 and len(mono) > 1:
                             mono = np.interp(
