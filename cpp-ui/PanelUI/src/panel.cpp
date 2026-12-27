@@ -2906,7 +2906,8 @@ void UI::DrawLocalBody(bool bridge)
     // ESP32 地址（自动发现回填，可手改）
     static std::string ipEdit;
     static bool ipFocused = false;
-    if (!ipFocused) ipEdit = core.esp32Ip;
+    // 核心偶发空值不覆盖已显示的 IP，避免闪烁消失
+    if (!ipFocused && !core.esp32Ip.empty()) ipEdit = core.esp32Ip;
     label("ESP32 地址", 12.5f * s, A(th->ink2), left, y + 10.0f * s);
     {
         ImVec2 mn(left + 104.0f * s, y), mx(right, y + 38.0f * s);

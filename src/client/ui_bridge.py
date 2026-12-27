@@ -457,7 +457,10 @@ class CoreBridgeHandler:
             s[key] = label
             return self._persist()
         if method == "set_esp32_ip":
-            s["esp32_ip"] = str(params.get("value", "")).strip()
+            value = str(params.get("value", "")).strip()
+            # 空提交不覆盖已发现/已保存的 IP（防闪烁消失）
+            if value:
+                s["esp32_ip"] = value
             return self._persist()
         if method == "start_bridge":
             return self._start_bridge(params)
@@ -1188,10 +1191,13 @@ class CoreBridgeHandler:
         b = self.backend
         if not b.streaming and not (
                 b.client is not None and b.client.connected):
+            keep_ip = str(b.state.get("esp32_ip", ""))
             try:
                 b.apply_loaded_config(self._config_loader())
             except Exception:
                 pass
+            if keep_ip and not b.state.get("esp32_ip"):
+                b.state["esp32_ip"] = keep_ip
             self._sync_models_dir()
             if not b.input_devices and not b.output_devices:
                 try:
