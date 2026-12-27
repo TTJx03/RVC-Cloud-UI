@@ -1043,11 +1043,13 @@ class CoreBridgeHandler:
                 stack = contextlib.ExitStack()
                 rec = None
                 last_err = None
+                rec_sr = 48000
                 for sr, ch in ((48000, 2), (48000, 1), (44100, 2),
                                (44100, 1)):
                     try:
                         rec = stack.enter_context(
                             mic.recorder(samplerate=sr, channels=ch))
+                        rec_sr = sr
                         break
                     except Exception as exc:
                         last_err = exc
@@ -1058,11 +1060,18 @@ class CoreBridgeHandler:
                 with stack:
                     next_pkt = time.perf_counter()
                     while not stop.is_set():
-                        data = rec.record(numframes=480)
+                        # 每包固定 10ms；降级到 44.1k 时按其
+                        # 采样率取帧，再重采样回 48k 发给 ESP32，
+                        # 否则音调偏移且延迟不断累积
+                        data = rec.record(numframes=rec_sr // 100)
                         now = time.perf_counter()
                         next_pkt = max(next_pkt + 0.01, now)
                         time.sleep(max(0, next_pkt - now))
                         mono = data.mean(axis=1) if data.ndim > 1 else data
+                        if rec_sr != 48000 and len(mono) > 1:
+                            mono = np.interp(
+                                np.linspace(0, len(mono) - 1, 480),
+                                np.arange(len(mono)), mono)
                         pcm = (np.clip(mono, -1, 1) * 32767).astype(
                             "<i2").tobytes()
                         if seq % 20 == 0:
