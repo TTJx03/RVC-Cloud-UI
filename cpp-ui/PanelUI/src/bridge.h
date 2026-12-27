@@ -54,6 +54,7 @@ struct BridgeSnapshot
     // 设备 / 会话状态
     std::string micDevice;
     std::string outputDevice;
+    std::string bridgeDevice;  // 桥接专用设备，不与云端输出共用
     std::vector<std::string> inputDevices;
     std::vector<std::string> outputDevices;
     bool        serverConnected = false;

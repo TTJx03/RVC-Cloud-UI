@@ -482,6 +482,7 @@ struct BridgeClient::Impl
         };
         readStr("mic_device", snapshot.micDevice);
         readStr("output_device", snapshot.outputDevice);
+        readStr("bridge_device", snapshot.bridgeDevice);
         readStr("busy", snapshot.busy);
         readStr("status_text", snapshot.statusText);
         readBool("connected", snapshot.serverConnected);

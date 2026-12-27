@@ -116,6 +116,7 @@ class CoreBridgeHandler:
                        "send_errors": 0, "ack": False, "rtt_ms": None,
                        "status": "桥接: 未启动"}
         self._bridge_stop = threading.Event()
+        self._bridge_gen = 0
         self._ack_seq = -1
         self._ack_t = 0.0
         threading.Thread(target=self._discover_esp32, daemon=True,
@@ -248,6 +249,7 @@ class CoreBridgeHandler:
             "server_port": int(s.get("server_port") or 8765),
             "mic_device": str(s.get("mic_device", "")),
             "output_device": str(s.get("output_device", "")),
+            "bridge_device": str(s.get("bridge_device", "")),
             "input_devices": [d["label"] for d in b.input_devices],
             "output_devices": [d["label"] for d in b.output_devices],
             "wasapi_exclusive": bool(s.get("wasapi_exclusive", False)),
@@ -447,10 +449,11 @@ class CoreBridgeHandler:
             kind = str(params.get("kind", ""))
             label = str(params.get("label", ""))
             key = {"mic": "mic_device",
-                   "output": "output_device"}.get(kind)
+                   "output": "output_device",
+                   "bridge": "bridge_device"}.get(kind)
             if key is None or not label:
                 raise BridgeError("bad_params",
-                                  "set_device 需要 kind=mic|output 与 label")
+                                  "set_device 需要 kind=mic|output|bridge 与 label")
             s[key] = label
             return self._persist()
         if method == "set_esp32_ip":
@@ -977,14 +980,16 @@ class CoreBridgeHandler:
             ipaddress.IPv4Address(ip)
         except ValueError:
             raise BridgeError("bad_params", "ESP32 IP 地址格式不正确")
-        device = str(params.get("device") or s.get("output_device", ""))
+        device = str(params.get("device") or s.get("bridge_device", ""))
         if "WASAPI" not in device:
             raise BridgeError("bad_params", "请选择 WASAPI 版音频输出设备")
         s["esp32_ip"] = ip
-        s["output_device"] = device
+        s["bridge_device"] = device
         self._persist()
         stop = threading.Event()
         self._bridge_stop = stop
+        self._bridge_gen += 1
+        gen = self._bridge_gen
         self.bridge.update(running=True, ip=ip, packets=0,
                            send_errors=0, ack=False, rtt_ms=None,
                            status=f"桥接发送中 → {ip}:8766 "
@@ -1064,10 +1069,13 @@ class CoreBridgeHandler:
                                    else "未确认接收)"))
                             self._emit_state()
             except Exception as exc:
-                self.bridge["status"] = f"桥接失败: {exc}"
+                if gen == self._bridge_gen:
+                    self.bridge["status"] = f"桥接失败: {exc}"
             finally:
-                self.bridge["running"] = False
-                self._emit_state()
+                # 停止后马上重启时，旧线程不能把新桥接的状态清掉
+                if gen == self._bridge_gen:
+                    self.bridge["running"] = False
+                    self._emit_state()
                 if sock is not None:
                     sock.close()
         threading.Thread(target=work, daemon=True,
@@ -1075,6 +1083,7 @@ class CoreBridgeHandler:
         return self.state()
 
     def _stop_bridge(self):
+        self._bridge_gen += 1
         self._bridge_stop.set()
         self.bridge["running"] = False
         self.bridge["status"] = "桥接: 已停止"

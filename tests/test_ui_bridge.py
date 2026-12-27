@@ -220,6 +220,15 @@ class TestUiBridge(unittest.TestCase):
         reply = client.call(4, "set_device",
                             {"kind": "mars", "label": "x"})
         self.assertFalse(reply["ok"])
+        # Bridge device (Mix input channels) is stored separately and
+        # must not overwrite the cloud output device.
+        reply = client.call(5, "set_device",
+                            {"kind": "bridge",
+                             "label": "[97] Mix 03 (Windows WASAPI)"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(SAVED["bridge_device"],
+                         "[97] Mix 03 (Windows WASAPI)")
+        self.assertEqual(SAVED["output_device"], "扬声器 (WASAPI)")
 
     def test_start_streaming_failure_surfaces_in_status(self):
         import time

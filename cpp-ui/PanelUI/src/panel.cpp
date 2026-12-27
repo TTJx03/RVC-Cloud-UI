@@ -2876,8 +2876,9 @@ void UI::DrawLocalBody(bool bridge)
                   return idx(a) < idx(b);
               });
     const std::string current =
-        core.outputDevice.find("WASAPI") != std::string::npos
-            ? core.outputDevice
+        std::find(wasapi.begin(), wasapi.end(), core.bridgeDevice) !=
+                wasapi.end()
+            ? core.bridgeDevice
             : (wasapi.empty() ? std::string("没有可用的 WASAPI 输出设备")
                               : wasapi[0]);
     {
@@ -2932,7 +2933,9 @@ void UI::DrawLocalBody(bool bridge)
             if (ImGui::GetIO().KeyCtrl &&
                 ImGui::IsKeyPressed(ImGuiKey_V))
                 if (const char* clip = ImGui::GetClipboardText())
-                    ipEdit += clip;
+                    for (const char* p = clip; *p; ++p)
+                        if ((*p >= '0' && *p <= '9') || *p == '.')
+                            ipEdit += *p;
             auto commit = [&]() {
                 send("set_esp32_ip", "{\"value\":\"" +
                                          jsonEscape(ipEdit) + "\"}");
@@ -2948,7 +2951,11 @@ void UI::DrawLocalBody(bool bridge)
         }
         y += 50.0f * s;
     }
-    label(core.bridgeStatus.c_str(), 13.0f * s, A(th->ink2), left, y);
+    if (!core.lastError.empty())
+        label(core.lastError.c_str(), 13.0f * s,
+              A(Rgba(220, 38, 38, 1.0f)), left, y);
+    else
+        label(core.bridgeStatus.c_str(), 13.0f * s, A(th->ink2), left, y);
     y += 30.0f * s;
     // 开始 / 停止
     auto button = [&](const char* text, float x, float w, bool primary,
@@ -3061,7 +3068,7 @@ void UI::DrawLocalBody(bool bridge)
                 menuFrame != ImGui::GetFrameCount())
             {
                 send("set_device",
-                     "{\"kind\":\"output\",\"label\":\"" +
+                     "{\"kind\":\"bridge\",\"label\":\"" +
                          jsonEscape(d) + "\"}");
                 menuOpen = false;
             }

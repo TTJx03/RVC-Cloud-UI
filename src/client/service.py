@@ -487,6 +487,7 @@ class Backend:
             "server_token": "",
             "mic_device": str(cfg.get("mic_device", "")),
             "output_device": str(cfg.get("output_device", "")),
+            "bridge_device": str(cfg.get("bridge_device", "")),
             "wasapi_exclusive": bool(cfg.get("wasapi_exclusive", False)),
             "articulation_enabled": bool(cfg.get("articulation_enabled", False)),
             "local_models_dir": str(cfg.get("local_models_dir")
@@ -580,6 +581,7 @@ class Backend:
             "server_port": int(s["server_port"] or 8765),
             "mic_device": s["mic_device"],
             "output_device": s["output_device"],
+            "bridge_device": str(s.get("bridge_device", "")),
             "wasapi_exclusive": bool(s["wasapi_exclusive"]),
             "articulation_enabled": bool(s["articulation_enabled"]),
             "local_models_dir": s["local_models_dir"],
@@ -613,6 +615,7 @@ class Backend:
         s["server_port"] = str(cfg.get("server_port", 8765))
         s["mic_device"] = str(cfg.get("mic_device", ""))
         s["output_device"] = str(cfg.get("output_device", ""))
+        s["bridge_device"] = str(cfg.get("bridge_device", ""))
         s["wasapi_exclusive"] = bool(cfg.get("wasapi_exclusive", False))
         s["articulation_enabled"] = bool(cfg.get("articulation_enabled", False))
         s["local_models_dir"] = str(cfg.get("local_models_dir", ""))

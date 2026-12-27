@@ -330,6 +330,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "server_port": 8765,
     "mic_device": "",
     "output_device": "",
+    # 桥接模式单独记设备（Mix 等输入通道），不和云端输出共用
+    "bridge_device": "",
     "wasapi_exclusive": False,
     # 咬字算法 switch （变声页）; persisted, sent in CONFIG.
     "articulation_enabled": False,
