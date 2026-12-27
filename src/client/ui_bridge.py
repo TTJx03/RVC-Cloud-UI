@@ -1005,13 +1005,6 @@ class CoreBridgeHandler:
             import socket
             sock = None
             try:
-                # soundcard 走 COM，工作线程必须先初始化，
-                # 否则报 Error 0x800401f0 (CO_E_NOTINITIALIZED)
-                try:
-                    import ctypes
-                    ctypes.windll.ole32.CoInitializeEx(None, 2)
-                except Exception:
-                    pass
                 import soundcard as sc
                 import numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
