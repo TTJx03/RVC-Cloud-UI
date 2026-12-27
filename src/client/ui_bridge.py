@@ -961,6 +961,12 @@ class CoreBridgeHandler:
                     ip = data.decode(errors="ignore").split()[-1]
                     if self.backend.state.get("esp32_ip") != ip:
                         self.backend.state["esp32_ip"] = ip
+                        # 立即持久化，避免 hello 重载配置时被
+                        # 空值覆盖（IP 闪一下就消失）
+                        try:
+                            self._persist()
+                        except Exception:
+                            pass
                         self._emit_state()
         except Exception:
             pass
@@ -1003,7 +1009,7 @@ class CoreBridgeHandler:
                 # 否则报 Error 0x800401f0 (CO_E_NOTINITIALIZED)
                 try:
                     import ctypes
-                    ctypes.windll.ole32.CoInitializeEx(None, 0)
+                    ctypes.windll.ole32.CoInitializeEx(None, 2)
                 except Exception:
                     pass
                 import soundcard as sc
@@ -1038,7 +1044,25 @@ class CoreBridgeHandler:
                                 if x.name in name or name in x.name), None)
                     if mic is None:
                         raise RuntimeError(f"找不到设备 {name}")
-                with mic.recorder(samplerate=48000, channels=2) as rec:
+                # Mix 等输入通道可能不支持 48k 双声道，
+                # 依次降级重试，避免 Error 0x100000001
+                import contextlib
+                stack = contextlib.ExitStack()
+                rec = None
+                last_err = None
+                for sr, ch in ((48000, 2), (48000, 1), (44100, 2),
+                               (44100, 1)):
+                    try:
+                        rec = stack.enter_context(
+                            mic.recorder(samplerate=sr, channels=ch))
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                if rec is None:
+                    stack.close()
+                    raise RuntimeError(
+                        f"打开设备 {name} 失败: {last_err}")
+                with stack:
                     next_pkt = time.perf_counter()
                     while not stop.is_set():
                         data = rec.record(numframes=480)
