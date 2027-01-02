@@ -3221,9 +3221,17 @@ void UI::DrawFoot()
 
     // 右侧：Python 核心桥接状态（功能状态，不受“底部提示语”开关影响）
     {
-        const char* label = c->core.connected && !c->core.summary.empty()
-                                ? c->core.summary.c_str()
-                                : "核心未连接（等待 Python）";
+        // 页脚状态按页面：主页/UI 设置只显示核心连接，
+        // 云端页显示云端状态，本地页显示本地状态
+        std::string labelText;
+        if (!c->core.connected)
+            labelText = "核心未连接（等待 Python）";
+        else if (st->railMode == RailMode::Cloud ||
+                 st->railMode == RailMode::Local)
+            labelText = c->core.summary;
+        else
+            labelText = "核心已连接";
+        const char* label = labelText.c_str();
         const ImVec2 extent = Measure(fn->ui, size, label);
         const float dotR = 3.5f * s;
         const float right = pMax.x - padX;

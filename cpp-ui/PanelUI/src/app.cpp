@@ -501,7 +501,7 @@ void App::RenderFrame()
                  state_.rows[S_GENERAL][G_TILT_STRENGTH].f > 0 && panelTilt_.Prepare(device_, w, h);
     fc.blurTex   = blurMix > 0 ? backdrop_.Blurred() : 0;
     fc.blurMix   = blurMix;
-    fc.noiseTex  = state_.rows[S_LOOK][3].b ? backdrop_.Noise() : 0;
+    fc.noiseTex  = (state_.rows[S_LOOK][3].b && !state_.perfMode) ? backdrop_.Noise() : 0;
     fc.hoverLight = backdrop_.HoverLight();
     if (!avatarSrv_ && device_)
     {
@@ -602,6 +602,11 @@ int App::Run()
         }
 
         RenderFrame();
+
+        // 性能模式限 30 帧：界面静止时不空转 GPU
+        if (state_.perfMode)
+            MsgWaitForMultipleObjectsEx(0, nullptr, 24, QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE);
 
         // 每秒检查一次系统主题
         PollSystemTheme();
