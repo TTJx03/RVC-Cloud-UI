@@ -563,7 +563,8 @@ void App::RenderFrame()
         }
     }
 
-    renderError_ = ApplyWindowShape(fc.shape) ? swap_->Present(1, 0) : E_FAIL;
+    // 不用垂直同步，帧率由帧率上限滑杆控制
+    renderError_ = ApplyWindowShape(fc.shape) ? swap_->Present(0, 0) : E_FAIL;
     swapOccluded_ = (renderError_ == DXGI_STATUS_OCCLUDED);
     if (FAILED(renderError_)) quit_ = true;
     rendering_ = false;
@@ -750,6 +751,16 @@ void App::LoadSettings()
                     adapter->Release();
                 }
                 dxgiDevice->Release();
+            }
+        }
+        {
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 240)
+            {
+                state_.fpsCap = (float)dm.dmDisplayFrequency;
+                state_.rows[S_GENERAL][G_FPS].f = state_.fpsCap;
             }
         }
         state_.perfMode = lowSpec;

@@ -3148,7 +3148,7 @@ void UI::DrawBody()
         return;
     }
     const int rowCount = kSections[st->section].RowCount();
-    const int slots = st->section == S_GENERAL ? 7 : rowCount;
+    const int slots = st->section == S_GENERAL ? 9 : rowCount;
     const float density = (st->rows[S_LAYOUT][0].b ? 0.80f : 1.0f) * st->rows[S_LAYOUT][3].f / 44;
     const float textHeight = (st->nameSize + 12) * 1.34f + st->lineGap + 5;
     rowH = fmaxf(textHeight * s, fmaxf(56 * s, (bodyH - 12 * s) / slots) * density);
@@ -3520,8 +3520,8 @@ void UI::Run()
                  : "完整 UI 特效会占用较多 CPU 和 GPU 资源。");
         Text(dl, fn->ui, 13.0f * s, ImVec2(mn.x + 22.0f * s, mn.y + 66.0f * s),
              A(th->ink2), st->perfNotice == 1
-                 ? "想体验完整效果：UI 个性化设置 - 通用 - 关闭性能模式"
-                 : "想更流畅省电：UI 个性化设置 - 通用 - 打开性能模式");
+                 ? "完整特效：UI 个性化设置 - 通用 - 关闭性能模式"
+                 : "低占用少吃资源：UI 个性化设置 - 通用 - 打开性能模式");
         const ImVec2 bmn(mx.x - 104.0f * s, mx.y - 42.0f * s);
         const ImVec2 bmx(mx.x - 20.0f * s, mx.y - 14.0f * s);
         dl->AddRectFilled(bmn, bmx, A(th->accent), 10.0f * s);
