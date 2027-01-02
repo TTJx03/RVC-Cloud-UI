@@ -1015,6 +1015,13 @@ class CoreBridgeHandler:
             import socket
             sock = None
             try:
+                # soundcard 的 COM 必须在采集线程初始化为 STA，
+                # 否则 Error 0x800401f0 (CO_E_NOTINITIALIZED)
+                try:
+                    import ctypes
+                    ctypes.windll.ole32.CoInitializeEx(None, 2)
+                except Exception:
+                    pass
                 import warnings
                 warnings.filterwarnings(
                     "ignore", message="data discontinuity.*")
