@@ -83,6 +83,7 @@ bool UiState::RefBool(Ref r, int si, int ri)
     {
     case Ref::SnowOn:       return snowOn;
     case Ref::ReduceMotion: return reduceMotion;
+    case Ref::PerfMode:     return perfMode;
     default:                return rows[si][ri].b;
     }
 }
@@ -111,6 +112,7 @@ void UiState::SetRefBool(Ref r, bool v)
     {
     case Ref::SnowOn:       snowOn       = v; break;
     case Ref::ReduceMotion: reduceMotion = v; break;
+    case Ref::PerfMode:     perfMode     = v; break;
     default: break;
     }
 }

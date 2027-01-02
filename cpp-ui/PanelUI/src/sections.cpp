@@ -62,6 +62,8 @@ const SectionDef kSections[] = {
               .ref = Ref::BlurRadius, .fmt = OutFmt::Px },
             { .kind = RowKind::Slider, .name = "倾斜程度", .desc = "调节靠近边框时的倾斜幅度",
               .f = 45.0f, .min = 0.0f, .max = 100.0f, .step = 1.0f, .fmt = OutFmt::Percent },
+            { .kind = RowKind::Toggle, .name = "性能模式", .desc = "关闭倾斜、雪花与模糊，低配电脑更流畅",
+              .b = false, .ref = Ref::PerfMode },
         },
     },
     // ------------------------------------------------------------ 02 外观

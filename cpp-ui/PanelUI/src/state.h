@@ -52,6 +52,8 @@ struct UiState
 {
     // ---- 绑定全局状态（对应 HTML 里 state 对象） ----
     bool  snowOn        = true;
+    bool  perfMode      = false;  // 性能模式：关倾斜/雪花/模糊
+    bool  perfNotice    = false;  // 首次自动切性能模式的提示待显示
     bool  reduceMotion  = false;
     float snowDensity   = 45.0f;
     float snowSpeed     = 18.0f;

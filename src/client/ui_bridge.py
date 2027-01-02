@@ -69,9 +69,10 @@ class BridgeError(Exception):
 
 
 def _summary(state: dict) -> str:
-    mode = "本地模式" if state.get("mode") == "local" else "云端模式"
+    if state.get("mode") == "local":
+        return "核心已连接 · 本地模式"
     params = state.get("params") or {}
-    return (f"核心已连接 · {mode} · {params.get('f0_method', 'rmvpe')} · "
+    return (f"核心已连接 · 云端模式 · {params.get('f0_method', 'rmvpe')} · "
             f"{params.get('precision_mode', 'auto')}")
 
 

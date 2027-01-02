@@ -472,7 +472,7 @@ void App::RenderFrame()
     const float radius = blurTransition_.Sample(state_.blurRadius, ImGui::GetTime(), animate);
     // The host backdrop itself softens detail. Fade it in over the first 10 pixels.
     const float low = fminf(1.0f, fmaxf(0.0f, radius / 10.0f));
-    const float blurMix = state_.rows[S_GENERAL][G_BLUR].b ? low * low * (3.0f - 2.0f * low) : 0.0f;
+    const float blurMix = (state_.rows[S_GENERAL][G_BLUR].b && !state_.perfMode) ? low * low * (3.0f - 2.0f * low) : 0.0f;
     if (blurMix > 0)
     {
         backdrop_.Resize(w, h);
@@ -497,7 +497,7 @@ void App::RenderFrame()
     fc.now       = ImGui::GetTime();
     themeReveal_.Advance(fc.now, state_.rows[S_MOTION][0].b && !state_.reduceMotion);
     fc.themeSwitchSeconds = themeReveal_.RemainingSeconds();
-    fc.canTilt = state_.rows[S_GENERAL][G_TILT].b && !state_.reduceMotion &&
+    fc.canTilt = state_.rows[S_GENERAL][G_TILT].b && !state_.reduceMotion && !state_.perfMode &&
                  state_.rows[S_GENERAL][G_TILT_STRENGTH].f > 0 && panelTilt_.Prepare(device_, w, h);
     fc.blurTex   = blurMix > 0 ? backdrop_.Blurred() : 0;
     fc.blurMix   = blurMix;
@@ -699,6 +699,39 @@ void App::LoadSettings()
         }
     }
 
+    // 性能模式：首次启动按显卡自动检测，之后以保存值为准
+    GetPrivateProfileStringW(L"state", L"perfDetected", L"", buf, 64, path.c_str());
+    if (!buf[0])
+    {
+        bool lowSpec = true;
+        if (device_)
+        {
+            IDXGIDevice* dxgiDevice = nullptr;
+            if (SUCCEEDED(device_->QueryInterface(
+                    __uuidof(IDXGIDevice), (void**)&dxgiDevice)) && dxgiDevice)
+            {
+                IDXGIAdapter* adapter = nullptr;
+                if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter)
+                {
+                    DXGI_ADAPTER_DESC desc = {};
+                    if (SUCCEEDED(adapter->GetDesc(&desc)))
+                    {
+                        const bool discrete =
+                            desc.VendorId == 0x10DE || desc.VendorId == 0x1002;
+                        const size_t vramGB =
+                            desc.DedicatedVideoMemory / (1024ull * 1024 * 1024);
+                        lowSpec = !(discrete && vramGB >= 4);
+                    }
+                    adapter->Release();
+                }
+                dxgiDevice->Release();
+            }
+        }
+        state_.perfMode = lowSpec;
+        state_.perfNotice = lowSpec;
+        state_.rows[S_GENERAL][G_PERF].b = lowSpec;
+        state_.rows[S_GENERAL][G_PERF].knob = lowSpec ? 1.0f : 0.0f;
+    }
     state_.displayedScale = state_.uiScale;
     state_.previousEdge = state_.rows[S_LAYOUT][2].b ? state_.horizontalEdge
                                                      : state_.verticalEdge;
@@ -714,10 +747,11 @@ std::string App::SettingsSnapshot()
     char buf[128];
     std::string out;
     out.reserve(1024);
-    snprintf(buf, sizeof(buf), "night=%d;section=%d;vEdge=%d;hEdge=%d;",
+    snprintf(buf, sizeof(buf), "night=%d;section=%d;vEdge=%d;hEdge=%d;perf=%d;",
              state_.night ? 1 : 0, state_.section,
              static_cast<int>(state_.verticalEdge),
-             static_cast<int>(state_.horizontalEdge));
+             static_cast<int>(state_.horizontalEdge),
+             state_.perfMode ? 1 : 0);
     out += buf;
     for (int si = 0; si < kSectionCount; ++si)
     {
@@ -746,6 +780,7 @@ void App::SaveSettings()
 
     WritePrivateProfileStringW(L"state", L"version", L"4", path.c_str());
     WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"state", L"perfDetected", L"1", path.c_str());
     swprintf_s(buf, L"%d", state_.section);
     WritePrivateProfileStringW(L"state", L"section", buf, path.c_str());
     swprintf_s(buf, L"%d", static_cast<int>(state_.verticalEdge));

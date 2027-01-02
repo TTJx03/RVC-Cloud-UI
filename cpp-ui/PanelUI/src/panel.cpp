@@ -401,7 +401,7 @@ void UI::DrawPanel()
         TopInnerHighlight(dl, pMin, pMax, radius, A(Rgba(255, 255, 255, 0.075f)));
 
     // 雪花
-    if (st->snowOn && c->snow)
+    if (st->snowOn && !st->perfMode && c->snow)
     {
         dl->PushClipRect(pMin, pMax, true);
         c->snow->Draw(dl, pMin, radius, Fade(th->snow, ga));
@@ -3458,7 +3458,7 @@ void UI::Run()
     {
         c->snow->Resize(pMax.x - pMin.x, pMax.y - pMin.y);
         c->snow->SetDensity(st->snowDensity);
-        c->snow->Update(c->dt, st->snowSpeed, st->reduceMotion || !st->snowOn);
+        c->snow->Update(c->dt, st->snowSpeed, st->reduceMotion || !st->snowOn || st->perfMode);
     }
 
     DrawRail();
@@ -3473,6 +3473,31 @@ void UI::Run()
     DrawFoot();
     dl = c->dl;
     DrawRipples();
+    if (st->perfNotice)
+    {
+        const float w = 420.0f * s, h = 118.0f * s;
+        const ImVec2 mn((c->screen.x - w) * 0.5f, (c->screen.y - h) * 0.5f);
+        const ImVec2 mx(mn.x + w, mn.y + h);
+        dl->AddRectFilled(mn, mx, A(th->night ? Rgba(24, 28, 38, 0.96f) : Rgba(245, 247, 250, 0.96f)), 18.0f * s);
+        StrokeRoundRect(dl, mn, mx, 18.0f * s, A(th->glassLine), 1.0f);
+        Text(dl, fn->ui, 15.0f * s, ImVec2(mn.x + 22.0f * s, mn.y + 18.0f * s),
+             A(th->ink), "已开启性能模式");
+        Text(dl, fn->ui, 13.0f * s, ImVec2(mn.x + 22.0f * s, mn.y + 46.0f * s),
+             A(th->ink2), "检测到当前电脑配置较低，已自动关闭倾斜、");
+        Text(dl, fn->ui, 13.0f * s, ImVec2(mn.x + 22.0f * s, mn.y + 66.0f * s),
+             A(th->ink2), "雪花与模糊以保持流畅，可在通用设置里关闭。");
+        const ImVec2 bmn(mx.x - 104.0f * s, mx.y - 42.0f * s);
+        const ImVec2 bmx(mx.x - 20.0f * s, mx.y - 14.0f * s);
+        dl->AddRectFilled(bmn, bmx, A(th->accent), 10.0f * s);
+        const ImVec2 ext = Measure(fn->ui, 13.5f * s, "知道了");
+        Text(dl, fn->ui, 13.5f * s,
+             ImVec2((bmn.x + bmx.x - ext.x) * 0.5f,
+                    (bmn.y + bmx.y - ext.y) * 0.5f),
+             A(th->accentInk), "知道了");
+        if (ImGui::IsMouseClicked(0) &&
+            ImGui::IsMouseHoveringRect(bmn, bmx))
+            st->perfNotice = false;
+    }
     DrawTooltip();
 }
 

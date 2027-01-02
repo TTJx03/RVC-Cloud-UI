@@ -11,7 +11,7 @@ namespace panel {
 enum GeneralRow
 {
     G_BLUR, G_TILT, G_SYSTEM_THEME, G_CENTER, G_REMEMBER_POSITION,
-    G_OPACITY, G_SCALE, G_BLUR_RADIUS, G_TILT_STRENGTH, kGeneralRows
+    G_OPACITY, G_SCALE, G_BLUR_RADIUS, G_TILT_STRENGTH, G_PERF, kGeneralRows
 };
 inline constexpr int kMaxSectionRows = kGeneralRows;
 inline constexpr float kDefaultBlurRadius = 54.0f;
@@ -38,6 +38,7 @@ enum class Ref
     SnowDensity,
     SnowSpeed,
     ReduceMotion,
+    PerfMode,
     GlassOpacity,
     BlurRadius,
     RowPad,
