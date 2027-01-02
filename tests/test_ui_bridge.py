@@ -63,6 +63,7 @@ class TestUiBridge(unittest.TestCase):
         SAVED.clear()
         handler = CoreBridgeHandler(config_loader=fake_config,
                                     config_saver=fake_save)
+        self.handler = handler
         server = UiBridgeServer(("127.0.0.1", 0), handler=handler,
                                 token=token)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -96,6 +97,26 @@ class TestUiBridge(unittest.TestCase):
         again = client.call(3, "get_state")
         self.assertEqual(again["id"], 3)
         self.assertEqual(again["result"]["mic_device"], "麦克风 (WASAPI)")
+
+    def test_ping_carries_fields_ui_reads_unconditionally(self):
+        # 界面每 5 秒 ping 一次；ping 响应必须带上 ESP32 IP、预设、
+        # 干声状态和主机密钥弹窗，否则旧版界面会把它们清空
+        # （IP 闪烁、预设高亮消失、确认弹窗被清掉）。
+        client = BridgeClient(self.start_server())
+        self.addCleanup(client.close)
+        self.hello(client)
+        self.handler.backend.state["esp32_ip"] = "192.168.1.50"
+        self.handler.last_preset = "preset-a"
+        self.handler.articulation_status = "云端干声: 已检测"
+        self.handler._host_key_prompt = {
+            "hostname": "example.com", "key_name": "ssh-ed25519",
+            "fingerprint": "SHA256:abc"}
+        pong = client.call(2, "ping")["result"]
+        self.assertEqual(pong["esp32_ip"], "192.168.1.50")
+        self.assertEqual(pong["last_preset"], "preset-a")
+        self.assertEqual(pong["articulation_status"], "云端干声: 已检测")
+        self.assertEqual(pong["host_key_prompt"]["hostname"],
+                         "example.com")
 
     def test_state_never_contains_secrets(self):
         client = BridgeClient(self.start_server())

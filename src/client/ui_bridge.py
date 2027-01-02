@@ -406,7 +406,14 @@ class CoreBridgeHandler:
         if method == "hello":
             return self._hello(params)
         if method == "ping":
-            return {"pong": True, "summary": self.state()["summary"]}
+            # 带上界面会无条件读取的字段，避免旧版界面每 5 秒
+            # 被 ping 响应清空 ESP32 IP/预设高亮/干声状态
+            return {"pong": True,
+                    "summary": self.state()["summary"],
+                    "esp32_ip": str(s.get("esp32_ip", "")),
+                    "last_preset": self.last_preset,
+                    "host_key_prompt": self._host_key_prompt,
+                    "articulation_status": self.articulation_status}
         if method in ("get_state", "refresh_models"):
             return self.state()
         if method == "refresh_devices":

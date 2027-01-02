@@ -393,9 +393,14 @@ struct BridgeClient::Impl
             snapshot.precision = accel->Str("precision");
             snapshot.accelPrecisionMode = accel->Str("precision_mode");
         }
-        snapshot.articulationStatus =
-            state->Str("articulation_status");
-        snapshot.esp32Ip = state->Str("esp32_ip");
+        // ping/hello 的响应不带这些字段，不能被空值覆盖
+        // （ping 每 5 秒一次，曾把已发现的 ESP32 IP 清空闪烁）
+        if (const Json* v = state->Find("articulation_status");
+            v && v->type == Json::String)
+            snapshot.articulationStatus = v->str;
+        if (const Json* v = state->Find("esp32_ip");
+            v && v->type == Json::String)
+            snapshot.esp32Ip = v->str;
         if (const Json* br = state->Find("bridge");
             br && br->type == Json::Object)
         {
@@ -417,7 +422,9 @@ struct BridgeClient::Impl
                 snapshot.bridgeSendErrors = (long long)v->number;
             snapshot.bridgeStatus = br->Str("status");
         }
-        snapshot.lastPreset = state->Str("last_preset");
+        if (const Json* v = state->Find("last_preset");
+            v && v->type == Json::String)
+            snapshot.lastPreset = v->str;
         if (const Json* rec = state->Find("recording");
             rec && rec->type == Json::Object)
         {
@@ -634,13 +641,24 @@ struct BridgeClient::Impl
             cbool("has_token", snapshot.hasToken);
             cbool("tunnel_active", snapshot.tunnelActive);
         }
-        snapshot.hostKeyHostname.clear();
-        if (const Json* prompt = state->Find("host_key_prompt");
-            prompt && prompt->type == Json::Object)
+        // 只有完整 state 带 host_key_prompt（对象或 null）时才更新；
+        // ping/hello 的局部响应不带此字段，不能把待确认的
+        // 主机密钥弹窗每 5 秒清掉
+        if (const Json* prompt = state->Find("host_key_prompt"))
         {
-            snapshot.hostKeyHostname = prompt->Str("hostname");
-            snapshot.hostKeyName = prompt->Str("key_name");
-            snapshot.hostKeyFingerprint = prompt->Str("fingerprint");
+            if (prompt->type == Json::Object)
+            {
+                snapshot.hostKeyHostname = prompt->Str("hostname");
+                snapshot.hostKeyName = prompt->Str("key_name");
+                snapshot.hostKeyFingerprint =
+                    prompt->Str("fingerprint");
+            }
+            else
+            {
+                snapshot.hostKeyHostname.clear();
+                snapshot.hostKeyName.clear();
+                snapshot.hostKeyFingerprint.clear();
+            }
         }
         if (const Json* stats = state->Find("stats");
             stats && stats->type == Json::Object)
