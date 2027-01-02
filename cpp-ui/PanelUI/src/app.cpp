@@ -472,7 +472,7 @@ void App::RenderFrame()
     const float radius = blurTransition_.Sample(state_.blurRadius, ImGui::GetTime(), animate);
     // The host backdrop itself softens detail. Fade it in over the first 10 pixels.
     const float low = fminf(1.0f, fmaxf(0.0f, radius / 10.0f));
-    const float blurMix = (state_.rows[S_GENERAL][G_BLUR].b && !state_.perfMode) ? low * low * (3.0f - 2.0f * low) : 0.0f;
+    const float blurMix = state_.rows[S_GENERAL][G_BLUR].b ? low * low * (3.0f - 2.0f * low) : 0.0f;
     if (blurMix > 0)
     {
         backdrop_.Resize(w, h);
@@ -497,11 +497,11 @@ void App::RenderFrame()
     fc.now       = ImGui::GetTime();
     themeReveal_.Advance(fc.now, state_.rows[S_MOTION][0].b && !state_.reduceMotion);
     fc.themeSwitchSeconds = themeReveal_.RemainingSeconds();
-    fc.canTilt = state_.rows[S_GENERAL][G_TILT].b && !state_.reduceMotion && !state_.perfMode &&
+    fc.canTilt = state_.rows[S_GENERAL][G_TILT].b && !state_.reduceMotion &&
                  state_.rows[S_GENERAL][G_TILT_STRENGTH].f > 0 && panelTilt_.Prepare(device_, w, h);
     fc.blurTex   = blurMix > 0 ? backdrop_.Blurred() : 0;
     fc.blurMix   = blurMix;
-    fc.noiseTex  = (state_.rows[S_LOOK][3].b && !state_.perfMode) ? backdrop_.Noise() : 0;
+    fc.noiseTex  = state_.rows[S_LOOK][3].b ? backdrop_.Noise() : 0;
     fc.hoverLight = backdrop_.HoverLight();
     if (!avatarSrv_ && device_)
     {
@@ -756,6 +756,17 @@ void App::LoadSettings()
         state_.perfNotice = lowSpec ? 1 : 2;
         state_.rows[S_GENERAL][G_PERF].b = lowSpec;
         state_.rows[S_GENERAL][G_PERF].knob = lowSpec ? 1.0f : 0.0f;
+        if (lowSpec)
+        {
+            // 性能模式是一键预设：关掉三项特效，之后仍可单独打开
+            state_.rows[S_GENERAL][G_BLUR].b = false;
+            state_.rows[S_GENERAL][G_BLUR].knob = 0.0f;
+            state_.rows[S_GENERAL][G_TILT].b = false;
+            state_.rows[S_GENERAL][G_TILT].knob = 0.0f;
+            state_.snowOn = false;
+            state_.rows[S_LOOK][2].b = false;
+            state_.rows[S_LOOK][2].knob = 0.0f;
+        }
     }
     state_.displayedScale = state_.uiScale;
     state_.previousEdge = state_.rows[S_LAYOUT][2].b ? state_.horizontalEdge

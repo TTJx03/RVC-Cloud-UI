@@ -402,7 +402,7 @@ void UI::DrawPanel()
         TopInnerHighlight(dl, pMin, pMax, radius, A(Rgba(255, 255, 255, 0.075f)));
 
     // 雪花
-    if (st->snowOn && !st->perfMode && c->snow)
+    if (st->snowOn && c->snow)
     {
         dl->PushClipRect(pMin, pMax, true);
         c->snow->Draw(dl, pMin, radius, Fade(th->snow, ga));
@@ -796,6 +796,17 @@ void UI::Row(int si, int ri, float top)
             on = !on;
             rt.b = on;  // 与 ref 状态保持同步，持久化时读到的才是当前值
             if (def.ref != Ref::None) st->SetRefBool(def.ref, on);
+            if (def.ref == Ref::PerfMode)
+            {
+                // 一键预设而非总闸：开关三项特效，之后可单独调整
+                auto setRow = [&](int sec, int row, bool v) {
+                    st->rows[sec][row].b = v;
+                };
+                setRow(S_GENERAL, G_BLUR, !on);
+                setRow(S_GENERAL, G_TILT, !on);
+                setRow(S_LOOK, 2, !on);
+                st->snowOn = !on;
+            }
             const ImVec2 mouse = ImGui::GetIO().MousePos;
             rt.rippleOffset = ImVec2((mouse.x - a.x) / sw, (mouse.y - a.y) / sh);
             rt.rippleTime = c->now;
@@ -3479,7 +3490,7 @@ void UI::Run()
     {
         c->snow->Resize(pMax.x - pMin.x, pMax.y - pMin.y);
         c->snow->SetDensity(st->snowDensity);
-        c->snow->Update(c->dt, st->snowSpeed, st->reduceMotion || !st->snowOn || st->perfMode);
+        c->snow->Update(c->dt, st->snowSpeed, st->reduceMotion || !st->snowOn);
     }
 
     DrawRail();
