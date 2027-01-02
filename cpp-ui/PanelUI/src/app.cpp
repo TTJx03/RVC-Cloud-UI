@@ -533,6 +533,7 @@ void App::RenderFrame()
         fc.proximityCursor = ImVec2((float)cursor.x, (float)cursor.y);
 
     if (DrawFrame(fc)) quit_ = true;
+    if (fc.minimizeRequested) ShowWindow(hwnd_, SW_MINIMIZE);
     if (fc.railMoved) themeReveal_.Cancel();
 
     windowBlur_.Update(fc.shape, radius, blurMix * fc.panelVisibility);
@@ -601,12 +602,24 @@ int App::Run()
             swapOccluded_ = false;
         }
 
+        const double frameStart = ImGui::GetTime();
         RenderFrame();
 
-        // 性能模式限 30 帧：界面静止时不空转 GPU
-        if (state_.perfMode)
-            MsgWaitForMultipleObjectsEx(0, nullptr, 24, QS_ALLINPUT,
-                                        MWMO_INPUTAVAILABLE);
+        // 帧率上限：性能模式固定 30 帧，正常模式按滑杆（240=无上限，
+        // 实际受垂直同步限制为显示器刷新率）
+        {
+            const float cap = state_.perfMode ? 30.0f : state_.fpsCap;
+            if (cap < 240.0f)
+            {
+                const double frameMs = 1000.0 / cap;
+                const double elapsed =
+                    (ImGui::GetTime() - frameStart) * 1000.0;
+                if (elapsed < frameMs)
+                    MsgWaitForMultipleObjectsEx(
+                        0, nullptr, (DWORD)(frameMs - elapsed),
+                        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
 
         // 每秒检查一次系统主题
         PollSystemTheme();
@@ -679,12 +692,19 @@ void App::LoadSettings()
 
             const int storedSi = storedSectionFor(si);
             if (storedSi < 0) continue;
+            // v5 通用页顶部插入性能模式/帧率两行，旧行号后移 2
+            int storedRi = ri;
+            if (settingsVersion < 5 && si == S_GENERAL)
+            {
+                if (ri < 2) continue;
+                storedRi = ri - 2;
+            }
             wchar_t key[32];
-            swprintf_s(key, L"r%d_%d_b", storedSi, ri);
+            swprintf_s(key, L"r%d_%d_b", storedSi, storedRi);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
             if (buf[0]) state_.rows[si][ri].b = (buf[0] == L'1');
 
-            swprintf_s(key, L"r%d_%d_f", storedSi, ri);
+            swprintf_s(key, L"r%d_%d_f", storedSi, storedRi);
             GetPrivateProfileStringW(L"rows", key, L"", buf, 64, path.c_str());
             if (buf[0]) state_.rows[si][ri].f = (float)_wtof(buf);
             if (d.kind == RowKind::Slider)
@@ -733,7 +753,7 @@ void App::LoadSettings()
             }
         }
         state_.perfMode = lowSpec;
-        state_.perfNotice = lowSpec;
+        state_.perfNotice = lowSpec ? 1 : 2;
         state_.rows[S_GENERAL][G_PERF].b = lowSpec;
         state_.rows[S_GENERAL][G_PERF].knob = lowSpec ? 1.0f : 0.0f;
     }
@@ -783,7 +803,7 @@ void App::SaveSettings()
     const std::wstring path = SettingsPath();
     wchar_t buf[64];
 
-    WritePrivateProfileStringW(L"state", L"version", L"4", path.c_str());
+    WritePrivateProfileStringW(L"state", L"version", L"5", path.c_str());
     WritePrivateProfileStringW(L"state", L"night", state_.night ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"state", L"perfDetected", L"1", path.c_str());
     swprintf_s(buf, L"%d", state_.section);

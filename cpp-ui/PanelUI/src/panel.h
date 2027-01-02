@@ -85,6 +85,7 @@ struct FrameCtx
     ImVec2 themeOrigin{};
     float themeSwitchSeconds = 0.0f;
     bool themeSwitchRequested = false;
+    bool minimizeRequested = false;
     bool railMoved = false;
 
     bool RequestThemeSwitch()

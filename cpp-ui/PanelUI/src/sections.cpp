@@ -46,6 +46,9 @@ const SectionDef kSections[] = {
         .id = "general", .label = "通用", .title = "通用", .sub = "面板基础行为",
         .icon = IconId::Gear,
         .rows = {
+            { .kind = RowKind::Slider, .name = "帧率上限", .desc = "越低越省电，30 帧特效略卡，60 帧流畅",
+              .f = 240.0f, .min = 30.0f, .max = 240.0f, .step = 1.0f,
+              .ref = Ref::FpsCap, .fmt = OutFmt::Fps },
             { .kind = RowKind::Toggle, .name = "高斯模糊",     .desc = "柔化面板后的背景",         .b = true  },
             { .kind = RowKind::Toggle, .name = "倾斜感应",     .desc = "面板朝向鼠标，越靠近边缘倾斜越明显", .b = true },
             { .kind = RowKind::Toggle, .name = "跟随系统主题", .desc = "自动匹配浅色 / 深色",      .b = false },
@@ -221,6 +224,8 @@ void FormatValue(const RowDef& row, float v, char* out, int outSize)
     case OutFmt::Percent:  snprintf(out, outSize, "%g%%", v);     break;
     case OutFmt::Px:       snprintf(out, outSize, "%g px", v);    break;
     case OutFmt::Ms:       snprintf(out, outSize, "%g ms", v);    break;
+    case OutFmt::Fps:      if (v >= 240.0f) snprintf(out, outSize, "无上限");
+                           else snprintf(out, outSize, "%g fps", v); break;
     case OutFmt::PxPerSec: snprintf(out, outSize, "%g px/s", v);  break;
     case OutFmt::Sec:      snprintf(out, outSize, "%.1f s", v);   break;
     case OutFmt::Raw:

@@ -73,6 +73,7 @@ float UiState::RefFloat(Ref r, int si, int ri)
     case Ref::NameWeight:   return nameWeight;
     case Ref::LineGap:      return lineGap;
     case Ref::UiScale:      return uiScale;
+    case Ref::FpsCap:       return fpsCap;
     default:                return rows[si][ri].f;
     }
 }
@@ -102,6 +103,7 @@ void UiState::SetRefFloat(Ref r, float v)
     case Ref::NameWeight:   nameWeight   = v; break;
     case Ref::LineGap:      lineGap      = v; break;
     case Ref::UiScale:      uiScale      = v; break;
+    case Ref::FpsCap:       fpsCap       = v; break;
     default: break;
     }
 }
