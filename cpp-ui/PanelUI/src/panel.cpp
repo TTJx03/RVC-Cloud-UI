@@ -135,7 +135,6 @@ int BuildRailItems(RailMode mode, RailItem* out)
         else if (mode == RailMode::Local)
         {
             add(IconId::Bridge, "桥接模式", S_BRIDGE, 0, true);
-            add(IconId::Direct, "直连模式", S_DIRECT, 0, false);
         }
         else
         {
@@ -3084,7 +3083,7 @@ void UI::DrawLocalBody(bool bridge)
     }
 
     if (core.bridgeRunning)
-        label("桥接运行中：云端变声与直连模式已暂时锁定，停止桥接后恢复。",
+        label("桥接运行中：云端变声已暂时锁定，停止桥接后恢复。",
               12.0f * s, A(th->ink2), left, y);
     else if (core.streaming)
         label("云端变声运行中：先停止变声才能开始桥接。",
