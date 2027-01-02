@@ -3233,9 +3233,9 @@ void UI::DrawFoot()
                                               : Rgba(248, 113, 113, 0.9f);
         dl->AddCircleFilled(dot, dotR, A(dotCol), 24);
         Text(dl, fn->ui, size, pos, A(th->ink2), label);
-        // CUDA Graph / 图预热 / 精度规则：未检测红、已启用绿，
-        // 与核心状态放在一起（右下角）
-        if (c->core.connected)
+        // CUDA Graph / 图预热 / 精度规则：云端相关状态，
+        // 只在云端子栏显示，本地桥接页不显示
+        if (c->core.connected && st->railMode == RailMode::Cloud)
         {
             const BridgeSnapshot& core = c->core;
             struct AccelItem { std::string text; bool ok; };
